@@ -4,6 +4,12 @@ import CryptoKit
 actor B2Service {
     private var authorization: B2Authorization?
     private var uploadURL: B2UploadURL?
+    /// Upload URLs not currently in use by `uploadImage`. B2 lets one upload URL
+    /// serve many uploads (until it fails or expires) but only one at a time, so
+    /// each concurrent upload checks one out and returns it on success. Fetching
+    /// a fresh URL per file cost an extra round-trip on every upload.
+    private var idleUploadURLs: [B2UploadURL] = []
+    private static let maxIdleUploadURLs = 8
     private let session: URLSession
 
     init(session: URLSession? = nil) {
@@ -39,6 +45,10 @@ actor B2Service {
     // MARK: - Get Upload URL
 
     func getUploadURL(bucketId: String) async throws {
+        uploadURL = try await fetchUploadURL(bucketId: bucketId)
+    }
+
+    private func fetchUploadURL(bucketId: String) async throws -> B2UploadURL {
         guard let auth = authorization else { throw B2Error.notAuthorized }
 
         let url = URL(string: "\(auth.apiURL)/b2api/v2/b2_get_upload_url")!
@@ -55,8 +65,22 @@ actor B2Service {
         let (data, response) = try await session.data(for: request)
         try Self.checkResponse(response, data: data)
 
-        uploadURL = try await MainActor.run {
+        return try await MainActor.run {
             try JSONDecoder().decode(B2UploadURL.self, from: data)
+        }
+    }
+
+    /// An idle upload URL, or a fresh one when none is idle.
+    private func checkOutUploadURL(bucketId: String) async throws -> B2UploadURL {
+        if let idle = idleUploadURLs.popLast() { return idle }
+        return try await fetchUploadURL(bucketId: bucketId)
+    }
+
+    /// Return a URL that just completed an upload. A URL whose upload failed is
+    /// never returned — B2 says to get a new one after any failure.
+    private func checkIn(_ upload: B2UploadURL) {
+        if idleUploadURLs.count < Self.maxIdleUploadURLs {
+            idleUploadURLs.append(upload)
         }
     }
 
@@ -107,6 +131,20 @@ actor B2Service {
         // Single-use, same as the in-memory path.
         uploadURL = nil
 
+        return try await uploadFile(
+            fromFileAt: fileURL, fileName: fileName, sha1: sha1,
+            contentLength: contentLength, contentType: contentType, using: upload
+        )
+    }
+
+    private func uploadFile(
+        fromFileAt fileURL: URL,
+        fileName: String,
+        sha1: String,
+        contentLength: Int64,
+        contentType: String = "b2/x-auto",
+        using upload: B2UploadURL
+    ) async throws -> B2FileResponse {
         let url = URL(string: upload.uploadUrl)!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -228,6 +266,44 @@ actor B2Service {
         _ = try? await session.data(for: request)
     }
 
+    /// Parts in flight per large file. Each holds one `b2PartSize` buffer.
+    nonisolated static let largeFilePartConcurrency = 2
+
+    /// Read part `part` (1-based) of `fileURL`. Its own handle, so parts can be
+    /// read concurrently; its own autorelease pool, so the buffer is not kept
+    /// alive past the part's upload.
+    nonisolated private static func readPart(_ part: Int, of fileURL: URL, fileSize: Int64, partSize: Int64) throws -> Data {
+        try autoreleasepool {
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            let offset = Int64(part - 1) * partSize
+            try handle.seek(toOffset: UInt64(offset))
+            let expected = Int(Swift.min(partSize, fileSize - offset))
+            guard let chunk = try handle.read(upToCount: expected), chunk.count == expected else {
+                throw B2Error.fileChangedDuringUpload
+            }
+            return chunk
+        }
+    }
+
+    private func uploadPartWithRetry(
+        _ part: Int,
+        data: Data,
+        sha1: String,
+        largeFileId: String,
+        credentials: B2Credentials,
+        onAttempt: (@Sendable (Int) -> Void)?
+    ) async throws {
+        try await withRetry(credentials: credentials, onAttempt: onAttempt) {
+            if self.authorization == nil {
+                try await self.authorize(credentials: credentials)
+            }
+            // Part URLs are cheap and can go stale — fetch fresh per attempt.
+            let partURL = try await self.getUploadPartURL(fileId: largeFileId)
+            try await self.uploadPart(partNumber: part, data: data, sha1: sha1, to: partURL)
+        }
+    }
+
     private func uploadLargeFile(
         fileURL: URL,
         remotePath: String,
@@ -252,33 +328,37 @@ actor B2Service {
         }
 
         do {
-            let handle = try FileHandle(forReadingFrom: fileURL)
-            defer { try? handle.close() }
+            // Parts upload concurrently (B2 assembles them by part number), each
+            // with its own part URL. Bounded so a multi-GB video holds at most
+            // `largeFilePartConcurrency` part buffers at once.
+            let partSha1s = try await withThrowingTaskGroup(of: (part: Int, sha1: String).self) { group in
+                var sha1s = [String](repeating: "", count: partCount)
+                var nextPart = 1
+                var completed = 0
 
-            var partSha1s: [String] = []
-            partSha1s.reserveCapacity(partCount)
-
-            for part in 1...partCount {
-                try Task.checkCancellation()
-
-                let offset = Int64(part - 1) * partSize
-                try handle.seek(toOffset: UInt64(offset))
-                let expected = Int(Swift.min(partSize, fileSize - offset))
-                guard let chunk = try handle.read(upToCount: expected), chunk.count == expected else {
-                    throw B2Error.fileChangedDuringUpload
-                }
-
-                let sha1 = Self.sha1Hash(of: chunk)
-                try await withRetry(credentials: credentials, onAttempt: onAttempt) {
-                    if self.authorization == nil {
-                        try await self.authorize(credentials: credentials)
+                func addNextPart() {
+                    let part = nextPart
+                    nextPart += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let chunk = try Self.readPart(part, of: fileURL, fileSize: fileSize, partSize: partSize)
+                        let sha1 = Self.sha1Hash(of: chunk)
+                        try await self.uploadPartWithRetry(
+                            part, data: chunk, sha1: sha1, largeFileId: b2FileId,
+                            credentials: credentials, onAttempt: onAttempt
+                        )
+                        return (part, sha1)
                     }
-                    // Part URLs are cheap and can go stale — fetch fresh per attempt.
-                    let partURL = try await self.getUploadPartURL(fileId: b2FileId)
-                    try await self.uploadPart(partNumber: part, data: chunk, sha1: sha1, to: partURL)
                 }
-                partSha1s.append(sha1)
-                onPartProgress?(part, partCount)
+
+                for _ in 0..<Swift.min(Self.largeFilePartConcurrency, partCount) { addNextPart() }
+                while let finished = try await group.next() {
+                    sha1s[finished.part - 1] = finished.sha1
+                    completed += 1
+                    onPartProgress?(completed, partCount)
+                    if nextPart <= partCount { addNextPart() }
+                }
+                return sha1s
             }
 
             let sha1Array = partSha1s
@@ -467,16 +547,26 @@ actor B2Service {
         let encodedPath = remotePath.addingPercentEncoding(withAllowedCharacters: Self.b2AllowedCharacters) ?? remotePath
 
         // Streamed from disk in both paths — a multi-GB video must never be
-        // buffered whole in memory. SHA-1 is likewise computed incrementally.
+        // buffered whole in memory. SHA-1 is likewise computed incrementally,
+        // and only for the single-call path: large files send a SHA-1 per part,
+        // so hashing the whole file first was a wasted full read of every video.
         let fileSize: Int64
-        let sha1: String
+        let sha1: String?
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
             guard let size = (attributes[.size] as? NSNumber)?.int64Value else {
                 throw CocoaError(.fileReadUnknown)
             }
             fileSize = size
-            sha1 = try Self.sha1Hash(ofFileAt: fileURL)
+            if size > Constants.Media.b2LargeFileThreshold {
+                sha1 = nil
+            } else {
+                // Off the actor: concurrent uploads share this actor, and hashing
+                // on it would serialize them behind each other's file reads.
+                sha1 = try await Task.detached(priority: .userInitiated) {
+                    try Self.sha1Hash(ofFileAt: fileURL)
+                }.value
+            }
         } catch {
             throw B2UploadError(
                 fileName: fileURL.lastPathComponent,
@@ -486,7 +576,7 @@ actor B2Service {
         }
 
         do {
-            if fileSize > Constants.Media.b2LargeFileThreshold {
+            guard let sha1 else {
                 return try await uploadLargeFile(
                     fileURL: fileURL,
                     remotePath: remotePath,
@@ -500,14 +590,15 @@ actor B2Service {
                 if self.authorization == nil {
                     try await self.authorize(credentials: credentials)
                 }
-                try await self.getUploadURL(bucketId: credentials.bucketId)
-
+                let upload = try await self.checkOutUploadURL(bucketId: credentials.bucketId)
                 let result = try await self.uploadFile(
                     fromFileAt: fileURL,
                     fileName: encodedPath,
                     sha1: sha1,
-                    contentLength: fileSize
+                    contentLength: fileSize,
+                    using: upload
                 )
+                self.checkIn(upload)
                 return result.fileId
             }
         } catch {
@@ -546,12 +637,14 @@ actor B2Service {
                 // Invalidate stale state so next attempt re-authorizes and gets a fresh upload URL
                 authorization = nil
                 uploadURL = nil
+                idleUploadURLs.removeAll()
                 try? await authorize(credentials: credentials)
             } catch let error as URLError where error.isTransient {
                 lastError = error
                 // Network-level failure — upload URL is likely stale, force refresh on next attempt
                 authorization = nil
                 uploadURL = nil
+                idleUploadURLs.removeAll()
                 try? await authorize(credentials: credentials)
             }
         }

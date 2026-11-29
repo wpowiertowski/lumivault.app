@@ -37,6 +37,10 @@ struct PipelineItem: Sendable {
     var encryptedSize: Int64?
     var par2Filename: String = ""
     var par2URL: URL?
+    /// The PAR2 index and volume files written for this item, in staging. Empty
+    /// when PAR2 did not run (or its names could not be confirmed), in which case
+    /// copy/upload fall back to listing staging for `par2Filename`'s companions.
+    var par2CompanionURLs: [URL] = []
     var storageLocations: [StorageLocation] = []
     var b2FileId: String?
     /// Fatal, stage-blocking error from an *upstream* phase (hash/encrypt/PAR2).

@@ -117,7 +117,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
     private let hasher = HasherService()
     private let thumbnailService = ThumbnailService()
     private let redundancyService = RedundancyService()
-    private let b2Service = B2Service()
+    private let b2Service: B2Service
     private let catalogService: CatalogService
     private let encryptionService: EncryptionService
 
@@ -132,14 +132,18 @@ class PipelinedImportCoordinator: @unchecked Sendable {
     /// volume is not enough; the catalog save has to be redirected too.
     private let catalogURL: URL
 
+    /// `b2Service` is injectable so tests can drive the upload stage against a
+    /// stubbed URLSession; production always uses the default.
     init(
         catalogService: CatalogService,
         encryptionService: EncryptionService,
-        catalogURL: URL = Constants.Paths.resolvedCatalogURL
+        catalogURL: URL = Constants.Paths.resolvedCatalogURL,
+        b2Service: B2Service = B2Service()
     ) {
         self.catalogService = catalogService
         self.encryptionService = encryptionService
         self.catalogURL = catalogURL
+        self.b2Service = b2Service
     }
 
     func importAlbum(
@@ -457,6 +461,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     settings: settings,
                     credentials: credentials,
                     recordsBySHA: recordsBySHA,
+                    memoryBudget: memoryBudget,
                     progress: progress
                 )
             }
@@ -1281,6 +1286,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 )
                 mutableItem.par2Filename = par2URL.lastPathComponent
                 mutableItem.par2URL = par2URL
+                mutableItem.par2CompanionURLs = Self.par2CompanionURLs(
+                    index: par2URL, protecting: item.activeFileURL, logicalName: snap.filename, staging: staging
+                )
 
                 let sha = snap.sha256
                 let par2Name = par2URL.lastPathComponent
@@ -1304,6 +1312,32 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             await outputCh.send(mutableItem)
         }
         await MainActor.run { _ = progress.activeStages.remove(.par2) }
+    }
+
+    /// The PAR2 set just written for an item, without listing staging: the names
+    /// are a pure function of the protected file's size and logical name. Falls
+    /// back to the directory listing if a predicted file is missing, so a naming
+    /// drift can only cost the old listing, never a companion.
+    nonisolated static func par2CompanionURLs(
+        index: URL, protecting fileURL: URL, logicalName: String, staging: URL
+    ) -> [URL] {
+        let fm = FileManager.default
+        if let size = (try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.intValue {
+            let names = RedundancyService.par2SetFilenames(logicalName: logicalName, dataSize: size)
+            let urls = [staging.appendingPathComponent(names.index), staging.appendingPathComponent(names.volume)]
+            if names.index == index.lastPathComponent, urls.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
+                return urls
+            }
+        }
+        return RedundancyService.companionFiles(forIndex: index.lastPathComponent, in: staging)
+    }
+
+    /// Companion files to mirror/upload for an item: the carried set when PAR2
+    /// recorded one, else the staging listing (the pre-existing behaviour).
+    nonisolated static func companions(of item: PipelineItem, staging: URL) -> [URL] {
+        item.par2CompanionURLs.isEmpty
+            ? RedundancyService.companionFiles(forIndex: item.par2Filename, in: staging)
+            : item.par2CompanionURLs
     }
 
     /// Ensure `dest` is a faithful copy of `source`, replacing any pre-existing
@@ -1392,10 +1426,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
                     // Copy PAR2 companion files (index + vol)
                     if !item.par2Filename.isEmpty {
-                        let companions = RedundancyService.companionFiles(
-                            forIndex: item.par2Filename, in: staging
-                        )
-                        for companion in companions {
+                        for companion in Self.companions(of: item, staging: staging) {
                             let cdest = destBase.appendingPathComponent(companion.lastPathComponent)
                             try Self.ensureFileMirrored(from: companion, to: cdest)
                         }
@@ -1448,6 +1479,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
     /// Uploads to B2. Network I/O is already async; only progress + record
     /// mutations need MainActor hops.
+    ///
+    /// Up to `Constants.Media.b2UploadConcurrency` items upload at once, and one
+    /// listing of the album's B2 folder replaces the per-file existence checks —
+    /// previously every photo cost ~6 sequential round-trips (exists, upload URL,
+    /// upload, then exists + upload for each PAR2 companion). What lands in the
+    /// bucket, and under which names, is unchanged.
     private nonisolated func runUploadStage(
         inputCh: AsyncChannel<PipelineItem>,
         outputCh: AsyncChannel<PipelineItem>,
@@ -1455,6 +1492,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         settings: ImportSettings,
         credentials: B2Credentials,
         recordsBySHA: RecordLookup,
+        memoryBudget: MemoryBudgetSemaphore,
         progress: PhotosImportProgress
     ) async {
         defer { outputCh.finish() }
@@ -1464,112 +1502,238 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             progress.activeStages.insert(.uploading)
         }
 
-        for await item in inputCh.stream {
-            await inputCh.consumed()
-            if Task.isCancelled { break }
+        let remoteBase = "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)"
+        // A failed listing is not an error: the index then answers "unknown" and
+        // each file falls back to the per-file existence check it always had.
+        let listing = try? await b2Service.listAllFiles(
+            bucketId: credentials.bucketId, credentials: credentials, prefix: remoteBase + "/"
+        )
+        let index = RemoteAlbumIndex(listing: listing)
 
-            var mutableItem = item
-            guard let snap = item.snapshot, item.error == nil else {
-                await outputCh.send(mutableItem)
-                continue
-            }
+        await withTaskGroup(of: PipelineItem.self) { group in
+            var inFlight = 0
+            for await item in inputCh.stream {
+                await inputCh.consumed()
+                if Task.isCancelled { break }
 
-            let remotePath = "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)/\(snap.filename)"
+                guard item.snapshot != nil, item.error == nil else {
+                    await outputCh.send(item)
+                    continue
+                }
 
-            do {
-                let alreadyExists = try await self.b2Service.fileExists(
-                    fileName: remotePath,
-                    bucketId: credentials.bucketId,
-                    credentials: credentials
-                )
-
-                if !alreadyExists {
-                    let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in
-                        Task { @MainActor in
-                            if attempt == 0 {
-                                progress.health = .normal
-                            } else {
-                                progress.health = .slow(.b2Retrying(attempt: attempt))
-                            }
-                        }
-                    }
-                    let fileId = try await self.b2Service.uploadImage(
-                        fileURL: item.activeFileURL,
-                        remotePath: remotePath,
-                        sha256: snap.sha256,
-                        credentials: credentials,
-                        onAttempt: uploadOnAttempt
+                if inFlight >= Constants.Media.b2UploadConcurrency, let done = await group.next() {
+                    inFlight -= 1
+                    await outputCh.send(done)
+                }
+                group.addTask {
+                    await self.uploadItem(
+                        item, remoteBase: remoteBase, staging: staging, credentials: credentials,
+                        index: index, recordsBySHA: recordsBySHA, memoryBudget: memoryBudget,
+                        progress: progress
                     )
-                    mutableItem.b2FileId = fileId
-                    let sha = snap.sha256
-                    await MainActor.run {
-                        if let record = recordsBySHA[sha] {
-                            record.b2FileId = fileId
-                        }
+                }
+                inFlight += 1
+            }
+            for await done in group {
+                await outputCh.send(done)
+            }
+        }
+        await MainActor.run { _ = progress.activeStages.remove(.uploading) }
+    }
+
+    /// Upload one item and its PAR2 companions. Never throws: failures are recorded
+    /// on the item and in `progress.errors`, as the sequential stage did.
+    private nonisolated func uploadItem(
+        _ item: PipelineItem,
+        remoteBase: String,
+        staging: URL,
+        credentials: B2Credentials,
+        index: RemoteAlbumIndex,
+        recordsBySHA: RecordLookup,
+        memoryBudget: MemoryBudgetSemaphore,
+        progress: PhotosImportProgress
+    ) async -> PipelineItem {
+        var mutableItem = item
+        guard let snap = item.snapshot else { return item }
+        let remotePath = "\(remoteBase)/\(snap.filename)"
+
+        // A large file uploads in parallel parts, each a `b2PartSize` buffer —
+        // reserve them against the same budget encryption and PAR2 use.
+        let uploadSize = max(snap.sizeBytes, item.encryptedSize ?? 0)
+        let budgetWeight = uploadSize > Constants.Media.b2LargeFileThreshold
+            ? Constants.Media.b2PartSize * Int64(B2Service.largeFilePartConcurrency)
+            : 0
+        await memoryBudget.acquire(budgetWeight)
+
+        do {
+            let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in
+                Task { @MainActor in
+                    if attempt == 0 {
+                        progress.health = .normal
+                    } else {
+                        progress.health = .slow(.b2Retrying(attempt: attempt))
                     }
-                } else {
-                    let sha = snap.sha256
-                    let needsBackfill: Bool = await MainActor.run {
-                        if let record = recordsBySHA[sha], record.b2FileId == nil {
-                            return true
-                        }
-                        return false
+                }
+            }
+            let primary = try await ensureRemote(
+                remotePath, from: item.activeFileURL, sha256: snap.sha256,
+                index: index, credentials: credentials, onAttempt: uploadOnAttempt
+            )
+            let sha = snap.sha256
+            if primary.uploaded, let fileId = primary.fileId {
+                mutableItem.b2FileId = fileId
+                await MainActor.run {
+                    if let record = recordsBySHA[sha] {
+                        record.b2FileId = fileId
                     }
-                    if needsBackfill {
+                }
+            } else {
+                let needsBackfill: Bool = await MainActor.run {
+                    if let record = recordsBySHA[sha], record.b2FileId == nil {
+                        return true
+                    }
+                    return false
+                }
+                if needsBackfill {
+                    var fileId = primary.fileId
+                    if fileId == nil {
                         let listings = try await self.b2Service.listAllFiles(
                             bucketId: credentials.bucketId,
                             credentials: credentials,
                             prefix: remotePath
                         )
-                        if let listing = listings.first(where: { $0.fileName == remotePath }) {
-                            let fileId = listing.fileId
-                            await MainActor.run {
-                                if let record = recordsBySHA[sha] {
-                                    record.b2FileId = fileId
-                                }
+                        fileId = listings.first(where: { $0.fileName == remotePath })?.fileId
+                    }
+                    if let fileId {
+                        await MainActor.run {
+                            if let record = recordsBySHA[sha] {
+                                record.b2FileId = fileId
                             }
                         }
                     }
                 }
-
-                // Upload PAR2 companion files (index + vol)
-                if !item.par2Filename.isEmpty {
-                    let companions = RedundancyService.companionFiles(
-                        forIndex: item.par2Filename, in: staging
-                    )
-                    let remoteBase = "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)"
-                    for companion in companions {
-                        let remoteName = "\(remoteBase)/\(companion.lastPathComponent)"
-                        let exists = try await self.b2Service.fileExists(
-                            fileName: remoteName,
-                            bucketId: credentials.bucketId,
-                            credentials: credentials
-                        )
-                        if !exists {
-                            _ = try await self.b2Service.uploadImage(
-                                fileURL: companion,
-                                remotePath: remoteName,
-                                sha256: "",
-                                credentials: credentials
-                            )
-                        }
-                    }
-                }
-
-                let fname = snap.filename
-                await MainActor.run {
-                    progress.filesUploaded += 1
-                    progress.currentFile = progress.filesUploaded
-                    progress.currentFilename = fname
-                }
-            } catch {
-                let errMsg = error.localizedDescription
-                mutableItem.error = errMsg
-                await MainActor.run { progress.errors.append(errMsg) }
             }
 
-            await outputCh.send(mutableItem)
+            // Upload PAR2 companion files (index + vol)
+            if !item.par2Filename.isEmpty {
+                for companion in Self.companions(of: item, staging: staging) {
+                    _ = try await ensureRemote(
+                        "\(remoteBase)/\(companion.lastPathComponent)", from: companion, sha256: "",
+                        index: index, credentials: credentials, onAttempt: nil
+                    )
+                }
+            }
+
+            let fname = snap.filename
+            await MainActor.run {
+                progress.filesUploaded += 1
+                progress.currentFile = progress.filesUploaded
+                progress.currentFilename = fname
+            }
+        } catch {
+            let errMsg = error.localizedDescription
+            mutableItem.error = errMsg
+            await MainActor.run { progress.errors.append(errMsg) }
         }
-        await MainActor.run { _ = progress.activeStages.remove(.uploading) }
+        await memoryBudget.release(budgetWeight)
+        return mutableItem
+    }
+
+    /// Make sure `remotePath` exists in the bucket, uploading `fileURL` if not.
+    /// `fileId` is the object's id when known; `uploaded` says whether this call
+    /// created it.
+    private nonisolated func ensureRemote(
+        _ remotePath: String,
+        from fileURL: URL,
+        sha256: String,
+        index: RemoteAlbumIndex,
+        credentials: B2Credentials,
+        onAttempt: (@Sendable (Int) -> Void)?
+    ) async throws -> (fileId: String?, uploaded: Bool) {
+        let claim = await index.claim(remotePath)
+        if case .exists(let fileId) = claim {
+            return (fileId, false)
+        }
+        do {
+            if claim == .unknown, try await b2Service.fileExists(
+                fileName: remotePath, bucketId: credentials.bucketId, credentials: credentials
+            ) {
+                await index.finish(remotePath, existsWithFileId: .some(nil))
+                return (nil, false)
+            }
+            let fileId = try await b2Service.uploadImage(
+                fileURL: fileURL,
+                remotePath: remotePath,
+                sha256: sha256,
+                credentials: credentials,
+                onAttempt: onAttempt
+            )
+            await index.finish(remotePath, existsWithFileId: .some(fileId))
+            return (fileId, true)
+        } catch {
+            await index.finish(remotePath, existsWithFileId: nil)
+            throw error
+        }
+    }
+
+}
+
+/// What an album's B2 folder holds, for one import's upload stage.
+///
+/// Seeded from a single listing so existing files are skipped without a request
+/// each. It also serializes uploads of the *same* remote path: byte-identical
+/// photos in one import resolve to one stored name, and with uploads running
+/// concurrently both copies could otherwise see "absent" and upload it twice.
+private actor RemoteAlbumIndex {
+    enum Claim: Equatable {
+        /// Present in the bucket; the id when known.
+        case exists(fileId: String?)
+        /// Absent per the listing — the caller uploads, then calls `finish`.
+        case absent
+        /// No listing to consult — the caller checks B2 itself, then calls `finish`.
+        case unknown
+    }
+
+    /// fileName -> fileId from the listing; nil when the listing failed.
+    private let listed: [String: String]?
+    /// Paths settled during this import: fileId when known, nil when only
+    /// existence is known.
+    private var settled: [String: String?] = [:]
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var inFlight: Set<String> = []
+
+    init(listing: [B2FileListing]?) {
+        listed = listing.map { files in
+            Dictionary(files.map { ($0.fileName, $0.fileId) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
+    /// Answer for `path`, waiting first if another item is mid-upload of it. A
+    /// non-`exists` answer obliges the caller to call `finish` exactly once.
+    func claim(_ path: String) async -> Claim {
+        while inFlight.contains(path) {
+            await withCheckedContinuation { waiters[path, default: []].append($0) }
+        }
+        if let known = settled[path] { return .exists(fileId: known) }
+        if let listed {
+            if let fileId = listed[path] { return .exists(fileId: fileId) }
+            inFlight.insert(path)
+            return .absent
+        }
+        inFlight.insert(path)
+        return .unknown
+    }
+
+    /// Settle a claim. `existsWithFileId` is `.some` when the path now exists
+    /// (with its id, if known) and nil when the attempt failed — a later claim
+    /// then gets to try again.
+    func finish(_ path: String, existsWithFileId: String??) {
+        if let fileId = existsWithFileId {
+            settled.updateValue(fileId, forKey: path)
+        }
+        inFlight.remove(path)
+        for waiter in waiters.removeValue(forKey: path) ?? [] {
+            waiter.resume()
+        }
     }
 }
