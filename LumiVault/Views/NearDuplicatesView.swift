@@ -125,8 +125,15 @@ struct NearDuplicatesView: View {
         groups = []
         scanComplete = false
 
+        // Snapshot on the main actor (SwiftData records are main-bound), cluster
+        // off it. Clustering is O(n²) over the library; run inline it froze the UI
+        // for the whole scan — `Task {}` here inherits the main actor.
+        let items = clusteringItems(allImages)
+        let threshold = nearDuplicateThreshold
         Task {
-            let result = findNearDuplicates(allImages)
+            let result = await Task.detached(priority: .userInitiated) {
+                NearDuplicateClustering.groups(from: items, threshold: threshold)
+            }.value
             groups = result
             scanComplete = true
             isScanning = false
@@ -218,8 +225,8 @@ struct NearDuplicatesView: View {
         }
     }
 
-    private func findNearDuplicates(_ images: [ImageRecord]) -> [NearDuplicateGroup] {
-        let items = images.compactMap { image -> NearDuplicateClustering.Item? in
+    private func clusteringItems(_ images: [ImageRecord]) -> [NearDuplicateClustering.Item] {
+        images.compactMap { image -> NearDuplicateClustering.Item? in
             guard let hash = image.perceptualHash else { return nil }
             return NearDuplicateClustering.Item(
                 sha256: image.sha256,
@@ -229,7 +236,6 @@ struct NearDuplicatesView: View {
                 hash: hash
             )
         }
-        return NearDuplicateClustering.groups(from: items, threshold: nearDuplicateThreshold)
     }
 }
 
@@ -237,8 +243,8 @@ struct NearDuplicatesView: View {
 
 /// Pure, view-independent near-duplicate clustering, extracted so the grouping logic
 /// can be unit-tested without SwiftData / a live view.
-enum NearDuplicateClustering {
-    struct Item {
+nonisolated enum NearDuplicateClustering {
+    struct Item: Sendable {
         let sha256: String
         let filename: String
         let sizeBytes: Int64
@@ -250,6 +256,20 @@ enum NearDuplicateClustering {
         var grouped = Set<String>()
         var result: [NearDuplicateGroup] = []
 
+        // Unpack each 8-byte hash once. Distances are then a XOR + popcount on
+        // integers instead of two `Data.withUnsafeBytes` loads per comparison,
+        // which mattered at O(n²). `distance` agrees with
+        // `PerceptualHash.hammingDistance` for every input, including malformed
+        // (non-8-byte) hashes, which are always 64 apart.
+        let words: [UInt64?] = items.map { item in
+            guard item.hash.count == 8 else { return nil }
+            return item.hash.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        }
+        func distance(_ i: Int, _ j: Int) -> Int {
+            guard let a = words[i], let b = words[j] else { return 64 }
+            return (a ^ b).nonzeroBitCount
+        }
+
         for i in 0..<items.count {
             let anchor = items[i]
             if grouped.contains(anchor.sha256) { continue }
@@ -257,7 +277,7 @@ enum NearDuplicateClustering {
             // Grow the cluster transitively: a candidate joins if it is within the
             // threshold of ANY current member, not just the anchor. This captures chains
             // like A≈B, B≈C where A≉C, which an anchor-only comparison would drop.
-            var memberHashes: [Data] = [anchor.hash]
+            var memberIndices: [Int] = [i]
             var members: [NearDuplicateGroup.Member] = [
                 NearDuplicateGroup.Member(
                     sha256: anchor.sha256,
@@ -274,18 +294,16 @@ enum NearDuplicateClustering {
                 for j in (i + 1)..<items.count {
                     let candidate = items[j]
                     if grouped.contains(candidate.sha256) { continue }
-                    guard memberHashes.contains(where: {
-                        PerceptualHash.hammingDistance($0, candidate.hash) < threshold
-                    }) else { continue }
+                    guard memberIndices.contains(where: { distance($0, j) < threshold }) else { continue }
 
                     members.append(NearDuplicateGroup.Member(
                         sha256: candidate.sha256,
                         filename: candidate.filename,
                         sizeBytes: candidate.sizeBytes,
                         albumName: candidate.albumName,
-                        distanceToFirst: PerceptualHash.hammingDistance(anchor.hash, candidate.hash)
+                        distanceToFirst: distance(i, j)
                     ))
-                    memberHashes.append(candidate.hash)
+                    memberIndices.append(j)
                     grouped.insert(candidate.sha256)
                     addedMember = true
                 }
@@ -303,11 +321,11 @@ enum NearDuplicateClustering {
 
 // MARK: - Models
 
-struct NearDuplicateGroup: Identifiable {
+nonisolated struct NearDuplicateGroup: Identifiable, Sendable {
     let id = UUID()
     var members: [Member]
 
-    struct Member: Identifiable {
+    struct Member: Identifiable, Sendable {
         let id = UUID()
         let sha256: String
         let filename: String

@@ -965,6 +965,103 @@ struct NearDuplicateClusteringTests {
         let groups = NearDuplicateClustering.groups(from: [item("a", [0x00])], threshold: 10)
         #expect(groups.isEmpty)
     }
+
+    /// The clustering algorithm as it was before it moved off the main actor and
+    /// to integer hashes — kept verbatim as the reference the new one must match.
+    private static func referenceGroups(
+        from items: [NearDuplicateClustering.Item], threshold: Int
+    ) -> [[(sha: String, distance: Int)]] {
+        var grouped = Set<String>()
+        var result: [[(sha: String, distance: Int)]] = []
+        for i in 0..<items.count {
+            let anchor = items[i]
+            if grouped.contains(anchor.sha256) { continue }
+            var memberHashes: [Data] = [anchor.hash]
+            var members: [(sha: String, distance: Int)] = [(anchor.sha256, 0)]
+            var addedMember = true
+            while addedMember {
+                addedMember = false
+                for j in (i + 1)..<items.count {
+                    let candidate = items[j]
+                    if grouped.contains(candidate.sha256) { continue }
+                    guard memberHashes.contains(where: {
+                        PerceptualHash.hammingDistance($0, candidate.hash) < threshold
+                    }) else { continue }
+                    members.append((candidate.sha256, PerceptualHash.hammingDistance(anchor.hash, candidate.hash)))
+                    memberHashes.append(candidate.hash)
+                    grouped.insert(candidate.sha256)
+                    addedMember = true
+                }
+            }
+            if members.count >= 2 {
+                grouped.insert(anchor.sha256)
+                result.append(members)
+            }
+        }
+        return result
+    }
+
+    /// Stored perceptual hashes are `Data` in existing stores and stay so; only the
+    /// in-memory comparison changed. Grouping and distances must be identical to
+    /// the previous implementation, including for malformed (non-8-byte) hashes.
+    @Test(arguments: [4, 10, 20])
+    func clusteringMatchesThePreviousImplementation(threshold: Int) {
+        var state: UInt64 = 0x1234_5678_9ABC_DEF1
+        func next() -> UInt64 {
+            state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+            return state &* 0x2545F4914F6CDD1D
+        }
+        var items: [NearDuplicateClustering.Item] = []
+        // 40 seeds, each with a few near variants (1–8 flipped bits), plus noise.
+        for seed in 0..<40 {
+            let base = next()
+            for variant in 0..<Int(next() % 4) + 1 {
+                var hash = base
+                for _ in 0..<Int(next() % 8) { hash ^= 1 << (next() % 64) }
+                var bytes = withUnsafeBytes(of: hash) { Data($0) }
+                if seed == 7 && variant == 0 { bytes = Data([1, 2, 3]) }  // malformed
+                items.append(NearDuplicateClustering.Item(
+                    sha256: "s\(seed)-\(variant)", filename: "f", sizeBytes: 1, albumName: "A", hash: bytes
+                ))
+            }
+        }
+        var rng = SeededGenerator(state: 42)
+        items.shuffle(using: &rng)
+
+        let expected = Self.referenceGroups(from: items, threshold: threshold)
+        let actual = NearDuplicateClustering.groups(from: items, threshold: threshold)
+
+        #expect(actual.count == expected.count)
+        for (got, want) in zip(actual, expected) {
+            #expect(got.members.map(\.sha256) == want.map(\.sha))
+            #expect(got.members.map(\.distanceToFirst) == want.map(\.distance))
+        }
+    }
+
+    /// The scan now runs in a detached task; clustering must be callable there.
+    @Test nonisolated func clusteringRunsOffTheMainActor() async {
+        let items = [Data([0, 0, 0, 0, 0, 0, 0, 0]), Data([1, 0, 0, 0, 0, 0, 0, 0])].enumerated().map {
+            NearDuplicateClustering.Item(sha256: "\($0.offset)", filename: "f", sizeBytes: 1, albumName: "A", hash: $0.element)
+        }
+        // Compiling this at all is the check: a main-actor-isolated or non-Sendable
+        // clustering API cannot be called from a detached task.
+        let groups = await Task.detached {
+            NearDuplicateClustering.groups(from: items, threshold: 10)
+        }.value
+        #expect(groups.count == 1)
+    }
+}
+
+/// Deterministic RNG so the shuffled clustering fixture is the same every run.
+nonisolated struct SeededGenerator: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
 }
 
 // MARK: - SwiftData Model Tests
@@ -3508,6 +3605,250 @@ struct HydrationTests {
         let albumCountAtScale = try context.fetchCount(FetchDescriptor<AlbumRecord>())
         #expect(afterSecondPass == 2000)
         #expect(albumCountAtScale == 1)
+    }
+
+    // MARK: Write-only-what-changed
+
+    /// Collects the identifiers every save of `context` reports as updated.
+    private final class SaveRecorder {
+        private let ids = OSAllocatedUnfairLock(initialState: [PersistentIdentifier]())
+        private var token: NSObjectProtocol?
+        var updated: [PersistentIdentifier] { ids.withLock { $0 } }
+
+        init(context: ModelContext) {
+            let ids = self.ids
+            token = NotificationCenter.default.addObserver(
+                forName: ModelContext.didSave, object: context, queue: nil
+            ) { note in
+                let key = ModelContext.NotificationKey.updatedIdentifiers.rawValue
+                let updated = note.userInfo?[key] as? [PersistentIdentifier] ?? []
+                ids.withLock { $0.append(contentsOf: updated) }
+            }
+        }
+
+        deinit { if let token { NotificationCenter.default.removeObserver(token) } }
+    }
+
+    /// Re-hydrating from a catalog that already matches the store must not touch
+    /// a single record. Every sync with remote changes re-runs this over the whole
+    /// library, and unconditional assignment saved (and re-rendered) all of it.
+    @Test func rehydratingAnUnchangedCatalogUpdatesNoRecords() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        var encrypted = image("cc", "three.heic")
+        encrypted.encryptionAlgorithm = "AES-256-GCM"
+        encrypted.encryptionKeyId = "key-1"
+        encrypted.encryptionNonce = Data(repeating: 7, count: 12).base64EncodedString()
+        var video = image("dd", "clip.mov")
+        video.mediaType = MediaType.video.rawValue
+        video.durationSeconds = 4.5
+        video.b2FileId = "b2-dd"
+        let catalog = makeCatalog(albums: [
+            "Trip": [image("aa", "one.heic"), image("bb", "two.heic"), encrypted],
+            "Beach": [image("aa", "one.heic"), video],
+        ])
+        SyncCoordinator.hydrate(catalog: catalog, into: context)
+
+        let recorder = SaveRecorder(context: context)
+        SyncCoordinator.hydrate(catalog: catalog, into: context)
+
+        #expect(recorder.updated.isEmpty, "unchanged hydration rewrote \(recorder.updated.count) record(s)")
+    }
+
+    /// The other half of the contract: a field that *did* change in the catalog
+    /// still lands, and only its record is written.
+    @Test func rehydratingUpdatesExactlyTheRecordsWhoseCatalogFieldsChanged() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        SyncCoordinator.hydrate(
+            catalog: makeCatalog(albums: ["Trip": [image("aa", "one.heic"), image("bb", "two.heic")]]),
+            into: context
+        )
+
+        var healed = image("bb", "two.heic")
+        healed.b2FileId = "b2-new"  // e.g. a peer re-uploaded it after a B2 heal
+        let recorder = SaveRecorder(context: context)
+        SyncCoordinator.hydrate(
+            catalog: makeCatalog(albums: ["Trip": [image("aa", "one.heic"), healed]]),
+            into: context
+        )
+
+        let records = try context.fetch(FetchDescriptor<ImageRecord>())
+        let bb = try #require(records.first { $0.sha256 == "bb" })
+        let aa = try #require(records.first { $0.sha256 == "aa" })
+        #expect(bb.b2FileId == "b2-new")
+        #expect(aa.b2FileId == nil)
+        #expect(recorder.updated.contains(bb.persistentModelID))
+        #expect(!recorder.updated.contains(aa.persistentModelID))
+    }
+
+    /// Catalogs written before the encryption, video and `added_at` fields existed
+    /// must still hydrate — and re-hydrating one over records that carry those
+    /// fields must not clear them (absent keys mean "unknown", not "none").
+    @Test func legacyCatalogJSONHydratesAndKeepsNewerFields() throws {
+        let legacyJSON = """
+        {
+          "version": 1,
+          "last_updated": "2025-01-02T03:04:05Z",
+          "years": { "2025": { "months": { "01": { "days": { "02": { "albums": {
+            "Old Trip": {
+              "added_at": "2025-01-02T03:04:05Z",
+              "images": [
+                { "filename": "a.jpg", "sha256": "legacy-a", "size_bytes": 10, "par2_filename": "a.jpg.par2" },
+                { "filename": "v.mov", "sha256": "legacy-v", "size_bytes": 20, "par2_filename": "" }
+              ]
+            }
+          } } } } } } }
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let catalog = try decoder.decode(Catalog.self, from: Data(legacyJSON.utf8))
+
+        let container = try makeContainer()
+        let context = container.mainContext
+        // A newer app already knows legacy-v is a video with a duration.
+        let known = ImageRecord(sha256: "legacy-v", filename: "v.mov", sizeBytes: 20,
+                                mediaType: .video, durationSeconds: 9)
+        context.insert(known)
+        try context.save()
+
+        SyncCoordinator.hydrate(catalog: catalog, into: context)
+
+        let records = try context.fetch(FetchDescriptor<ImageRecord>())
+        #expect(records.count == 2)
+        let a = try #require(records.first { $0.sha256 == "legacy-a" })
+        #expect(a.mediaType == .image)
+        #expect(!a.isEncrypted)
+        #expect(a.albums.map(\.name) == ["Old Trip"])
+        #expect(known.mediaType == .video)
+        #expect(known.durationSeconds == 9)
+    }
+}
+
+// MARK: - Main-thread work moved off the main actor (Tier 2)
+
+@Suite
+@MainActor
+struct OffMainCatalogWorkTests {
+
+    private func makeScratchDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-offmain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// `CatalogService.load` now decodes on its own executor instead of hopping to
+    /// the main actor. The result must be exactly what `Catalog.load` produces,
+    /// including for a catalog in the pre-tombstone, pre-video shape.
+    @Test func catalogServiceLoadMatchesDirectDecodeForCurrentAndLegacyCatalogs() async throws {
+        let dir = try makeScratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let current = TestFixtures.catalog()
+        let currentURL = dir.appendingPathComponent("current.json")
+        try current.save(to: currentURL)
+
+        let legacyURL = dir.appendingPathComponent("legacy.json")
+        try Data("""
+        { "version": 1, "last_updated": "2024-05-06T07:08:09Z",
+          "years": { "2024": { "months": { "05": { "days": { "06": { "albums": {
+            "Legacy": { "added_at": "2024-05-06T07:08:09Z", "images": [
+              { "filename": "x.heic", "sha256": "x1", "size_bytes": 3, "par2_filename": "x.heic.par2" }
+            ] } } } } } } } } }
+        """.utf8).write(to: legacyURL)
+
+        for url in [currentURL, legacyURL] {
+            let service = CatalogService()
+            try await service.load(from: url)
+            let loaded = await service.currentCatalog()
+            #expect(loaded == (try Catalog.load(from: url)))
+        }
+        let legacy = try Catalog.load(from: legacyURL)
+        #expect(legacy.deletions == nil)
+        #expect(legacy.years["2024"]?.months["05"]?.days["06"]?.albums["Legacy"]?.images.first?.mediaType == nil)
+    }
+
+    /// The launch integrity check runs off the main actor now; it must still
+    /// detect, repair (via the catalog's own PAR2 sidecar) and report.
+    @Test func launchIntegrityCheckStillValidatesAndRepairsOffMain() async throws {
+        let dir = try makeScratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        try TestFixtures.catalog().save(to: url)
+        let pristine = try Data(contentsOf: url)
+
+        #expect(await SyncCoordinator.verifyCatalogIntegrity(at: url) == .valid)
+
+        var damaged = pristine
+        damaged[damaged.count / 2] ^= 0xFF
+        try damaged.write(to: url)
+        #expect(await SyncCoordinator.verifyCatalogIntegrity(at: url) == .repaired)
+        #expect(try Data(contentsOf: url) == pristine)
+
+        try FileManager.default.removeItem(at: Catalog.checksumURL(for: url))
+        #expect(await SyncCoordinator.verifyCatalogIntegrity(at: url) == .checksumMissing)
+    }
+}
+
+// MARK: - Sidebar B2 stats and grid order (Tier 2)
+
+@Suite
+@MainActor
+struct ViewDerivedStateTests {
+
+    private func makeContainer() throws -> ModelContainer {
+        try ModelContainer(
+            for: ImageRecord.self, AlbumRecord.self, VolumeRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+    }
+
+    @Test func b2UploadStatsSplitsByUploadStateInOnePass() {
+        let images = [
+            ImageRecord(sha256: "a", filename: "a", sizeBytes: 100, b2FileId: "f-a"),
+            ImageRecord(sha256: "b", filename: "b", sizeBytes: 50),
+            ImageRecord(sha256: "c", filename: "c", sizeBytes: 25, b2FileId: "f-c"),
+            ImageRecord(sha256: "d", filename: "d", sizeBytes: 5),
+        ]
+        let stats = B2UploadStats(images)
+        #expect(stats.uploadedCount == 2)
+        #expect(stats.uploadedBytes == 125)
+        #expect(stats.pendingCount == 2)
+        #expect(stats.pendingBytes == 55)
+        #expect(B2UploadStats([]) == B2UploadStats([]))
+    }
+
+    @Test func gridOrderIsByAddedAtAndRecomputesOnlyWhenMembershipChanges() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let album = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "20")
+        context.insert(album)
+        let records = [3, 1, 2].map { offset in
+            ImageRecord(sha256: "s\(offset)", filename: "f\(offset)", sizeBytes: 1,
+                        addedAt: base.addingTimeInterval(Double(offset)), albums: [album])
+        }
+        records.forEach(context.insert)
+        try context.save()
+
+        let cache = GridOrderCache()
+        #expect(cache.ordered(album.images).map(\.sha256) == ["s1", "s2", "s3"])
+
+        // Same members, different relationship order: served from the memo.
+        #expect(cache.ordered(album.images.reversed()).map(\.sha256) == ["s1", "s2", "s3"])
+
+        // Membership change: re-sorted with the newcomer in date order.
+        let early = ImageRecord(sha256: "s0", filename: "f0", sizeBytes: 1, addedAt: base, albums: [album])
+        context.insert(early)
+        try context.save()
+        #expect(cache.ordered(album.images).map(\.sha256) == ["s0", "s1", "s2", "s3"])
+
+        // Removal is a membership change too.
+        context.delete(records[0]) // s3
+        try context.save()
+        #expect(cache.ordered(album.images).map(\.sha256) == ["s0", "s1", "s2"])
     }
 }
 

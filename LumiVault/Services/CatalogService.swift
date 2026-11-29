@@ -9,10 +9,11 @@ actor CatalogService {
 
     // MARK: - Load / Save
 
+    /// Decodes on this actor's executor. `Catalog` is nonisolated, so there is no
+    /// reason to hop to the main actor — doing so blocked the UI for the whole
+    /// decode of a multi-MB catalog on launch, after every sync and on each import.
     func load(from url: URL) async throws {
-        catalog = try await MainActor.run {
-            try Catalog.load(from: url)
-        }
+        catalog = try Catalog.load(from: url)
     }
 
     /// Persist the catalog plus its .sha256/.par2 sidecars. Runs on this

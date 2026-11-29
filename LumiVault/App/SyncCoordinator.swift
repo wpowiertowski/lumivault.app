@@ -72,9 +72,10 @@ final class SyncCoordinator: @unchecked Sendable {
         // Load local catalog
 
         // Verify catalog integrity before loading
+        // Off the main actor: verification reads and hashes the whole catalog (and
+        // may run a PAR2 repair), which held up the first frames of every launch.
         if FileManager.default.fileExists(atPath: catalogURL.path) {
-            let status = await MainActor.run { Catalog.verifyIntegrity(at: catalogURL) }
-            await MainActor.run { catalogIntegrity = status }
+            catalogIntegrity = await Self.verifyCatalogIntegrity(at: catalogURL)
         }
 
         try? await catalogService.load(from: catalogURL)
@@ -124,6 +125,15 @@ final class SyncCoordinator: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// `Catalog.verifyIntegrity` on a background thread. Separate from `setup()`
+    /// so it can be tested without the iCloud and legacy-migration side effects
+    /// `setup()` carries.
+    nonisolated static func verifyCatalogIntegrity(at url: URL) async -> Catalog.IntegrityStatus {
+        await Task.detached(priority: .userInitiated) {
+            Catalog.verifyIntegrity(at: url)
+        }.value
     }
 
     // MARK: - Public API
@@ -225,10 +235,12 @@ final class SyncCoordinator: @unchecked Sendable {
             catalog = try await backupService.restoreFromFile(url: url)
         }
 
-        // Save restored catalog locally
-        try await MainActor.run {
-            try catalog.save(to: catalogURL)
-        }
+        // Save restored catalog locally — off the main actor: the save encodes the
+        // catalog and generates its PAR2 sidecar.
+        let url = catalogURL
+        try await Task.detached(priority: .userInitiated) {
+            try catalog.save(to: url)
+        }.value
 
         // Reload into catalog service
         try await catalogService.load(from: catalogURL)
@@ -443,18 +455,22 @@ final class SyncCoordinator: @unchecked Sendable {
                 let nonce = catalogImage.encryptionNonce.flatMap { Data(base64Encoded: $0) }
                 let isEncrypted = catalogImage.encryptionAlgorithm != nil
                 if let existing = imagesBySHA[catalogImage.sha256] {
-                    existing.filename = catalogImage.filename
-                    existing.sizeBytes = catalogImage.sizeBytes
-                    existing.par2Filename = catalogImage.par2Filename
-                    existing.b2FileId = catalogImage.b2FileId
-                    existing.isEncrypted = isEncrypted
-                    existing.encryptionKeyId = catalogImage.encryptionKeyId
-                    existing.encryptionNonce = nonce
+                    // Assign only what differs. Every SwiftData setter marks the
+                    // record dirty and notifies observers whether or not the value
+                    // changed, so the unconditional writes made each sync save the
+                    // whole library and re-render every view showing it.
+                    assignIfChanged(\.filename, catalogImage.filename, on: existing)
+                    assignIfChanged(\.sizeBytes, catalogImage.sizeBytes, on: existing)
+                    assignIfChanged(\.par2Filename, catalogImage.par2Filename, on: existing)
+                    assignIfChanged(\.b2FileId, catalogImage.b2FileId, on: existing)
+                    assignIfChanged(\.isEncrypted, isEncrypted, on: existing)
+                    assignIfChanged(\.encryptionKeyId, catalogImage.encryptionKeyId, on: existing)
+                    assignIfChanged(\.encryptionNonce, nonce, on: existing)
                     if let mediaTypeRaw = catalogImage.mediaType {
-                        existing.mediaTypeRaw = mediaTypeRaw
+                        assignIfChanged(\.mediaTypeRaw, mediaTypeRaw, on: existing)
                     }
                     if let duration = catalogImage.durationSeconds {
-                        existing.durationSeconds = duration
+                        assignIfChanged(\.durationSeconds, duration, on: existing)
                     }
                     // Add the membership for the album currently being hydrated.
                     // Under the old to-one relationship this was an assignment, so
@@ -500,8 +516,13 @@ final class SyncCoordinator: @unchecked Sendable {
         // and pruning its membership would delete the album it was just filed into.
         for record in imagesBySHA.values {
             guard let declared = catalogAlbumKeysBySHA[record.sha256] else { continue }
-            record.albums.removeAll { album in
+            let undeclared: (AlbumRecord) -> Bool = { album in
                 !declared.contains("\(album.year)/\(album.month)/\(album.day)/\(album.name)")
+            }
+            // `removeAll` writes the relationship back even when it removes nothing,
+            // dirtying every record — only mutate when there is something to prune.
+            if record.albums.contains(where: undeclared) {
+                record.albums.removeAll(where: undeclared)
             }
         }
 
@@ -538,6 +559,18 @@ final class SyncCoordinator: @unchecked Sendable {
             Logger(subsystem: "app.lumivault", category: "sync").warning(
                 "Skipped \(skippedCount, privacy: .public) catalog entr\(skippedCount == 1 ? "y" : "ies", privacy: .public) with unsafe path components during hydration."
             )
+        }
+    }
+
+    /// Write `value` only when it differs from what the record holds.
+    @MainActor
+    private static func assignIfChanged<Value: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<ImageRecord, Value>,
+        _ value: Value,
+        on record: ImageRecord
+    ) {
+        if record[keyPath: keyPath] != value {
+            record[keyPath: keyPath] = value
         }
     }
 
