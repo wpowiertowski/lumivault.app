@@ -452,6 +452,31 @@ struct PipelineOrchestrationTests {
         #expect(!FileManager.default.fileExists(atPath: beachFile.path), "the last one's removal kept the file")
     }
 
+    /// A file already at the photo's path is adopted only when it's plainly the
+    /// photo's: unencrypted and the same size. Another size there (another
+    /// upload, another Mac's ciphertext) is uploaded over, not recorded as this
+    /// photo's.
+    @Test(arguments: [true, false])
+    func aFileAtThePathIsAdoptedOnlyAtTheRightSize(sameSize: Bool) async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let b2 = FakeB2Bucket()
+        let url = try #require(try h.makeImages(count: 1).first)
+        let size = try #require((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value)
+        let existing = b2.put("2026/07/28/Trip/\(url.lastPathComponent)", size: sameSize ? size : size + 16)
+
+        try await h.makeCoordinator(b2: b2).importFiles(urls: [url], settings: h.settings(b2: b2),
+                                                        modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+        if sameSize {
+            #expect(b2.uploads.isEmpty)
+            #expect(record.b2FileId == existing)
+        } else {
+            #expect(b2.uploads == ["2026/07/28/Trip/\(record.filename)"])
+            #expect(record.b2FileId != existing, "recorded a file of another size as the photo's")
+        }
+    }
+
     /// A photo imported into a second album gets its own B2 file at that album's
     /// path. That album's entry records it, and the record keeps its first album's
     /// — the upload used to take the record over, so deleting the second album
@@ -1149,4 +1174,344 @@ final class FakeB2Protocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+}
+
+// MARK: - B2 upload stage (concurrency, one listing, unchanged bucket layout)
+//
+// Drives the real pipeline with `uploadToB2` on, against an in-memory B2 bucket
+// behind a URLProtocol. Nothing leaves the process: the coordinator's B2Service is
+// built on a session whose only protocol class is `FakeB2URLProtocol`, and the
+// harness still pins every copy to its temp volume and its own catalog.json.
+
+/// In-memory B2 bucket. Static because URLProtocol instances are created by the
+/// loading system; the suite using it is `.serialized`, and no other suite
+/// registers this protocol class.
+final class FakeB2URLProtocol: URLProtocol, @unchecked Sendable {
+    struct Object { let fileId: String; let size: Int }
+
+    final class State: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _objects: [String: Object] = [:]
+        private var _uploadCounts: [String: Int] = [:]
+        private var _listPrefixes: [String] = []
+        private var _uploadURLRequests = 0
+        private var _inFlightUploads = 0
+        private var _maxInFlightUploads = 0
+        private var nextId = 0
+        var uploadLatency: TimeInterval = 0
+        /// Album listings (prefix ending in "/") answer 503 when set — the
+        /// per-file fallback still lists by full path and must keep working.
+        var failAlbumListing = false
+
+        func locked<T>(_ body: (State) -> T) -> T { lock.lock(); defer { lock.unlock() }; return body(self) }
+
+        var objects: [String: Object] { locked { $0._objects } }
+        var uploadCounts: [String: Int] { locked { $0._uploadCounts } }
+        var listPrefixes: [String] { locked { $0._listPrefixes } }
+        var uploadURLRequests: Int { locked { $0._uploadURLRequests } }
+        var maxInFlightUploads: Int { locked { $0._maxInFlightUploads } }
+
+        func seed(_ name: String) {
+            locked { $0.nextId += 1; $0._objects[name] = Object(fileId: "seeded-\($0.nextId)", size: 1) }
+        }
+
+        fileprivate func list(prefix: String?, start: String?, max: Int) -> (names: [(String, Object)], next: String?) {
+            locked { s in
+                s._listPrefixes.append(prefix ?? "")
+                let all = s._objects.keys.sorted()
+                    .filter { prefix == nil || $0.hasPrefix(prefix!) }
+                    .filter { start == nil || $0 >= start! }
+                let page = Array(all.prefix(max))
+                let next = all.count > max ? all[max] : nil
+                return (page.map { ($0, s._objects[$0]!) }, next)
+            }
+        }
+
+        fileprivate func issueUploadURL() -> Int { locked { $0._uploadURLRequests += 1; return $0._uploadURLRequests } }
+
+        fileprivate func beginUpload() {
+            locked { $0._inFlightUploads += 1; $0._maxInFlightUploads = Swift.max($0._maxInFlightUploads, $0._inFlightUploads) }
+        }
+
+        fileprivate func endUpload(name: String, size: Int) -> String {
+            locked { s in
+                s._inFlightUploads -= 1
+                s.nextId += 1
+                let id = "fake-\(s.nextId)"
+                s._objects[name] = Object(fileId: id, size: size)
+                s._uploadCounts[name, default: 0] += 1
+                return id
+            }
+        }
+    }
+
+    nonisolated(unsafe) static var state = State()
+    private var stopped = false
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() { stopped = true }
+
+    override func startLoading() {
+        let state = Self.state
+        let path = request.url?.path ?? ""
+        if path.hasSuffix("/b2_authorize_account") {
+            return respond(200, [
+                "authorizationToken": "fake-auth", "apiUrl": "https://api.fake-b2.test",
+                "downloadUrl": "https://f.fake-b2.test", "recommendedPartSize": 100_000_000
+            ])
+        }
+        if path.hasSuffix("/b2_list_file_names") {
+            let body = bodyJSON(from: request) as? [String: Any] ?? [:]
+            let prefix = body["prefix"] as? String
+            if state.failAlbumListing, prefix?.hasSuffix("/") == true {
+                return respond(503, ["code": "service_unavailable", "message": "listing down"])
+            }
+            let page = state.list(prefix: prefix, start: body["startFileName"] as? String,
+                                  max: body["maxFileCount"] as? Int ?? 1000)
+            var json: [String: Any] = ["files": page.names.map { name, object in
+                ["fileId": object.fileId, "fileName": name, "contentLength": object.size] as [String: Any]
+            }]
+            json["nextFileName"] = page.next ?? NSNull()
+            return respond(200, json)
+        }
+        if path.hasSuffix("/b2_get_upload_url") {
+            let n = state.issueUploadURL()
+            return respond(200, ["uploadUrl": "https://pod.fake-b2.test/upload/\(n)", "authorizationToken": "up-\(n)"])
+        }
+        if path.contains("/upload/") {
+            // The header is percent-encoded on the wire; B2 stores the decoded name.
+            let encoded = request.value(forHTTPHeaderField: "X-Bz-File-Name") ?? ""
+            let name = encoded.removingPercentEncoding ?? encoded
+            let size = Int(request.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
+            state.beginUpload()
+            let deliver = { [weak self] in
+                let id = state.endUpload(name: name, size: size)
+                self?.respond(200, ["fileId": id, "fileName": name, "contentSha1": "none"])
+            }
+            if state.uploadLatency > 0 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + state.uploadLatency, execute: deliver)
+            } else {
+                deliver()
+            }
+            return
+        }
+        respond(404, ["code": "not_found", "message": path])
+    }
+
+    private func respond(_ status: Int, _ json: [String: Any]) {
+        guard !stopped else { return }
+        let data = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@Suite(.serialized)
+@MainActor
+struct PipelineB2UploadTests {
+
+    let credentials = B2Credentials(
+        applicationKeyId: "fake-key", applicationKey: "fake-secret",
+        bucketId: "fake-bucket", bucketName: "fake-bucket-name"
+    )
+
+    private func makeB2Service() -> B2Service {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FakeB2URLProtocol.self]
+        return B2Service(session: URLSession(configuration: config))
+    }
+
+    private func coordinator(_ h: PipelineHarness, b2: B2Service) -> PipelinedImportCoordinator {
+        PipelinedImportCoordinator(
+            catalogService: h.catalogService, encryptionService: h.encryptionService,
+            catalogURL: h.catalogURL, b2Service: b2
+        )
+    }
+
+    private func b2Settings(_ h: PipelineHarness, album: String = "Trip", par2: Bool = true) -> ImportSettings {
+        var s = h.settings(albumName: album)
+        s.generatePAR2 = par2
+        s.uploadToB2 = true
+        s.b2Credentials = credentials
+        return s
+    }
+
+    /// The full set of remote names one record should produce: the file plus its
+    /// PAR2 index and volume, under the date/album prefix — the layout existing
+    /// buckets already use.
+    private func expectedRemoteNames(for record: ImageRecord, album: String) throws -> Set<String> {
+        let base = "2026/07/28/\(album)"
+        var names: Set<String> = ["\(base)/\(record.filename)"]
+        if !record.par2Filename.isEmpty {
+            let names2 = RedundancyService.par2SetFilenames(logicalName: record.filename, dataSize: Int(record.sizeBytes))
+            #expect(names2.index == record.par2Filename)
+            names.insert("\(base)/\(names2.index)")
+            names.insert("\(base)/\(names2.volume)")
+        }
+        return names
+    }
+
+    @Test func everyFileAndCompanionIsUploadedOnceUnderTheExistingLayout() async throws {
+        FakeB2URLProtocol.state = .init()
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 6)
+
+        try await coordinator(h, b2: makeB2Service()).importFiles(
+            urls: urls, settings: b2Settings(h), modelContext: h.context, progress: h.progress
+        )
+
+        let state = FakeB2URLProtocol.state
+        let records = try h.records()
+        #expect(records.count == 6)
+        #expect(h.progress.errors.isEmpty, "\(h.progress.errors)")
+        #expect(h.progress.filesUploaded == 6)
+
+        var expected = Set<String>()
+        for record in records { expected.formUnion(try expectedRemoteNames(for: record, album: "Trip")) }
+        #expect(Set(state.objects.keys) == expected)
+        #expect(state.uploadCounts.values.allSatisfy { $0 == 1 }, "re-uploaded: \(state.uploadCounts.filter { $0.value > 1 })")
+
+        // Each record's b2FileId is the id B2 assigned to *its* file, and the
+        // catalog carries the same id.
+        let catalog = await h.catalogService.currentCatalog()
+        let entries = catalog.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images ?? []
+        for record in records {
+            let object = try #require(state.objects["2026/07/28/Trip/\(record.filename)"])
+            #expect(record.b2FileId == object.fileId)
+            #expect(entries.first { $0.sha256 == record.sha256 }?.b2FileId == object.fileId)
+        }
+
+        // One listing of the album folder, instead of an existence check per file
+        // and per companion (18 here).
+        #expect(state.listPrefixes == ["2026/07/28/Trip/"])
+        // Upload URLs are reused: at most one per concurrent upload, not one per file.
+        #expect(state.uploadURLRequests <= Constants.Media.b2UploadConcurrency)
+    }
+
+    /// A second Mac (fresh store) importing the same album finds everything in
+    /// the bucket: nothing is re-uploaded and each record gets the existing id
+    /// from the listing. The album name has a space, so this also pins that the
+    /// listing prefix and the stored names agree on the raw (unencoded) path.
+    @Test func filesAlreadyInTheBucketAreSkippedAndTheirIdsBackfilled() async throws {
+        FakeB2URLProtocol.state = .init()
+        let album = "Summer Trip"
+
+        let first = try PipelineHarness()
+        defer { first.cleanup() }
+        let urls = try first.makeImages(count: 4)
+        try await coordinator(first, b2: makeB2Service()).importFiles(
+            urls: urls, settings: b2Settings(first, album: album), modelContext: first.context, progress: first.progress
+        )
+        let afterFirst = FakeB2URLProtocol.state.uploadCounts
+        #expect(afterFirst.count == 12)
+        #expect(afterFirst.keys.allSatisfy { $0.hasPrefix("2026/07/28/Summer Trip/") })
+
+        let second = try PipelineHarness()
+        defer { second.cleanup() }
+        for url in urls {
+            try FileManager.default.copyItem(at: url, to: second.root.appendingPathComponent(url.lastPathComponent))
+        }
+        let secondURLs = urls.map { second.root.appendingPathComponent($0.lastPathComponent) }
+        try await coordinator(second, b2: makeB2Service()).importFiles(
+            urls: secondURLs, settings: b2Settings(second, album: album), modelContext: second.context, progress: second.progress
+        )
+
+        let state = FakeB2URLProtocol.state
+        #expect(state.uploadCounts == afterFirst, "second import re-uploaded files already in the bucket")
+        #expect(second.progress.errors.isEmpty, "\(second.progress.errors)")
+        for record in try second.records() {
+            #expect(record.b2FileId == state.objects["2026/07/28/\(album)/\(record.filename)"]?.fileId)
+        }
+    }
+
+    @Test func uploadsOverlapButStayWithinTheConcurrencyLimit() async throws {
+        FakeB2URLProtocol.state = .init()
+        FakeB2URLProtocol.state.uploadLatency = 0.15
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 8)
+
+        try await coordinator(h, b2: makeB2Service()).importFiles(
+            urls: urls, settings: b2Settings(h, par2: false), modelContext: h.context, progress: h.progress
+        )
+
+        let state = FakeB2URLProtocol.state
+        #expect(state.uploadCounts.count == 8)
+        #expect(state.maxInFlightUploads > 1, "uploads never overlapped")
+        #expect(state.maxInFlightUploads <= Constants.Media.b2UploadConcurrency)
+        #expect(try h.records().allSatisfy { $0.b2FileId != nil })
+    }
+
+    /// Byte-identical photos in one import resolve to one stored file. With
+    /// uploads running concurrently, both copies must still upload it once.
+    @Test func identicalBytesInOneImportUploadOnceEvenWhenConcurrent() async throws {
+        FakeB2URLProtocol.state = .init()
+        FakeB2URLProtocol.state.uploadLatency = 0.15
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let original = try h.writeImage(named: "same.jpg", seed: 3)
+        let copy = h.root.appendingPathComponent("same-copy.jpg")
+        try FileManager.default.copyItem(at: original, to: copy)
+
+        try await coordinator(h, b2: makeB2Service()).importFiles(
+            urls: [original, copy], settings: b2Settings(h), modelContext: h.context, progress: h.progress
+        )
+
+        let state = FakeB2URLProtocol.state
+        #expect(try h.records().count == 1)
+        #expect(state.uploadCounts.count == 3) // file + .par2 + .vol
+        #expect(state.uploadCounts.values.allSatisfy { $0 == 1 }, "\(state.uploadCounts)")
+        #expect(h.progress.errors.isEmpty, "\(h.progress.errors)")
+    }
+
+    /// If the album listing fails, the stage falls back to per-file existence
+    /// checks — the behaviour it always had — rather than failing the import.
+    @Test func aFailedAlbumListingFallsBackToPerFileChecks() async throws {
+        FakeB2URLProtocol.state = .init()
+        FakeB2URLProtocol.state.failAlbumListing = true
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 3)
+
+        try await coordinator(h, b2: makeB2Service()).importFiles(
+            urls: urls, settings: b2Settings(h), modelContext: h.context, progress: h.progress
+        )
+
+        let state = FakeB2URLProtocol.state
+        #expect(h.progress.errors.isEmpty, "\(h.progress.errors)")
+        #expect(state.uploadCounts.count == 9)
+        #expect(state.uploadCounts.values.allSatisfy { $0 == 1 })
+        // The failed album listing, then one exact-path check per file and companion.
+        #expect(state.listPrefixes.filter { !$0.hasSuffix("/") }.count == 9)
+        #expect(try h.records().allSatisfy { $0.b2FileId != nil })
+    }
+
+    /// The PAR2 stage predicts its set's file names instead of listing staging.
+    /// The prediction must match what generation actually writes, or companions
+    /// would silently stop being mirrored.
+    @Test(arguments: [1, 4096, 8195, 95 * 4096 - 100, 2_100_000])
+    func predictedPAR2NamesMatchTheFilesGenerationWrites(size: Int) throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-par2-names-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("staged.bin")
+        try Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31) }).write(to: fileURL)
+
+        let logical = "IMG 0001~abcd1234.heic"
+        let index = try RedundancyService().generatePAR2(for: fileURL, outputDirectory: dir, logicalName: logical)
+        let written = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".par2") })
+        let predicted = RedundancyService.par2SetFilenames(logicalName: logical, dataSize: size)
+
+        #expect(written == [predicted.index, predicted.volume])
+        let carried = PipelinedImportCoordinator.par2CompanionURLs(
+            index: index, protecting: fileURL, logicalName: logical, staging: dir
+        )
+        #expect(Set(carried.map(\.lastPathComponent)) == written)
+    }
 }

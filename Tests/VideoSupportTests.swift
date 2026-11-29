@@ -3,6 +3,8 @@ import Foundation
 import SwiftData
 import AVFoundation
 import CoreVideo
+import CoreImage
+import ImageIO
 @testable import LumiVault
 
 // MARK: - Catalog Schema (video fields)
@@ -225,6 +227,44 @@ final class LargeFileStubURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+/// Like `LargeFileStubURLProtocol`, but delivers the response to part 1 of a
+/// large-file upload 0.3 s late, off the loading thread — a synchronous sleep in
+/// the responder would block the other part's request too, since stub requests
+/// are answered on one thread.
+final class DelayedPartStubURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var responder: (@Sendable (URLRequest) -> Result<(HTTPURLResponse, Data), Error>)?
+    private let stopped = Locked(false)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() { stopped.value = true }
+
+    override func startLoading() {
+        let isPartOne = request.url?.path.contains("/part/") == true
+            && request.value(forHTTPHeaderField: "X-Bz-Part-Number") == "1"
+        let deliver = { [self] in
+            guard !stopped.value else { return }
+            guard let responder = Self.responder else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            switch responder(request) {
+            case .success(let (response, data)):
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            case .failure(let error):
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+        if isPartOne {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3, execute: deliver)
+        } else {
+            deliver()
+        }
+    }
+}
+
 func makeLargeFileStubSession() -> URLSession {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [LargeFileStubURLProtocol.self]
@@ -425,10 +465,86 @@ struct B2LargeFileTests {
             sha256: "unused",
             credentials: credentials
         )
-        // 200 MB + 1 KB at 100 MB parts → parts 1, 2, 3.
+        // 200 MB + 1 KB at 100 MB parts → parts 1, 2, 3. Parts upload
+        // concurrently, so the order requests arrive in is not fixed; B2 assembles
+        // by part number. The finish call's SHA-1 order is pinned separately below.
         #expect(fileId == "large-route")
-        #expect(partNumbers.value == [1, 2, 3])
+        #expect(partNumbers.value.sorted() == [1, 2, 3])
         #expect(finished.value == true)
+    }
+
+    /// With parts in flight concurrently, a later part can finish first. The
+    /// `partSha1Array` sent to `b2_finish_large_file` must still list each part's
+    /// SHA-1 in part-number order, or B2 rejects the file.
+    @Test func concurrentPartsFinishWithSha1sInPartOrder() async throws {
+        DelayedPartStubURLProtocol.responder = nil
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedPartStubURLProtocol.self]
+        let service = B2Service(session: URLSession(configuration: config))
+
+        let partSize = Constants.Media.b2PartSize
+        let fileSize = Constants.Media.b2LargeFileThreshold + 1024
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("b2-order-\(UUID().uuidString).mov")
+        FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: fileURL)
+        try handle.truncate(atOffset: UInt64(fileSize))
+        // Mark each part so their SHA-1s differ (the rest stays sparse).
+        for part in 0..<3 {
+            try handle.seek(toOffset: UInt64(Int64(part) * partSize))
+            try handle.write(contentsOf: Data([UInt8(part + 1)]))
+        }
+        try handle.close()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        // Expected SHA-1 per part, read the same way the uploader reads parts.
+        var expectedSha1s: [String] = []
+        let reader = try FileHandle(forReadingFrom: fileURL)
+        for part in 0..<3 {
+            let offset = Int64(part) * partSize
+            try reader.seek(toOffset: UInt64(offset))
+            let chunk = try #require(try reader.read(upToCount: Int(min(partSize, fileSize - offset))))
+            expectedSha1s.append(B2Service.sha1Hash(of: chunk))
+        }
+        try reader.close()
+        #expect(Set(expectedSha1s).count == 3)
+
+        let finishSha1s = Locked<[String]?>(nil)
+        let completionOrder = Locked<[Int]>([])
+
+        DelayedPartStubURLProtocol.responder = { request in
+            switch request.url?.path ?? "" {
+            case let p where p.hasSuffix("/b2_authorize_account"):
+                return authorizeResponse(for: request)
+            case let p where p.hasSuffix("/b2_start_large_file"):
+                return jsonResponse(for: request, status: 200, json: ["fileId": "large-order"])
+            case let p where p.hasSuffix("/b2_get_upload_part_url"):
+                return jsonResponse(for: request, status: 200, json: [
+                    "uploadUrl": "https://pod.backblazeb2.com/part/order",
+                    "authorizationToken": "part-token"
+                ])
+            case let p where p.contains("/part/"):
+                let number = Int(request.value(forHTTPHeaderField: "X-Bz-Part-Number") ?? "") ?? -1
+                // Part 1's response is delivered late (see DelayedPartStubURLProtocol),
+                // so part 2, in flight alongside it, completes first.
+                completionOrder.mutate { $0.append(number) }
+                return jsonResponse(for: request, status: 200, json: ["partNumber": number])
+            case let p where p.hasSuffix("/b2_finish_large_file"):
+                finishSha1s.value = (bodyJSON(from: request) as? [String: Any])?["partSha1Array"] as? [String]
+                return jsonResponse(for: request, status: 200, json: [
+                    "fileId": "large-order", "fileName": "order.mov", "contentSha1": "none"
+                ])
+            default:
+                return failure(URLError(.badURL))
+            }
+        }
+
+        let fileId = try await service.uploadImage(
+            fileURL: fileURL, remotePath: "order.mov", sha256: "unused", credentials: credentials
+        )
+        #expect(fileId == "large-order")
+        #expect(completionOrder.value.first != 1, "parts did not overlap: \(completionOrder.value)")
+        #expect(finishSha1s.value == expectedSha1s)
     }
 
     // MARK: - Remote path encoding (regression: 519c0d1)
@@ -664,5 +780,140 @@ struct VideoThumbnailTests {
         await #expect(throws: Error.self) {
             _ = try await service.generateVideoThumbnail(for: bogusURL, sha256: "bogus")
         }
+    }
+}
+
+// MARK: - Import-time image work (Tier 3: one decode per photo, shared CIContext)
+
+@Suite
+struct ImportImageWorkTests {
+
+    private func scratch() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-imagework-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// A gradient JPEG with a feature, so downscaling and hashing see real content.
+    private func writeJPEG(at url: URL, width: Int, height: Int) throws {
+        let ctx = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        for x in stride(from: 0, to: width, by: 4) {
+            ctx.setFillColor(CGColor(red: Double(x) / Double(width), green: 0.4, blue: 1 - Double(x) / Double(width), alpha: 1))
+            ctx.fill(CGRect(x: x, y: 0, width: 4, height: height))
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 0, alpha: 1))
+        ctx.fillEllipse(in: CGRect(x: width / 4, y: height / 4, width: width / 3, height: height / 3))
+        let dest = try #require(CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(ctx.makeImage()), nil)
+        #expect(CGImageDestinationFinalize(dest))
+    }
+
+    private func decode(_ url: URL) throws -> CGImage {
+        let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+        return try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    }
+
+    /// RGBA bytes of `image` at its own size.
+    private func pixels(_ image: CGImage) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let ctx = try #require(CGContext(
+            data: &bytes, width: image.width, height: image.height, bitsPerComponent: 8,
+            bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return bytes
+    }
+
+    /// The 64 px list thumbnail is now downscaled from the 256 px grid one rather
+    /// than decoded again from the original. Its dimensions must match what the
+    /// previous ImageIO-only path produced (±1 px of rounding), and the picture
+    /// must be visually the same. The grid thumbnail's path is unchanged.
+    @Test(arguments: [(1000, 750), (750, 1000), (1200, 400), (300, 200), (40, 30)])
+    func listThumbnailMatchesTheDirectDecodeItReplaces(width: Int, height: Int) async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sourceURL = dir.appendingPathComponent("src.jpg")
+        try writeJPEG(at: sourceURL, width: width, height: height)
+
+        let service = ThumbnailService(cacheRoot: dir.appendingPathComponent("Thumbnails"))
+        let sha = String(repeating: "ab", count: 32)
+        try await service.generateThumbnail(for: sourceURL, sha256: sha)
+
+        // What the earlier release wrote for each size: ImageIO's own thumbnail.
+        let source = try #require(CGImageSourceCreateWithURL(sourceURL as CFURL, nil))
+        func direct(_ size: ThumbnailSize) throws -> CGImage {
+            try #require(CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceThumbnailMaxPixelSize: size.rawValue,
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true
+            ] as CFDictionary))
+        }
+
+        for size in [ThumbnailSize.grid, .list] {
+            let written = try decode(await service.cacheLocation(for: sha, size: size))
+            let reference = try direct(size)
+            #expect(abs(written.width - reference.width) <= 1, "\(size) width \(written.width) vs \(reference.width)")
+            #expect(abs(written.height - reference.height) <= 1, "\(size) height \(written.height) vs \(reference.height)")
+
+            // Same picture: compare at the reference's size, mean channel error.
+            guard written.width == reference.width, written.height == reference.height else { continue }
+            let a = try pixels(written), b = try pixels(reference)
+            let meanError = zip(a, b).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(a.count)
+            #expect(meanError < 8, "\(size) differs visually: mean channel error \(meanError)")
+        }
+    }
+
+    /// The previous `PerceptualHash.compute`, verbatim except for its name: a fresh
+    /// CIContext per call. Stored perceptual hashes in existing libraries came
+    /// from this, and near-duplicate matching compares new hashes against them.
+    private static func previousCompute(for url: URL) throws -> Data {
+        guard let ciImage = CIImage(contentsOf: url) else { throw PerceptualHash.PerceptualHashError.unreadable }
+        let context = CIContext()
+        let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: 9.0 / ciImage.extent.width, y: 8.0 / ciImage.extent.height))
+        let grayscale = scaled.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0])
+        var pixels = [UInt8](repeating: 0, count: 72)
+        context.render(grayscale, toBitmap: &pixels, rowBytes: 9, bounds: CGRect(x: 0, y: 0, width: 9, height: 8),
+                       format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
+        var bits: UInt64 = 0
+        for row in 0..<8 {
+            for col in 0..<8 where pixels[row * 9 + col] < pixels[row * 9 + col + 1] {
+                bits |= 1 << (row * 8 + col)
+            }
+        }
+        return Data(bytes: &bits, count: 8)
+    }
+
+    /// Sharing one CIContext must not change a single hash bit, including when
+    /// hashes are computed concurrently (the pipeline and a scan can overlap).
+    @Test func perceptualHashesAreIdenticalToThePreviousImplementation() async throws {
+        let dir = try scratch()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var urls: [URL] = []
+        for (i, dims) in [(640, 480), (480, 640), (1024, 256), (64, 64), (333, 777)].enumerated() {
+            let url = dir.appendingPathComponent("p\(i).jpg")
+            try writeJPEG(at: url, width: dims.0, height: dims.1)
+            urls.append(url)
+        }
+
+        for url in urls {
+            #expect(try PerceptualHash.compute(for: url) == (try Self.previousCompute(for: url)))
+        }
+
+        let expected = try urls.map { try Self.previousCompute(for: $0) }
+        let concurrent = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            for (i, url) in urls.enumerated() {
+                group.addTask { (i, try PerceptualHash.compute(for: url)) }
+            }
+            var result = [Data](repeating: Data(), count: urls.count)
+            for try await (i, hash) in group { result[i] = hash }
+            return result
+        }
+        #expect(concurrent == expected)
     }
 }

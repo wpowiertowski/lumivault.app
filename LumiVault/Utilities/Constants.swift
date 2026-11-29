@@ -248,6 +248,10 @@ enum Constants {
         nonisolated static let b2LargeFileThreshold: Int64 = 200 * 1024 * 1024
         /// Part size for B2 large-file uploads (minimum allowed is 5 MB).
         nonisolated static let b2PartSize: Int64 = 100 * 1024 * 1024
+        /// Files the import's upload stage sends to B2 at once. Photos are small
+        /// and each upload is mostly round-trip latency, so a few in flight
+        /// multiplies throughput; each one holds its own upload URL.
+        nonisolated static let b2UploadConcurrency = 3
 
         /// Ceiling on the total bytes of concurrent memory-heavy import work
         /// (encryption + GPU PAR2). The encryption and PAR2 stages each load a
