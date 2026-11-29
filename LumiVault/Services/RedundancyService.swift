@@ -239,6 +239,9 @@ actor RedundancyService {
     private static let redundancyPercentage: Double = 0.10
     private static let metalService: MetalPAR2Service? = MetalPAR2Service()
 
+    /// Whether generation can use the GPU path on this machine (tests branch on it).
+    nonisolated static var isGPUAvailable: Bool { metalService != nil }
+
     /// Generate standard PAR2 2.0 files for the given file.
     /// Returns the URL of the index file (.par2). A companion volume file
     /// (.vol0+N.par2) is also created in the same directory.
@@ -247,30 +250,57 @@ actor RedundancyService {
     /// is still computed from `fileURL`'s bytes — this only decouples the PAR2
     /// naming from the staging file so companions match the *stored* image name
     /// (which may be disambiguated to avoid same-filename collisions).
+    ///
+    /// `allowGPU: false` forces the CPU path. Production always passes the default;
+    /// tests use it to prove both paths emit byte-identical files.
     nonisolated func generatePAR2(
         for fileURL: URL,
         outputDirectory: URL,
         logicalName: String? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil,
-        cancelFlag: OSAllocatedUnfairLock<Bool>? = nil
+        cancelFlag: OSAllocatedUnfairLock<Bool>? = nil,
+        allowGPU: Bool = true
     ) throws -> URL {
-        let data = try Data(contentsOf: fileURL)
         let filename = logicalName ?? fileURL.lastPathComponent
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        let fileSize = Int(try handle.seekToEnd())
+        try handle.seek(toOffset: 0)
 
         // Block sizing — must be multiple of 4 for PAR2
-        let blockSize = Self.computeBlockSize(dataSize: data.count)
-        let blockCount = (data.count + blockSize - 1) / blockSize
+        let blockSize = Self.computeBlockSize(dataSize: fileSize)
+        let blockCount = (fileSize + blockSize - 1) / blockSize
         let recoveryBlockCount = max(1, Int(Double(blockCount) * Self.redundancyPercentage))
 
+        // One zero-padded copy of the file, read straight from disk into memory the
+        // GPU can use directly (or a plain allocation when there is no GPU path).
+        // Padding to whole blocks is what PAR2 specifies for the last block.
+        let paddedSize = blockCount * blockSize
+        let gpu = allowGPU ? Self.metalService : nil
+        let metalBuffer = gpu?.makeSharedBuffer(length: paddedSize)
+        let heapStorage: UnsafeMutableRawBufferPointer? = metalBuffer == nil
+            ? .allocate(byteCount: max(paddedSize, 1), alignment: 16)
+            : nil
+        defer { heapStorage?.deallocate() }
+        let storageBase = metalBuffer?.contents() ?? heapStorage!.baseAddress!
+        let storage = UnsafeMutableRawBufferPointer(start: storageBase, count: paddedSize)
+
+        try Self.readFully(handle, count: fileSize, into: storageBase)
+        if paddedSize > fileSize {
+            (storageBase + fileSize).initializeMemory(as: UInt8.self, repeating: 0, count: paddedSize - fileSize)
+        }
+        let padded = UnsafeRawBufferPointer(storage)
+        let fileBytes = UnsafeRawBufferPointer(rebasing: padded[0..<fileSize])
+
         // Compute file hashes
-        let hashFull = Array(Insecure.MD5.hash(data: data))
-        let hash16k = Array(Insecure.MD5.hash(data: data.prefix(16384)))
+        let hashFull = Array(Insecure.MD5.hash(data: fileBytes))
+        let hash16k = Array(Insecure.MD5.hash(data: UnsafeRawBufferPointer(rebasing: fileBytes.prefix(16384))))
 
         // Compute file ID: MD5(hash16k || length_u64LE || filename_bytes)
-        let fileID = Self.computeFileID(hash16k: hash16k, fileLength: UInt64(data.count), filename: filename)
+        let fileID = Self.computeFileID(hash16k: hash16k, fileLength: UInt64(fileSize), filename: filename)
 
-        // Compute per-block checksums (MD5 + CRC32)
-        let sliceChecksums = Self.computeSliceChecksums(data: data, blockSize: blockSize, blockCount: blockCount)
+        // Compute per-block checksums (MD5 + CRC32) over the zero-padded blocks
+        let sliceChecksums = Self.computeSliceChecksums(padded: padded, blockSize: blockSize, blockCount: blockCount)
 
         // Compute Set ID: MD5(main_packet_body)
         let setID = Self.computeSetID(blockSize: UInt64(blockSize), fileIDs: [fileID])
@@ -281,7 +311,7 @@ actor RedundancyService {
         let mainPacket = builder.mainPacket(blockSize: UInt64(blockSize), fileIDs: [fileID])
         let fileDescPacket = builder.fileDescPacket(
             fileID: fileID, hashFull: hashFull, hash16k: hash16k,
-            fileLength: UInt64(data.count), filename: filename
+            fileLength: UInt64(fileSize), filename: filename
         )
         let ifscPacket = builder.ifscPacket(fileID: fileID, entries: sliceChecksums)
         let creatorPacket = builder.creatorPacket()
@@ -289,28 +319,22 @@ actor RedundancyService {
         // Compute PAR2 Vandermonde source block bases
         let bases = GF16.sourceBlockBases(count: blockCount)
 
-        // Zero-pad data to full blocks for RS computation
-        var paddedData = data
-        let paddedSize = blockCount * blockSize
-        if paddedData.count < paddedSize {
-            paddedData.append(Data(repeating: 0, count: paddedSize - paddedData.count))
-        }
-
         // Generate recovery data using GF(2^16) Reed-Solomon
         let recoveryData: Data
-        if let metal = Self.metalService,
-           let gpuResult = metal.generateRecoveryData(
-               data: paddedData,
+        if let gpu, let metalBuffer,
+           let gpuResult = try gpu.generateRecoveryData(
+               dataBuffer: metalBuffer,
                blockSize: blockSize,
                blockCount: blockCount,
                recoveryBlockCount: recoveryBlockCount,
                bases: bases,
-               onProgress: onProgress
+               onProgress: onProgress,
+               cancelFlag: cancelFlag
            ) {
             recoveryData = gpuResult
         } else {
             recoveryData = try Self.generateRecoveryDataCPU(
-                data: paddedData,
+                data: padded,
                 blockSize: blockSize,
                 blockCount: blockCount,
                 recoveryBlockCount: recoveryBlockCount,
@@ -606,27 +630,41 @@ actor RedundancyService {
         return Array(Insecure.MD5.hash(data: body))
     }
 
+    /// `padded` is already zero-padded to `blockCount * blockSize`, which is what
+    /// PAR2 checksums for the final partial block.
     nonisolated private static func computeSliceChecksums(
-        data: Data, blockSize: Int, blockCount: Int
+        padded: UnsafeRawBufferPointer, blockSize: Int, blockCount: Int
     ) -> [(md5: [UInt8], crc32: UInt32)] {
         (0..<blockCount).map { b in
-            let start = b * blockSize
-            let end = min(start + blockSize, data.count)
-            var blockData = Data(data[start..<end])
-            // Zero-pad last block
-            if blockData.count < blockSize {
-                blockData.append(Data(repeating: 0, count: blockSize - blockData.count))
-            }
-            let md5 = Array(Insecure.MD5.hash(data: blockData))
-            let crc = CRC32.compute(blockData)
+            let block = UnsafeRawBufferPointer(rebasing: padded[(b * blockSize)..<((b + 1) * blockSize)])
+            let md5 = Array(Insecure.MD5.hash(data: block))
+            let crc = CRC32.compute(block.bindMemory(to: UInt8.self))
             return (md5, crc)
+        }
+    }
+
+    /// Read exactly `count` bytes from the start of `handle` into `destination`.
+    /// Throws if the file is shorter than `count` (it changed since it was sized).
+    nonisolated private static func readFully(_ handle: FileHandle, count: Int, into destination: UnsafeMutableRawPointer) throws {
+        let fd = handle.fileDescriptor
+        var offset = 0
+        while offset < count {
+            // Cap each read: read(2) rejects counts above INT_MAX.
+            let chunk = min(count - offset, 64 * 1024 * 1024)
+            let n = Darwin.read(fd, destination + offset, chunk)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw CocoaError(.fileReadUnknown, userInfo: [NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)])
+            }
+            if n == 0 { throw CocoaError(.fileReadCorruptFile) }
+            offset += n
         }
     }
 
     // MARK: - CPU Recovery Data Generation
 
     nonisolated private static func generateRecoveryDataCPU(
-        data: Data,
+        data: UnsafeRawBufferPointer,
         blockSize: Int,
         blockCount: Int,
         recoveryBlockCount: Int,
@@ -647,8 +685,8 @@ actor RedundancyService {
         let logTable = GF16.logTableBytes
         let antilogTable = GF16.antilogTableBytes
 
-        data.withUnsafeBytes { rawData in
-            nonisolated(unsafe) let dataBytes = rawData.bindMemory(to: UInt8.self)
+        do {
+            nonisolated(unsafe) let dataBytes = data.bindMemory(to: UInt8.self)
 
             let queue = OperationQueue()
             queue.maxConcurrentOperationCount = maxConcurrency
@@ -704,13 +742,13 @@ actor RedundancyService {
             throw CancellationError()
         }
 
-        // Convert UInt16 buffer to Data (little-endian)
-        var result = Data(capacity: recoveryBlockCount * blockSize)
-        for i in 0..<(recoveryBlockCount * wordsPerBlock) {
-            var word = recoveryBuffer[i].littleEndian
-            result.append(Data(bytes: &word, count: 2))
-        }
-        return result
+        // PAR2 stores words little-endian, which is the in-memory layout on every
+        // Mac — so the buffer's bytes are the output as-is. (This used to append one
+        // 2-byte Data per word.)
+        #if _endian(big)
+        for i in recoveryBuffer.indices { recoveryBuffer[i] = recoveryBuffer[i].littleEndian }
+        #endif
+        return Data(buffer: UnsafeBufferPointer(recoveryBuffer))
     }
 
     // MARK: - PAR2 File Discovery
