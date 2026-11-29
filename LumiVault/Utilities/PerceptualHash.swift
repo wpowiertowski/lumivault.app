@@ -3,6 +3,12 @@ import CoreImage
 import AppKit
 
 enum PerceptualHash {
+    /// One context for every hash. Creating a `CIContext` sets up a render
+    /// pipeline (Metal device, caches) and dominated the cost of hashing a small
+    /// image; this used to make a new one per photo. `CIContext` is documented
+    /// thread-safe, and rendering is deterministic, so sharing it changes no value.
+    private nonisolated static let context = CIContext()
+
     /// Compute a 64-bit difference hash (dHash) for the image at the given URL.
     /// Returns 8 bytes (64 bits) of hash data.
     nonisolated static func compute(for url: URL) throws -> Data {
@@ -10,7 +16,7 @@ enum PerceptualHash {
             throw PerceptualHashError.unreadable
         }
 
-        let context = CIContext()
+        let context = Self.context
 
         // Resize to 9x8 grayscale (produces 8x8 = 64 gradient comparisons)
         let scaleX = 9.0 / ciImage.extent.width

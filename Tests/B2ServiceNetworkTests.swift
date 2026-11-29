@@ -479,6 +479,65 @@ struct B2ServiceNetworkTests {
             Issue.record("Expected B2UploadError, got \(type(of: error)): \(error)")
         }
     }
+
+    // MARK: - Upload URL reuse
+
+    /// `uploadImage` reuses an upload URL across sequential uploads (B2 allows it
+    /// until the URL fails) instead of fetching one per file, and never reuses a
+    /// URL whose upload failed.
+    @Test func uploadImageReusesUploadURLsButNotAfterAFailure() async throws {
+        StubURLProtocol.reset()
+        let service = B2Service(session: makeStubSession())
+
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("b2-reuse-\(UUID().uuidString).jpg")
+        try Data("reuse".utf8).write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let urlFetches = Locked(0)
+        let uploadsByURL = Locked<[String]>([])
+        let failNext = Locked(false)
+
+        StubURLProtocol.responder = { request in
+            switch request.url?.path ?? "" {
+            case let p where p.hasSuffix("/b2_authorize_account"):
+                return authorizeResponse(for: request)
+            case let p where p.hasSuffix("/b2_get_upload_url"):
+                let n = urlFetches.mutate { (count: inout Int) -> Int in count += 1; return count }
+                return jsonResponse(for: request, status: 200, json: [
+                    "uploadUrl": "https://pod-upload.backblazeb2.com/upload/u\(n)",
+                    "authorizationToken": "upload-token-\(n)"
+                ])
+            case let p where p.contains("/upload/"):
+                uploadsByURL.mutate { $0.append(p) }
+                #expect(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("upload-token-") == true)
+                if failNext.mutate({ (v: inout Bool) -> Bool in let was = v; v = false; return was }) {
+                    return jsonResponse(for: request, status: 503, json: ["code": "busy", "message": "retry"])
+                }
+                return jsonResponse(for: request, status: 200, json: [
+                    "fileId": "id-\(uploadsByURL.value.count)", "fileName": "f", "contentSha1": "none"
+                ])
+            default:
+                return failure(URLError(.badURL))
+            }
+        }
+
+        for i in 0..<3 {
+            _ = try await service.uploadImage(
+                fileURL: fileURL, remotePath: "album/r\(i).jpg", sha256: "", credentials: credentials
+            )
+        }
+        #expect(urlFetches.value == 1, "fetched an upload URL per file")
+        #expect(uploadsByURL.value == Array(repeating: "/upload/u1", count: 3))
+
+        // A failed upload discards its URL; the retry fetches a fresh one.
+        failNext.value = true
+        _ = try await service.uploadImage(
+            fileURL: fileURL, remotePath: "album/after-failure.jpg", sha256: "", credentials: credentials
+        )
+        #expect(urlFetches.value == 2)
+        #expect(uploadsByURL.value.suffix(2) == ["/upload/u1", "/upload/u2"])
+    }
 }
 
 // MARK: - URLProtocol Stub
