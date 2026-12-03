@@ -11,12 +11,24 @@ final class AppActivationDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct LumiVaultApp: App {
-    let container = SwiftDataContainer.create()
+    let container: ModelContainer
     let encryptionService = EncryptionService()
     let thumbnailService = ThumbnailService()
     @NSApplicationDelegateAdaptor(AppActivationDelegate.self) private var appDelegate
-    @State private var syncCoordinator = SyncCoordinator()
+    @State private var syncCoordinator: SyncCoordinator
     @State private var photosMonitor = PhotosLibraryMonitor()
+
+    init() {
+        let container = SwiftDataContainer.create()
+        self.container = container
+        let coordinator = SyncCoordinator()
+        coordinator.modelContainer = container
+        _syncCoordinator = State(initialValue: coordinator)
+        // Launch work starts here, not in a window's `.task`: the catalog gate
+        // only opens once it has run, and a launch that restores no main window
+        // (only Settings, say) would otherwise leave Restore and Sync waiting.
+        Task { await coordinator.setup() }
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -27,7 +39,7 @@ struct LumiVaultApp: App {
                 .environment(\.encryptionService, encryptionService)
                 .environment(\.thumbnailService, thumbnailService)
                 .task {
-                    syncCoordinator.modelContainer = container
+                    // Runs once however many windows open; later windows just wait.
                     await syncCoordinator.setup()
                     photosMonitor.start(modelContext: container.mainContext)
                 }

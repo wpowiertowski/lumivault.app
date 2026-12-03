@@ -633,12 +633,21 @@ struct PhotosImportSheet: View {
 
         nonisolated(unsafe) let ctx = modelContext
         importTask = Task { @MainActor in
-            // Load existing catalog so new images are appended rather than overwriting it
-            // Not before launch has verified/repaired and loaded catalog.json:
-            // reading it mid-repair fails, and this import would then save a
-            // catalog holding only its own files over the real one.
-            await syncCoordinator.waitUntilCatalogReady()
-            try? await catalogService.load(from: Constants.Paths.resolvedCatalogURL)
+            // Load the existing catalog so new images are appended to it. Waits for
+            // launch to finish with catalog.json, and stops the import rather than
+            // letting it start from an empty catalog it would then save over the
+            // real one.
+            do {
+                try await syncCoordinator.loadCatalogForImport(into: catalogService)
+            } catch {
+                progress.phase = .failed
+                progress.errors.append(error is CancellationError
+                    ? "Import cancelled"
+                    : "Import failed: \(error.localizedDescription)")
+                isImporting = false
+                step = .complete
+                return
+            }
 
             let coordinator = PipelinedImportCoordinator(catalogService: catalogService, encryptionService: encryptionService)
 

@@ -32,7 +32,23 @@ final class SyncCoordinator: @unchecked Sendable {
     /// empty one and save that over catalog.json; a delete could save the shared,
     /// still-empty catalog the same way.
     private(set) var isCatalogReady: Bool
-    @ObservationIgnored private var catalogReadyWaiters: [CheckedContinuation<Void, Never>] = []
+    /// True when launch found a catalog.json it could not read, even after the
+    /// PAR2 repair. The in-memory catalog is then empty, and saving it would
+    /// replace the user's catalog — and, via push, its copies on volumes, B2 and
+    /// iCloud — with nothing. Catalog writes, pushes, syncs and imports are
+    /// refused until a restore replaces it.
+    private(set) var isCatalogUnavailable = false
+    /// The one launch load. Whoever needs the catalog first starts it — the main
+    /// window's setup, a Settings action, an import — so the gate opens even
+    /// when no main window is ever shown.
+    @ObservationIgnored private var launchLoad: Task<Void, Never>?
+    /// `setup()` is called from every window's `.task`; this makes the second and
+    /// later calls wait for the first instead of reloading the catalog from disk
+    /// under imports and deletes that are already in flight.
+    @ObservationIgnored private var setupRun: Task<Void, Never>?
+    /// Cancellable waiters (imports): resumed when the gate opens, or with
+    /// `CancellationError` when their task is cancelled first.
+    @ObservationIgnored private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var defaultsObserver: NSObjectProtocol?
     var modelContainer: ModelContainer?
 
@@ -77,17 +93,21 @@ final class SyncCoordinator: @unchecked Sendable {
         self.defaults = defaults
         self.syncService = syncService
         // Tests that never run launch inject a catalog that is ready to use;
-        // pass false to exercise the launch gate with `loadCatalogAtLaunch()`.
+        // pass false to exercise the launch gate (the first waiter starts the load).
         self.isCatalogReady = catalogReady
     }
 
     // MARK: - Setup
 
+    /// Launch work, run once however many windows call it.
     func setup() async {
-        // Move a pre-existing catalog out of the sandbox container into the user-accessible
-        // library, one time, before anything reads it.
-        migrateLegacyCatalogIfNeeded()
+        if setupRun == nil {
+            setupRun = Task { await self.performSetup() }
+        }
+        await setupRun?.value
+    }
 
+    private func performSetup() async {
         await loadCatalogAtLaunch()
 
         // Initialize sync service
@@ -95,12 +115,10 @@ final class SyncCoordinator: @unchecked Sendable {
         self.syncService = service
 
         let available = await service.isICloudAvailable
-        await MainActor.run { self.isICloudAvailable = available }
+        self.isICloudAvailable = available
 
         // If iCloud sync is enabled, pull on launch and start monitoring
-        let enabled = await MainActor.run {
-            defaults.bool(forKey: "iCloudSyncEnabled")
-        }
+        let enabled = defaults.bool(forKey: "iCloudSyncEnabled")
 
         if enabled && available {
             await performSync()
@@ -110,20 +128,18 @@ final class SyncCoordinator: @unchecked Sendable {
         // Push local preference changes (import defaults, B2, encryption, …) to the
         // synced settings document. Debounced; syncSettings() is a no-op when nothing
         // in the document actually changed, so unrelated defaults writes are cheap.
-        await MainActor.run {
-            defaultsObserver = NotificationCenter.default.addObserver(
-                forName: UserDefaults.didChangeNotification,
-                object: defaults,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.settingsPushDebounce?.cancel()
-                    self.settingsPushDebounce = Task {
-                        try? await Task.sleep(for: .seconds(2))
-                        guard !Task.isCancelled else { return }
-                        await self.syncSettings()
-                    }
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: defaults,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.settingsPushDebounce?.cancel()
+                self.settingsPushDebounce = Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    await self.syncSettings()
                 }
             }
         }
@@ -138,22 +154,48 @@ final class SyncCoordinator: @unchecked Sendable {
         }.value
     }
 
-    /// Verify, load and hydrate the local catalog, then open the catalog gate.
-    /// Split out of `setup()` so it can be tested without the iCloud lookup and
-    /// legacy migration `setup()` also performs.
+    /// Migrate, verify, load and hydrate the local catalog, then open the gate.
+    /// Runs once; later calls wait for that run. Split out of `setup()` so it can
+    /// be tested without the iCloud lookup `setup()` also performs.
     func loadCatalogAtLaunch() async {
-        // The gate opens however this ends: a catalog that could not be loaded
-        // leaves things as they were before the gate existed, not deadlocked.
+        if isCatalogReady { return }
+        if launchLoad == nil {
+            launchLoad = Task { await self.performLaunchLoad() }
+        }
+        await launchLoad?.value
+    }
+
+    private func performLaunchLoad() async {
+        // The gate opens however this ends, so nothing waits forever.
         defer { markCatalogReady() }
+
+        // Move a pre-existing catalog out of the sandbox container into the
+        // user-accessible library, one time, before anything reads it. Part of the
+        // launch load (not setup) because whoever starts the load must see it.
+        migrateLegacyCatalogIfNeeded()
+
+        let exists = FileManager.default.fileExists(atPath: catalogURL.path)
 
         // Verify catalog integrity before loading — off the main actor:
         // verification reads and hashes the whole catalog (and may run a PAR2
         // repair), which held up the first frames of every launch.
-        if FileManager.default.fileExists(atPath: catalogURL.path) {
+        if exists {
             catalogIntegrity = await Self.verifyCatalogIntegrity(at: catalogURL)
         }
 
-        try? await catalogService.load(from: catalogURL)
+        do {
+            if exists { try await catalogService.load(from: catalogURL) }
+        } catch {
+            // A catalog that exists but cannot be decoded, even after repair.
+            // Proceeding with the empty in-memory catalog is what let the first
+            // write replace the user's catalog with nothing.
+            isCatalogUnavailable = true
+            lastError = Self.catalogUnavailableMessage
+            Logger(subsystem: "app.lumivault", category: "sync").error(
+                "catalog.json exists but could not be read: \(error.localizedDescription, privacy: .public). Catalog writes are paused."
+            )
+            return
+        }
 
         // Rebuild SwiftData from the catalog on launch when the store looks
         // empty or out of sync with catalog.json (e.g. the container was reset
@@ -164,24 +206,82 @@ final class SyncCoordinator: @unchecked Sendable {
         hydrateSwiftDataIfStale(catalog: loaded)
     }
 
-    /// Returns once the launch catalog load has finished (immediately after that).
-    /// Call before loading, saving or distributing catalog.json.
+    /// Returns once the launch catalog load has finished, starting it if nothing
+    /// has yet. Call before loading, saving or distributing catalog.json.
     func waitUntilCatalogReady() async {
+        await loadCatalogAtLaunch()
+    }
+
+    /// `waitUntilCatalogReady`, but returns early with `CancellationError` when the
+    /// calling task is cancelled — so cancelling an import takes effect even while
+    /// it is still waiting for launch.
+    func waitUntilCatalogReadyOrCancelled() async throws {
         if isCatalogReady { return }
-        await withCheckedContinuation { catalogReadyWaiters.append($0) }
+        if launchLoad == nil {
+            launchLoad = Task { await self.performLaunchLoad() }
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if isCatalogReady {
+                    continuation.resume()
+                } else if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    readyWaiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.readyWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+            }
+        }
     }
 
     private func markCatalogReady() {
         isCatalogReady = true
-        let waiters = catalogReadyWaiters
-        catalogReadyWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for waiter in waiters.values { waiter.resume() }
+    }
+
+    /// Waits for the launch load, then reports whether the catalog may be
+    /// written. Records why not in `lastError` when it may not.
+    private func mayWriteCatalog() async -> Bool {
+        await waitUntilCatalogReady()
+        if isCatalogUnavailable {
+            lastError = Self.catalogUnavailableMessage
+            return false
+        }
+        return true
+    }
+
+    nonisolated static let catalogUnavailableMessage =
+        "catalog.json is damaged and could not be repaired. Catalog changes are paused — restore the catalog from a backup in Settings."
+
+    struct CatalogUnavailableError: LocalizedError {
+        var errorDescription: String? { SyncCoordinator.catalogUnavailableMessage }
+    }
+
+    /// Prepare a sheet's own `CatalogService` for an import or resync: wait for
+    /// launch (cancellably), refuse while the catalog is unavailable, and load the
+    /// on-disk catalog — throwing if one exists but cannot be read. An import must
+    /// never continue from an empty catalog: its save would replace the real one
+    /// with a catalog holding only the files it just imported.
+    func loadCatalogForImport(into service: CatalogService) async throws {
+        try await waitUntilCatalogReadyOrCancelled()
+        if isCatalogUnavailable { throw CatalogUnavailableError() }
+        guard FileManager.default.fileExists(atPath: catalogURL.path) else { return } // first import
+        try await service.load(from: catalogURL)
     }
 
     // MARK: - Public API
 
     func performSync() async {
-        await waitUntilCatalogReady()
+        guard await mayWriteCatalog() else {
+            syncStatus = .error
+            return
+        }
         guard let service = syncService else { return }
         // Claim the sync slot atomically: read-and-set in a single MainActor hop so two
         // concurrent callers (launch sync, manual trigger, iCloud metadata callback) can't
@@ -231,7 +331,7 @@ final class SyncCoordinator: @unchecked Sendable {
     ///   (e.g. after deletion via `removeAlbumFromCatalog`), so the reload does not risk
     ///   restoring stale data if the prior save failed silently.
     func pushAfterLocalChange(reloadFromDisk: Bool = true) async {
-        await waitUntilCatalogReady()
+        guard await mayWriteCatalog() else { return }
         if reloadFromDisk {
             // Reload local catalog to pick up changes made by external CatalogService instances
             try? await catalogService.load(from: catalogURL)
@@ -268,6 +368,9 @@ final class SyncCoordinator: @unchecked Sendable {
     }
 
     /// Restore a catalog from a given source, save it locally, and reload.
+    ///
+    /// Allowed while the catalog is unavailable — restoring is how the user gets
+    /// out of that state.
     func restoreCatalog(from source: RestoreSource) async throws -> Catalog {
         await waitUntilCatalogReady()
         let catalog: Catalog
@@ -280,21 +383,22 @@ final class SyncCoordinator: @unchecked Sendable {
             catalog = try await backupService.restoreFromFile(url: url)
         }
 
-        // Save restored catalog locally — off the main actor: the save encodes the
-        // catalog and generates its PAR2 sidecar.
-        let url = catalogURL
-        try await Task.detached(priority: .userInitiated) {
-            try catalog.save(to: url)
-        }.value
-
-        // Reload into catalog service
-        try await catalogService.load(from: catalogURL)
+        // Save and adopt the restored catalog through the catalog actor, so this
+        // write is ordered with every other save of catalog.json and its .sha256 /
+        // .par2 sidecars. Writing it from a separate task could interleave with a
+        // concurrent save and leave the catalog and its checksum mismatched.
+        try await catalogService.replace(with: catalog, savingTo: catalogURL)
+        isCatalogUnavailable = false
+        catalogIntegrity = .valid
+        if lastError == Self.catalogUnavailableMessage { lastError = nil }
 
         // Rebuild SwiftData from the restored catalog so @Query-backed views populate.
-        // The catalog is the authoritative source for filename/size/par2/b2/encryption fields;
-        // local-only state (storageLocations, perceptualHash, thumbnailState) is preserved when
-        // a record already exists and is rediscovered by sync/verify flows otherwise.
-        await MainActor.run { hydrateSwiftData(from: catalog) }
+        // The catalog is the authoritative source for filename/size/par2/b2 fields, and
+        // for encryption fields when it states them (a catalog without them leaves a
+        // record's encryption state alone — see `hydrate`). Local-only state
+        // (storageLocations, perceptualHash, thumbnailState) is preserved when a record
+        // already exists and is rediscovered by sync/verify flows otherwise.
+        hydrateSwiftData(from: catalog)
         return catalog
     }
 
@@ -637,21 +741,24 @@ final class SyncCoordinator: @unchecked Sendable {
 
     /// Aggregate image counts per album name from the current catalog.
     func catalogAlbumCounts() async -> [String: Int] {
-        await catalogService.albumImageCounts()
+        // Before the launch load the shared catalog is empty, and the Photos import
+        // picker would show every album — archived ones included — as new.
+        await waitUntilCatalogReady()
+        return await catalogService.albumImageCounts()
     }
 
     // MARK: - Catalog Mutation (for deletion flows)
 
     /// Remove an album from the catalog and save.
     func removeAlbumFromCatalog(name: String, year: String, month: String, day: String) async {
-        await waitUntilCatalogReady()
+        guard await mayWriteCatalog() else { return }
         await catalogService.removeAlbum(name: name, year: year, month: month, day: day)
         try? await catalogService.save(to: catalogURL)
     }
 
     /// Remove a single image from a catalog album and save.
     func removeImageFromCatalog(sha256: String, albumName: String, year: String, month: String, day: String) async {
-        await waitUntilCatalogReady()
+        guard await mayWriteCatalog() else { return }
         await catalogService.removeImage(sha256: sha256, fromAlbum: albumName, year: year, month: month, day: day)
         try? await catalogService.save(to: catalogURL)
     }
@@ -659,7 +766,7 @@ final class SyncCoordinator: @unchecked Sendable {
     /// Update an image's B2 fileId in the catalog and save. Used after the integrity
     /// heal pass re-uploads a file that had gone missing from B2.
     func updateImageB2FileId(sha256: String, b2FileId: String) async {
-        await waitUntilCatalogReady()
+        guard await mayWriteCatalog() else { return }
         await catalogService.updateImageB2FileId(sha256: sha256, b2FileId: b2FileId)
         try? await catalogService.save(to: catalogURL)
     }

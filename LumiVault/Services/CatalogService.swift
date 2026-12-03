@@ -26,6 +26,14 @@ actor CatalogService {
         try catalog.save(to: url)
     }
 
+    /// Persist `newCatalog` and make it the in-memory catalog, as one step on this
+    /// actor — so the write is ordered with every other save through this service.
+    /// The in-memory catalog changes only if the save succeeds.
+    func replace(with newCatalog: Catalog, savingTo url: URL) throws {
+        try newCatalog.save(to: url)
+        catalog = newCatalog
+    }
+
     func currentCatalog() -> Catalog {
         catalog
     }

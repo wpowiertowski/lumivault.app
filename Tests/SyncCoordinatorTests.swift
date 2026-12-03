@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import SwiftData
+import os
 @testable import LumiVault
 
 // MARK: - SyncCoordinator distribution
@@ -108,32 +109,45 @@ struct SyncCoordinatorTests {
         return albums
     }
 
-    /// Launch's catalog load runs off the main thread now, so the UI is live
-    /// before the shared catalog is loaded. A delete in that window used to save
-    /// the still-empty shared catalog over catalog.json, wiping every album. It
-    /// must wait for the launch load and then apply to the real catalog.
-    @Test func catalogWritesWaitForTheLaunchLoadInsteadOfSavingAnEmptyCatalog() async throws {
+    /// A backup catalog with one album, written somewhere other than the
+    /// coordinator's catalog path.
+    private func writeBackup(_ f: Fixture, album: String = "Restored") throws -> URL {
+        let backupURL = f.root.appendingPathComponent("backup-\(UUID().uuidString).json")
+        let image = CatalogImage(filename: "r.heic", sha256: "cc33", sizeBytes: 5, par2Filename: "")
+        try Catalog(
+            version: 1, lastUpdated: .now,
+            years: ["2025": CatalogYear(months: ["01": CatalogMonth(
+                days: ["02": CatalogDay(albums: [album: CatalogAlbum(addedAt: .now, images: [image])])]
+            )])]
+        ).save(to: backupURL)
+        return backupURL
+    }
+
+    /// Make catalog.json undecodable and impossible to repair: garbage bytes, and
+    /// no PAR2 sidecars to rebuild it from.
+    private func breakCatalogBeyondRepair(_ f: Fixture) throws {
+        try Data("{ this is not a catalog".utf8).write(to: f.catalogURL)
+        for name in try FileManager.default.contentsOfDirectory(atPath: f.root.path)
+        where name.hasPrefix("catalog.json.") && name.hasSuffix(".par2") {
+            try FileManager.default.removeItem(at: f.root.appendingPathComponent(name))
+        }
+    }
+
+    /// Launch's catalog load runs off the main thread, so the UI is live before
+    /// the shared catalog is loaded. A delete in that window used to save the
+    /// still-empty shared catalog over catalog.json, wiping every album. It must
+    /// run after the launch load — which it starts itself if nothing has, so it
+    /// cannot hang when no main window ran `setup()`.
+    @Test(.timeLimit(.minutes(1)))
+    func catalogWritesRunAfterTheLaunchLoadAndStartItIfNeeded() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.seedCatalogOnDisk(album: "Trip")
         let coordinator = f.makeCoordinator(catalogReady: false)
 
-        let finished = CompletionFlag()
-        let delete = Task {
-            await coordinator.removeAlbumFromCatalog(name: "Beach", year: "2026", month: "07", day: "28")
-            finished.value = true
-        }
+        // Nothing has called setup() or loadCatalogAtLaunch().
+        try await finishes { await coordinator.removeAlbumFromCatalog(name: "Beach", year: "2026", month: "07", day: "28") }
 
-        // Give the delete every chance to run ahead of the launch load.
-        for _ in 0..<20 { await Task.yield() }
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(!finished.value, "a catalog write ran before the launch load finished")
-        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
-
-        await coordinator.loadCatalogAtLaunch()
-        await delete.value
-
-        #expect(finished.value)
         #expect(coordinator.isCatalogReady)
         // Trip survived; the delete still happened (as a tombstone for Beach).
         #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
@@ -141,9 +155,38 @@ struct SyncCoordinatorTests {
         #expect(tombstones.map(\.album) == ["Beach"])
     }
 
+    /// The Photos import picker marks albums already archived using these counts.
+    /// Read before the launch load, they were empty and every album showed as new.
+    @Test(.timeLimit(.minutes(1)))
+    func importPickerAlbumCountsWaitForTheLaunchLoad() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        let counts = try await finishes { await coordinator.catalogAlbumCounts() }
+        #expect(counts == ["Trip": 1])
+    }
+
+    /// Restore (and Sync Now, and the integrity heal) are reachable from Settings
+    /// with no main window. They must not wait for a launch nobody started.
+    @Test(.timeLimit(.minutes(1)))
+    func restoreWorksWithoutAnyWindowHavingRunSetup() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        let backup = try writeBackup(f)
+        let restored = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        #expect(restored.years["2025"]?.months["01"]?.days["02"]?.albums["Restored"] != nil)
+        #expect(try albumsOnDisk(f) == ["Restored": ["cc33"]])
+    }
+
     /// Launch verifies — and repairs from the PAR2 sidecar — before loading, and
     /// only then opens the gate.
-    @Test func launchLoadRepairsADamagedCatalogBeforeOpeningTheGate() async throws {
+    @Test(.timeLimit(.minutes(1)))
+    func launchLoadRepairsADamagedCatalogBeforeOpeningTheGate() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.seedCatalogOnDisk(album: "Trip")
@@ -153,9 +196,10 @@ struct SyncCoordinatorTests {
 
         let coordinator = f.makeCoordinator(catalogReady: false)
         #expect(!coordinator.isCatalogReady)
-        await coordinator.loadCatalogAtLaunch()
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
 
         #expect(coordinator.isCatalogReady)
+        #expect(!coordinator.isCatalogUnavailable)
         #expect(coordinator.catalogIntegrity == .repaired)
         let loaded = await f.catalogService.currentCatalog()
         #expect(loaded.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.map(\.sha256) == ["aa11"])
@@ -163,12 +207,149 @@ struct SyncCoordinatorTests {
         #expect(try f.container.mainContext.fetchCount(FetchDescriptor<ImageRecord>()) == 1)
     }
 
-    @Test func aReadyCoordinatorDoesNotWait() async throws {
+    /// A catalog that cannot be read or repaired used to open the gate anyway,
+    /// with an empty in-memory catalog: the first write saved that over the
+    /// original and the push carried it to every volume. Now writes, pushes and
+    /// imports are refused and the file is left exactly as it was, until a
+    /// restore replaces it.
+    @Test(.timeLimit(.minutes(1)))
+    func anUnreadableCatalogPausesWritesUntilRestored() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        try f.registerVolume()
+        try breakCatalogBeyondRepair(f)
+        let untouched = try Data(contentsOf: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        try await finishes {
+            await coordinator.removeAlbumFromCatalog(name: "Trip", year: "2026", month: "07", day: "28")
+            await coordinator.removeImageFromCatalog(sha256: "aa11", albumName: "Trip", year: "2026", month: "07", day: "28")
+            await coordinator.updateImageB2FileId(sha256: "aa11", b2FileId: "b2")
+            await coordinator.pushAfterLocalChange(reloadFromDisk: false)
+        }
+
+        #expect(coordinator.isCatalogUnavailable)
+        #expect(coordinator.lastError == SyncCoordinator.catalogUnavailableMessage)
+        #expect(try Data(contentsOf: f.catalogURL) == untouched, "catalog.json was overwritten")
+        #expect(!FileManager.default.fileExists(atPath: f.volumeURL.appendingPathComponent("catalog.json").path),
+                "an empty catalog was pushed to the volume")
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes { try await coordinator.loadCatalogForImport(into: CatalogService()) }
+        }
+
+        // Restoring is the way out, and is allowed.
+        let backup = try writeBackup(f)
+        _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        #expect(!coordinator.isCatalogUnavailable)
+        #expect(Catalog.verifyIntegrity(at: f.catalogURL) == .valid)
+        let service = CatalogService()
+        try await finishes { try await coordinator.loadCatalogForImport(into: service) }
+        #expect(await service.currentCatalog().years["2025"] != nil)
+    }
+
+    /// An import must not start from an empty catalog when one exists on disk.
+    /// The first-ever import (no catalog yet) still starts empty.
+    @Test(.timeLimit(.minutes(1)))
+    func importsLoadTheExistingCatalogOrStartEmptyOnlyWhenThereIsNone() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let fresh = f.makeCoordinator(catalogReady: false)
+        let empty = CatalogService()
+        try await finishes { try await fresh.loadCatalogForImport(into: empty) }
+        #expect(await empty.currentCatalog().years.isEmpty)
+
+        try f.seedCatalogOnDisk(album: "Trip")
+        let service = CatalogService()
+        try await finishes { try await fresh.loadCatalogForImport(into: service) }
+        #expect(await service.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums["Trip"] != nil)
+    }
+
+    /// Cancelling an import has to take effect while it is still waiting for
+    /// launch, not only once the wait ends.
+    @Test(.timeLimit(.minutes(1)))
+    func aCancelledImportStopsWhileWaitingForLaunch() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        let service = CatalogService()
+
+        let attempt = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await coordinator.loadCatalogForImport(into: service)
+        }
+        await #expect(throws: CancellationError.self) { try await finishes { try await attempt.value } }
+        #expect(await service.currentCatalog().years.isEmpty, "a cancelled import still loaded the catalog")
+    }
+
+    /// Every window runs `setup()`, which used to reload the catalog from disk
+    /// each time — under imports and deletes already in flight. The launch load
+    /// now runs once; later calls only wait for it.
+    @Test(.timeLimit(.minutes(1)))
+    func theLaunchLoadRunsOnceHoweverOftenItIsRequested() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        try await finishes {
+            async let first: Void = coordinator.loadCatalogAtLaunch()
+            async let second: Void = coordinator.loadCatalogAtLaunch()
+            _ = await (first, second)
+        }
+
+        // Something else rewrites catalog.json after launch (an import's own
+        // service). Another window's launch call must not reload it into the
+        // shared catalog.
+        try f.seedCatalogOnDisk(album: "Other")
+        try await finishes {
+            await coordinator.loadCatalogAtLaunch()
+            await coordinator.waitUntilCatalogReady()
+        }
+
+        let shared = await f.catalogService.currentCatalog()
+        #expect(Set(shared.years["2026"]?.months["07"]?.days["28"]?.albums.keys.map { $0 } ?? []) == ["Trip"])
+    }
+
+    /// The restore save goes through the catalog actor, so it cannot interleave
+    /// with other catalog saves and leave catalog.json and its checksum sidecar
+    /// disagreeing. That ordering holds by construction; this checks the
+    /// invariant under contention but is not a reliable reproduction of the old
+    /// race (it did not fail against the previous code in local runs).
+    @Test(.timeLimit(.minutes(1)))
+    func restoreAndCatalogWritesNeverLeaveAChecksumMismatch() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        let backup = try writeBackup(f)
+
+        // A restore and a catalog write started together, many times over; after
+        // each round catalog.json must still match its checksum sidecar.
+        for round in 0..<40 {
+            let restore = Task { _ = try? await coordinator.restoreCatalog(from: .file(backup)) }
+            let delete = Task {
+                await coordinator.removeAlbumFromCatalog(name: "Gone\(round)", year: "2026", month: "07", day: "28")
+            }
+            try await finishes {
+                await restore.value
+                await delete.value
+            }
+            let status = Catalog.verifyIntegrity(at: f.catalogURL)
+            #expect(status == .valid, "round \(round): catalog and checksum disagree (\(status))")
+            if status != .valid { break }
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aReadyCoordinatorDoesNotWait() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         let coordinator = f.makeCoordinator()
         #expect(coordinator.isCatalogReady)
-        await coordinator.waitUntilCatalogReady()  // returns immediately; would hang otherwise
+        try await finishes { await coordinator.waitUntilCatalogReady() }
+        try await finishes { try await coordinator.waitUntilCatalogReadyOrCancelled() }
     }
 
     // MARK: - pushAfterLocalChange
@@ -390,5 +571,42 @@ struct SyncCoordinatorTests {
         #expect(FileManager.default.fileExists(
             atPath: f.volumeURL.appendingPathComponent("catalog.json").path),
             "the healthy volume must still receive the catalog")
+    }
+}
+
+// MARK: - Deadline helper
+
+struct DeadlineExceeded: Error, CustomStringConvertible {
+    let seconds: Double
+    var description: String { "did not finish within \(seconds)s — the catalog gate never opened" }
+}
+
+/// Run `operation`, throwing `DeadlineExceeded` if it has not finished in time.
+///
+/// `.timeLimit` is not enough for the catalog gate: it cancels the test, and a
+/// wait that ignores cancellation (a broken gate) then never returns, so the run
+/// hangs rather than failing. Here the operation runs in its own task and the
+/// caller is resumed by whichever finishes first — a stuck operation is left
+/// behind and the test fails.
+@MainActor
+func finishes<T: Sendable>(
+    within seconds: Double = 20,
+    _ operation: @escaping @MainActor @Sendable () async throws -> T
+) async throws -> T {
+    let slot = OSAllocatedUnfairLock<CheckedContinuation<T, Error>?>(initialState: nil)
+    return try await withCheckedThrowingContinuation { continuation in
+        slot.withLock { $0 = continuation }
+        Task { @MainActor in
+            do {
+                let value = try await operation()
+                slot.withLock { $0.take() }?.resume(returning: value)
+            } catch {
+                slot.withLock { $0.take() }?.resume(throwing: error)
+            }
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            slot.withLock { $0.take() }?.resume(throwing: DeadlineExceeded(seconds: seconds))
+        }
     }
 }

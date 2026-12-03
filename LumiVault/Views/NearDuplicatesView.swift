@@ -311,6 +311,9 @@ nonisolated enum NearDuplicateClustering {
             while addedMember {
                 addedMember = false
                 for j in (i + 1)..<items.count {
+                    // Also inside a cluster: growing one large cluster is itself
+                    // O(n²), so a check per anchor alone let it run to the end.
+                    if j & 0xFF == 0, Task.isCancelled { return [] }
                     let candidate = items[j]
                     if grouped.contains(candidate.sha256) { continue }
                     guard memberIndices.contains(where: { distance($0, j) < threshold }) else { continue }

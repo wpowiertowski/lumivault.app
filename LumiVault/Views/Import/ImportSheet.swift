@@ -262,17 +262,16 @@ struct ImportSheet: View {
         nonisolated(unsafe) let ctx = modelContext
         let urls = selectedURLs
         importTask = Task { @MainActor in
-            // Not before launch has verified/repaired and loaded catalog.json:
-            // reading it mid-repair fails, and this import would then save a
-            // catalog holding only its own files over the real one.
-            await syncCoordinator.waitUntilCatalogReady()
-            try? await catalogService.load(from: Constants.Paths.resolvedCatalogURL)
             let coordinator = PipelinedImportCoordinator(
                 catalogService: catalogService,
                 encryptionService: encryptionService
             )
 
             do {
+                // Waits for launch to finish with catalog.json, and throws rather
+                // than letting the import start from an empty catalog it would
+                // then save over the real one.
+                try await syncCoordinator.loadCatalogForImport(into: catalogService)
                 try await coordinator.importFiles(
                     urls: urls,
                     settings: importSettings,

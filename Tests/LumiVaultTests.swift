@@ -1056,6 +1056,40 @@ struct NearDuplicateClusteringTests {
         #expect(cancelled.isEmpty)
     }
 
+    /// Growing one large cluster is itself O(n²): every unrelated candidate is
+    /// compared with every member. Checking for cancellation once per anchor let
+    /// that run to the end after the sheet closed; it must stop part-way.
+    @Test(.timeLimit(.minutes(1))) nonisolated func clusteringStopsPartWayThroughALargeCluster() async throws {
+        var rng = SeededGenerator(state: 11)
+        // One cluster of identical hashes, then unrelated ones. Growing the first
+        // anchor's cluster compares every unrelated hash with every member, in
+        // two passes — most of the scan's work, with no anchor boundary in it.
+        let noise = (0..<3000).map { i in
+            NearDuplicateClustering.Item(sha256: "n\(i)", filename: "f", sizeBytes: 1, albumName: "A",
+                                         hash: withUnsafeBytes(of: rng.next()) { Data($0) })
+        }
+        let cluster = (0..<3000).map { i in
+            NearDuplicateClustering.Item(sha256: "c\(i)", filename: "f", sizeBytes: 1, albumName: "A",
+                                         hash: Data(repeating: 0, count: 8))
+        }
+        let items = cluster + noise
+
+        let clock = ContinuousClock()
+        let full = await clock.measure {
+            _ = await Task.detached { NearDuplicateClustering.groups(from: items, threshold: 4) }.value
+        }
+
+        let task = Task.detached { NearDuplicateClustering.groups(from: items, threshold: 4) }
+        let start = clock.now
+        try await Task.sleep(for: .milliseconds(20))
+        task.cancel()
+        let result = await task.value
+        let cancelled = clock.now - start
+
+        #expect(result.isEmpty)
+        #expect(cancelled < full / 3, "cancelled scan took \(cancelled) of an uncancelled \(full)")
+    }
+
     /// The scan now runs in a detached task; clustering must be callable there.
     @Test nonisolated func clusteringRunsOffTheMainActor() async {
         let items = [Data([0, 0, 0, 0, 0, 0, 0, 0]), Data([1, 0, 0, 0, 0, 0, 0, 0])].enumerated().map {
