@@ -499,13 +499,15 @@ struct SyncCoordinatorTests {
         #expect(!FileManager.default.fileExists(atPath: f.volumeURL.appendingPathComponent("catalog.json").path))
     }
 
-    /// `catalogPath` pointing at a disk that is not mounted: the catalog's folder
-    /// does not exist at launch.
+    /// `catalogPath` pointing at a disk that is not mounted: the disk's mount
+    /// point under the volumes root is gone at launch.
     @Test(.timeLimit(.minutes(1)))
     func aCatalogOnADiskThatIsNotMountedPausesChanges() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
-        let unmounted = f.root.appendingPathComponent("Volumes/Archive/LumiVault/catalog.json")
+        let volumesRoot = f.root.appendingPathComponent("Volumes", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumesRoot, withIntermediateDirectories: true)
+        let unmounted = volumesRoot.appendingPathComponent("Archive/LumiVault/catalog.json")
         let coordinator = SyncCoordinator(
             catalogService: f.catalogService,
             backupService: f.backupService,
@@ -514,7 +516,8 @@ struct SyncCoordinatorTests {
             ),
             catalogURL: unmounted,
             defaults: f.defaults,
-            catalogReady: false
+            catalogReady: false,
+            volumesRoot: volumesRoot
         )
         coordinator.modelContainer = f.container
 
@@ -523,8 +526,50 @@ struct SyncCoordinatorTests {
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
             try await finishes { try await coordinator.loadCatalogForImport(into: CatalogService()) }
         }
-        #expect(!FileManager.default.fileExists(atPath: unmounted.deletingLastPathComponent().path),
-                "a phantom catalog folder was created")
+
+        // Restoring now would create the folder where the disk mounts and work
+        // against that copy from then on. Refused until the disk is back.
+        let backup = try writeBackup(f)
+        await #expect(throws: SyncCoordinator.CatalogDiskNotConnectedError.self) {
+            _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        }
+        #expect(coordinator.isCatalogUnavailable)
+        #expect(!FileManager.default.fileExists(atPath: volumesRoot.appendingPathComponent("Archive").path),
+                "a stand-in folder was created at the disk's mount point")
+    }
+
+    /// A user-chosen catalog location whose folder does not exist yet — on a
+    /// mounted disk — is a new setup, not an unreachable catalog. It must not
+    /// pause; the first save creates the folder, as it always has.
+    @Test(.timeLimit(.minutes(1)))
+    func aCatalogFolderThatDoesNotExistYetIsANewSetupNotAMissingCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let volumesRoot = f.root.appendingPathComponent("Volumes", isDirectory: true)
+        let fresh = f.root.appendingPathComponent("Archive/LumiVault/catalog.json")
+        let coordinator = SyncCoordinator(
+            catalogService: f.catalogService,
+            backupService: f.backupService,
+            settingsSyncService: SettingsSyncService(
+                syncURL: f.root.appendingPathComponent("settings.json"), defaultsSuiteName: f.suiteName
+            ),
+            catalogURL: fresh,
+            defaults: f.defaults,
+            catalogReady: false,
+            volumesRoot: volumesRoot
+        )
+        coordinator.modelContainer = f.container
+
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(!coordinator.isCatalogUnavailable)
+        #expect(coordinator.pendingCatalogNotice == nil)
+
+        let service = CatalogService()
+        try await finishes { try await coordinator.loadCatalogForImport(into: service) }
+        await service.addImage(CatalogImage(filename: "a.heic", sha256: "a1", sizeBytes: 1, par2Filename: ""),
+                               toAlbum: "First", year: "2026", month: "07", day: "28")
+        try await service.save(to: fresh)
+        #expect(try albums(at: fresh) == ["First"])
     }
 
     /// The disk goes away after launch. Deletes, imports and pushes must stop
@@ -675,6 +720,7 @@ struct SyncCoordinatorTests {
     func aSyncDuringAnImportWaitsAndKeepsBothChanges() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
         let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
         try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
         try catalog(albums: ["Trip": "aa11", "Y": "yy00"]).save(to: remoteURL)
@@ -738,7 +784,114 @@ struct SyncCoordinatorTests {
         #expect(try albums(at: f.catalogURL) == ["Trip", "New"])
     }
 
-    /// Waiting for another session is cancellable, like waiting for launch.
+    /// A push reloads the shared catalog from disk. Unsessioned, that reload could
+    /// land between a sync's merge and its save (or a delete's edit and its save),
+    /// and the save then wrote the stale disk copy back. It now waits its turn.
+    @Test(.timeLimit(.minutes(1)))
+    func aPushThatReloadsFromDiskWaitsForTheCatalogSession() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let holder = startPausedImport(coordinator)
+        for await _ in holder.loaded { break }
+        let finished = CompletionFlag()
+        let push = Task { @MainActor in
+            await coordinator.pushAfterLocalChange(reloadFromDisk: true)
+            finished.value = true
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!finished.value, "the push reloaded the catalog while another session held it")
+
+        holder.proceed.yield()
+        try await finishes { try await holder.task.value }
+        try await finishes { await push.value }
+        #expect(finished.value)
+        // Its reload ran after the import's save, so the shared catalog has New.
+        let shared = await f.catalogService.currentCatalog()
+        #expect(shared.years["2026"]?.months["07"]?.days["28"]?.albums["New"] != nil)
+    }
+
+    /// A sync waiting behind an import neither shows "syncing" while it waits nor
+    /// runs if the user turned iCloud sync off meanwhile.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncWaitingBehindAnImportHonoursSyncBeingTurnedOff() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11"]).save(to: remoteURL)
+        let remoteBefore = try Data(contentsOf: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let holder = startPausedImport(coordinator)
+        for await _ in holder.loaded { break }
+        let sync = Task { @MainActor in await coordinator.performSync() }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(coordinator.syncStatus != .syncing, "showed syncing while only waiting for the session")
+
+        f.defaults.set(false, forKey: "iCloudSyncEnabled")   // the user turns sync off
+        holder.proceed.yield()
+        try await finishes { try await holder.task.value }
+        try await finishes { await sync.value }
+
+        #expect(try Data(contentsOf: remoteURL) == remoteBefore, "synced to iCloud after sync was turned off")
+        #expect(coordinator.syncStatus != .synced)
+    }
+
+    /// A delete or heal holds the catalog session from before its first file
+    /// operation until the catalog records it — it cannot delete files and then
+    /// leave the catalog update waiting behind an import.
+    @Test(.timeLimit(.minutes(1)))
+    func aCatalogEditStartsOnlyOnceItHoldsTheSessionAndRecordsItsChange() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try catalog(albums: ["Trip": "aa11", "Old": "oo00"]).save(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let holder = startPausedImport(coordinator)
+        for await _ in holder.loaded { break }
+        let bodyStarted = CompletionFlag()
+        let edit = Task { @MainActor in
+            try await coordinator.performCatalogEdit { editor in
+                bodyStarted.value = true          // "files deleted" from here on
+                await editor.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
+            }
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!bodyStarted.value, "the edit began deleting while an import held the catalog")
+
+        holder.proceed.yield()
+        try await finishes { try await holder.task.value }
+        try await finishes { try await edit.value }
+        #expect(bodyStarted.value)
+        #expect(try albums(at: f.catalogURL) == ["Trip", "New"])
+    }
+
+    /// With catalog changes paused, an edit is refused before its body runs —
+    /// no file is touched.
+    @Test(.timeLimit(.minutes(1)))
+    func aCatalogEditIsRefusedBeforeItsBodyWhileChangesArePaused() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        try breakCatalogBeyondRepair(f)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        let bodyRan = CompletionFlag()
+
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes {
+                try await coordinator.performCatalogEdit { _ in bodyRan.value = true }
+            }
+        }
+        #expect(!bodyRan.value)
+    }
+
+    /// Waiting for another session is cancellable, like waiting for launch.    /// Waiting for another session is cancellable, like waiting for launch.
     @Test(.timeLimit(.minutes(1)))
     func anImportCancelledWhileWaitingForAnotherSessionStops() async throws {
         let f = try Fixture()

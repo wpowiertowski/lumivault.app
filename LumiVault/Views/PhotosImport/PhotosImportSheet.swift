@@ -231,6 +231,7 @@ struct PhotosImportSheet: View {
     private var catalogPausedView: some View {
         ContentUnavailableView {
             Label("Catalog Changes Paused", systemImage: "exclamationmark.triangle")
+                .font(Constants.Design.monoHeadline)
         } description: {
             Text("catalog.json could not be read: it is damaged, or missing from where it should be. Reconnect it and relaunch, or restore it from a backup in Settings, before importing.")
                 .font(Constants.Design.monoCaption)
@@ -663,6 +664,8 @@ struct PhotosImportSheet: View {
             // other import, loads catalog.json so new images are appended to it
             // (refusing to start from an empty catalog when one exists), and holds
             // off the others until this import has saved and pushed.
+            // Pushed after the session ends — the push takes the session itself.
+            var shouldPush = false
             do {
                 try await syncCoordinator.performCatalogImport(into: catalogService) {
                     if selectedAlbumIds.count > 1 {
@@ -701,7 +704,7 @@ struct PhotosImportSheet: View {
                             }
                         }
 
-                        await syncCoordinator.pushAfterLocalChange()
+                        shouldPush = true
                     } else {
                         // Single album import
                         guard let albumId = selectedAlbumIds.first else { return }
@@ -721,7 +724,7 @@ struct PhotosImportSheet: View {
                                 modelContext: ctx,
                                 progress: progress
                             )
-                            await syncCoordinator.pushAfterLocalChange()
+                            shouldPush = true
                         } catch is CancellationError {
                             progress.phase = .failed
                             progress.errors.append("Import cancelled")
@@ -736,6 +739,9 @@ struct PhotosImportSheet: View {
                 progress.errors.append(error is CancellationError
                     ? "Import cancelled"
                     : "Import failed: \(error.localizedDescription)")
+            }
+            if shouldPush {
+                await syncCoordinator.pushAfterLocalChange()
             }
 
             isImporting = false

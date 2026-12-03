@@ -18,6 +18,11 @@ struct LumiVaultApp: App {
     @State private var syncCoordinator: SyncCoordinator
     @State private var photosMonitor = PhotosLibraryMonitor()
 
+    /// Set by the first `init`. SwiftUI keeps the first `@State` value if it ever
+    /// re-creates the App struct, so a later coordinator would be a discard — and
+    /// must not run launch work (a second catalog load, sync and monitor).
+    private static var launchStarted = false
+
     init() {
         let container = SwiftDataContainer.create()
         self.container = container
@@ -27,7 +32,12 @@ struct LumiVaultApp: App {
         // Launch work starts here, not in a window's `.task`: the catalog gate
         // only opens once it has run, and a launch that restores no main window
         // (only Settings, say) would otherwise leave Restore and Sync waiting.
-        Task { await coordinator.setup() }
+        // Each window's `.task` still calls `setup()` on the coordinator SwiftUI
+        // kept; it runs once, so that is only a backstop.
+        if !Self.launchStarted {
+            Self.launchStarted = true
+            Task { await coordinator.setup() }
+        }
     }
 
     var body: some Scene {

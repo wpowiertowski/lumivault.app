@@ -296,28 +296,29 @@ struct ReconciliationView: View {
             // Heal missing replicas: fan a file present in one storage back out to
             // any storage that's missing it, then re-scan so the report reflects the
             // restored state.
-            // Healing re-uploads to B2 and records new fileIds in the catalog; with
-            // catalog changes paused the catalog half would be skipped, so the scan
-            // still runs and reports but nothing is healed.
-            var healAllowed = shouldHeal
+            // Healing re-uploads to B2 and records the new fileIds in the catalog —
+            // one catalog session for both, so the catalog step cannot be left
+            // waiting behind an import after the uploads. With catalog changes
+            // paused it is refused before anything is uploaded; the scan still
+            // runs and reports.
             if shouldHeal {
+                var heals: [HealResult] = []
                 do {
-                    try await syncCoordinator.ensureCatalogWritable()
+                    heals = try await syncCoordinator.performCatalogEdit { editor in
+                        let heals = await reconciliationService.healReplicas(
+                            discrepancies: result.discrepancies,
+                            snapshots: snapshots,
+                            volumes: allTargets,
+                            b2Credentials: b2Creds,
+                            progress: progress
+                        )
+                        await applyB2WriteBacks(heals, editor: editor)
+                        return heals
+                    }
                 } catch {
-                    healAllowed = false
                     healPausedMessage = "Missing replicas were not healed. " + error.localizedDescription
                 }
-            }
-            if healAllowed {
-                let heals = await reconciliationService.healReplicas(
-                    discrepancies: result.discrepancies,
-                    snapshots: snapshots,
-                    volumes: allTargets,
-                    b2Credentials: b2Creds,
-                    progress: progress
-                )
                 self.healResults = heals
-                await applyB2WriteBacks(heals)
 
                 if heals.contains(where: { if case .failed = $0.outcome { return false } else { return true } }) {
                     result = await reconciliationService.reconcile(
@@ -342,13 +343,13 @@ struct ReconciliationView: View {
 
     /// Persist new B2 fileIds produced by the heal pass to both SwiftData and the
     /// shared catalog.json so a subsequent scan doesn't re-flag them as dangling.
-    private func applyB2WriteBacks(_ heals: [HealResult]) async {
+    private func applyB2WriteBacks(_ heals: [HealResult], editor: SyncCoordinator.CatalogEditor) async {
         for heal in heals {
             guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
             if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
                 record.b2FileId = newFileId
             }
-            await syncCoordinator.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
+            await editor.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
         }
         try? modelContext.save()
     }

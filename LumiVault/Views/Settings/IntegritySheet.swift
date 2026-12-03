@@ -248,15 +248,6 @@ struct IntegritySheet: View {
     /// from a healthy sibling volume or from B2, then re-verify.
     private func runHeal() async {
         guard let report else { return }
-        // A heal re-uploads to B2 and then records the new fileId in the catalog.
-        // With catalog changes paused that second step is skipped, leaving the
-        // catalog naming an object that may no longer exist — so don't start.
-        do {
-            try await syncCoordinator.ensureCatalogWritable()
-        } catch {
-            healPausedMessage = error.localizedDescription
-            return
-        }
         isHealing = true
         defer { isHealing = false }
 
@@ -266,23 +257,38 @@ struct IntegritySheet: View {
         let allTargets = [StorageResolver.librarySnapshot()] + volumeSnapshots
         let b2Creds = b2Enabled ? B2Credentials.load() : nil
 
-        let heals = await reconciliationService.healReplicas(
-            discrepancies: report.discrepancies,
-            snapshots: snapshots,
-            volumes: allTargets,
-            b2Credentials: b2Creds,
-            progress: progress
-        )
+        // One catalog session from the first re-upload to the catalog recording its
+        // new fileId: waits for any import, sync or restore, and refuses — before
+        // anything is uploaded — while catalog changes are paused.
+        let heals: [HealResult]
+        do {
+            heals = try await syncCoordinator.performCatalogEdit { editor in
+                let heals = await reconciliationService.healReplicas(
+                    discrepancies: report.discrepancies,
+                    snapshots: snapshots,
+                    volumes: allTargets,
+                    b2Credentials: b2Creds,
+                    progress: progress
+                )
 
-        // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
-        for heal in heals {
-            guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
-            if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
-                record.b2FileId = newFileId
+                // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
+                for heal in heals {
+                    guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
+                    if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
+                        record.b2FileId = newFileId
+                    }
+                    await editor.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
+                }
+                try? modelContext.save()
+                return heals
             }
-            await syncCoordinator.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
+        } catch {
+            for vs in volumeSnapshots {
+                vs.mountURL.stopAccessingSecurityScopedResource()
+            }
+            healPausedMessage = error.localizedDescription
+            return
         }
-        try? modelContext.save()
 
         // Re-verify so the report reflects the restored state.
         let result = await reconciliationService.reconcile(

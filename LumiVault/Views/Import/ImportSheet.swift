@@ -273,7 +273,7 @@ struct ImportSheet: View {
                 // One catalog session: waits for launch and for any sync, restore
                 // or other import, loads catalog.json (refusing to start from an
                 // empty catalog when one exists), and holds off the others until
-                // this import has saved and pushed.
+                // this import has saved.
                 try await syncCoordinator.performCatalogImport(into: catalogService) {
                     try await coordinator.importFiles(
                         urls: urls,
@@ -281,8 +281,9 @@ struct ImportSheet: View {
                         modelContext: ctx,
                         progress: progress
                     )
-                    await syncCoordinator.pushAfterLocalChange()
                 }
+                // After the session: the push takes it itself.
+                await syncCoordinator.pushAfterLocalChange()
             } catch is CancellationError {
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")

@@ -107,11 +107,33 @@ struct PhotoGridView: View {
         }
 
         Task {
-            // Refuse before anything is deleted. With catalog changes paused the
-            // catalog update below would be skipped, leaving catalog entries for
-            // files that no longer exist — which a restore would bring back.
+            // One catalog session from the first file deleted to the catalog
+            // update. It waits for any import, sync or restore in progress — the
+            // sheet says so meanwhile — and refuses, before anything is deleted,
+            // while catalog changes are paused. Taking it only for the catalog step
+            // let the files go and then left the catalog waiting behind an import.
+            progress.phase = .waitingForCatalog
+            let result: DeletionService.DeletionResult
             do {
-                try await syncCoordinator.ensureCatalogWritable()
+                result = try await syncCoordinator.performCatalogEdit { editor in
+                    let service = DeletionService()
+                    let result = await service.deleteImageFiles(
+                        images: [input],
+                        mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
+                        b2Credentials: b2Credentials,
+                        progress: progress,
+                        entireAlbum: false
+                    )
+
+                    for (_, url) in mountedVolumes {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+
+                    // Update catalog
+                    progress.phase = .updatingCatalog
+                    await editor.removeImage(sha256: sha256, albumName: albumName, year: year, month: month, day: day)
+                    return result
+                }
             } catch {
                 for (_, url) in mountedVolumes {
                     url.stopAccessingSecurityScopedResource()
@@ -121,23 +143,6 @@ struct PhotoGridView: View {
                 imageToDelete = nil
                 return
             }
-
-            let service = DeletionService()
-            let result = await service.deleteImageFiles(
-                images: [input],
-                mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
-                b2Credentials: b2Credentials,
-                progress: progress,
-                entireAlbum: false
-            )
-
-            for (_, url) in mountedVolumes {
-                url.stopAccessingSecurityScopedResource()
-            }
-
-            // Update catalog
-            await MainActor.run { progress.phase = .updatingCatalog }
-            await syncCoordinator.removeImageFromCatalog(sha256: sha256, albumName: albumName, year: year, month: month, day: day)
 
             // Remove from SwiftData. Only this album's copy was deleted — its
             // catalog entry and its files — so an image also filed elsewhere has to
