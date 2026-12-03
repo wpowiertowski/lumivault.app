@@ -43,15 +43,11 @@ struct VolumeListView: View {
 
 private struct B2StatsRow: View {
     /// Owned here rather than by `VolumeListView`, so the sidebar holds no
-    /// all-images query unless B2 is enabled. Fetches only the two fields the row
-    /// reads; it stays a live `@Query` so the counts still tick during an import.
-    @Query(B2StatsRow.statsDescriptor) private var images: [ImageRecord]
-
-    private static var statsDescriptor: FetchDescriptor<ImageRecord> {
-        var descriptor = FetchDescriptor<ImageRecord>()
-        descriptor.propertiesToFetch = [\.b2FileId, \.sizeBytes]
-        return descriptor
-    }
+    /// all-images query unless B2 is enabled. A full fetch on purpose: this shares
+    /// the main context with the grid and hydration, and can be the fetch that
+    /// first materializes each record, so it must not depend on how a partial
+    /// fetch faults in the fields it skipped.
+    @Query private var images: [ImageRecord]
 
     var body: some View {
         // One pass. This re-runs on every change to any image record — on each

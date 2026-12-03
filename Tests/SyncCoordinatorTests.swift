@@ -207,6 +207,41 @@ struct SyncCoordinatorTests {
         #expect(try f.container.mainContext.fetchCount(FetchDescriptor<ImageRecord>()) == 1)
     }
 
+    /// Review scenario: catalog.json is damaged, so launch is repairing it when
+    /// the user starts an import. The repair writes back the bytes it read before
+    /// the import, so an import that saved during the repair lost its album. The
+    /// import's catalog comes from `loadCatalogForImport`, which returns only
+    /// after verify + repair + load — so the import builds on the repaired
+    /// catalog and its save is the last write.
+    @Test(.timeLimit(.minutes(1)))
+    func anImportStartedDuringLaunchRepairIsNotOverwrittenByTheRepair() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        var damaged = try Data(contentsOf: f.catalogURL)
+        damaged[damaged.count / 2] ^= 0xFF
+        try damaged.write(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        // The import asks for the catalog before launch has done anything.
+        let importService = CatalogService()
+        try await finishes { try await coordinator.loadCatalogForImport(into: importService) }
+        #expect(coordinator.catalogIntegrity == .repaired, "the import got the catalog before the repair finished")
+        #expect(await importService.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums["Trip"] != nil)
+
+        // It adds its album and saves, as the pipeline's catalog sink does.
+        await importService.addImage(
+            CatalogImage(filename: "new.heic", sha256: "bb22", sizeBytes: 3, par2Filename: ""),
+            toAlbum: "New", year: "2026", month: "07", day: "28"
+        )
+        try await importService.save(to: f.catalogURL)
+
+        // Launch finishing, or another window asking for it, rewrites nothing.
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"], "New": ["bb22"]])
+        #expect(Catalog.verifyIntegrity(at: f.catalogURL) == .valid)
+    }
+
     /// A catalog that cannot be read or repaired used to open the gate anyway,
     /// with an empty in-memory catalog: the first write saved that over the
     /// original and the push carried it to every volume. Now writes, pushes and

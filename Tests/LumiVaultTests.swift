@@ -3902,7 +3902,7 @@ struct ViewDerivedStateTests {
         #expect(B2UploadStats([]) == B2UploadStats([]))
     }
 
-    @Test func gridOrderIsByAddedAtAndRecomputesOnlyWhenMembershipChanges() throws {
+    @Test func gridOrderIsByAddedAtAndRecomputesWhenMembersOrDatesChange() throws {
         let container = try makeContainer()
         let context = container.mainContext
         let base = Date(timeIntervalSince1970: 1_700_000_000)
@@ -3931,6 +3931,12 @@ struct ViewDerivedStateTests {
         context.delete(records[0]) // s3
         try context.save()
         #expect(cache.ordered(album.images).map(\.sha256) == ["s0", "s1", "s2"])
+
+        // Same members, but a sort key changed (e.g. a sync reconciling a date):
+        // the cached order must not be served.
+        let s1 = try #require(records.first { $0.sha256 == "s1" })
+        s1.addedAt = base.addingTimeInterval(100)
+        #expect(cache.ordered(album.images).map(\.sha256) == ["s0", "s2", "s1"])
     }
 }
 
