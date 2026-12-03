@@ -1038,6 +1038,24 @@ struct NearDuplicateClusteringTests {
         }
     }
 
+    /// A cancelled scan stops clustering instead of finishing an O(n²) pass whose
+    /// result is discarded — closing the sheet mid-scan and scanning again must
+    /// not leave two full scans running.
+    @Test nonisolated func clusteringStopsWhenItsTaskIsCancelled() async {
+        let items = (0..<200).map { i in
+            NearDuplicateClustering.Item(sha256: "\(i)", filename: "f", sizeBytes: 1, albumName: "A",
+                                         hash: Data(repeating: UInt8(i % 2), count: 8))
+        }
+        let uncancelled = await Task.detached { NearDuplicateClustering.groups(from: items, threshold: 10) }.value
+        #expect(!uncancelled.isEmpty)
+
+        let cancelled = await Task.detached { () -> [NearDuplicateGroup] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return NearDuplicateClustering.groups(from: items, threshold: 10)
+        }.value
+        #expect(cancelled.isEmpty)
+    }
+
     /// The scan now runs in a detached task; clustering must be callable there.
     @Test nonisolated func clusteringRunsOffTheMainActor() async {
         let items = [Data([0, 0, 0, 0, 0, 0, 0, 0]), Data([1, 0, 0, 0, 0, 0, 0, 0])].enumerated().map {
@@ -3680,6 +3698,36 @@ struct HydrationTests {
         #expect(aa.b2FileId == nil)
         #expect(recorder.updated.contains(bb.persistentModelID))
         #expect(!recorder.updated.contains(aa.persistentModelID))
+    }
+
+    /// A catalog re-saved by a build that predates the encryption fields carries
+    /// no encryption keys at all. Hydrating from it must not turn an encrypted
+    /// record into a plaintext one — the stored file is still ciphertext, and a
+    /// record claiming otherwise breaks thumbnails, verification and export.
+    @Test func catalogResavedByAnOlderBuildKeepsRecordsEncrypted() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let nonce = Data(repeating: 9, count: 12)
+        var encrypted = image("ee", "secret.heic")
+        encrypted.encryptionAlgorithm = "AES-256-GCM"
+        encrypted.encryptionKeyId = "key-1"
+        encrypted.encryptionNonce = nonce.base64EncodedString()
+        SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [encrypted]]), into: context)
+
+        // The same entry as an older build writes it back: encryption keys gone.
+        SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [image("ee", "secret.heic")]]), into: context)
+
+        let record = try #require(try context.fetch(FetchDescriptor<ImageRecord>()).first)
+        #expect(record.isEncrypted)
+        #expect(record.encryptionKeyId == "key-1")
+        #expect(record.encryptionNonce == nonce)
+
+        // A catalog that does state encryption still updates it (e.g. a re-keyed id).
+        var rekeyed = encrypted
+        rekeyed.encryptionKeyId = "key-2"
+        SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [rekeyed]]), into: context)
+        #expect(record.encryptionKeyId == "key-2")
+        #expect(record.isEncrypted)
     }
 
     /// Catalogs written before the encryption, video and `added_at` fields existed

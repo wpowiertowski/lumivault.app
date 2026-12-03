@@ -269,6 +269,10 @@ struct AlbumResyncSheet: View {
         let capturedCreds = b2Credentials
 
         resyncTask = Task { @MainActor in
+            // Not before launch has verified/repaired and loaded catalog.json:
+            // reading it mid-repair fails, and this import would then save a
+            // catalog holding only its own files over the real one.
+            await syncCoordinator.waitUntilCatalogReady()
             try? await catalogService.load(from: Constants.Paths.resolvedCatalogURL)
 
             let coordinator = PipelinedImportCoordinator(

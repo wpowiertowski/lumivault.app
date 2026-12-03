@@ -52,7 +52,7 @@ struct SyncCoordinatorTests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        func makeCoordinator() -> SyncCoordinator {
+        func makeCoordinator(catalogReady: Bool = true) -> SyncCoordinator {
             let coordinator = SyncCoordinator(
                 catalogService: catalogService,
                 backupService: backupService,
@@ -61,7 +61,8 @@ struct SyncCoordinatorTests {
                     defaultsSuiteName: suiteName
                 ),
                 catalogURL: catalogURL,
-                defaults: defaults
+                defaults: defaults,
+                catalogReady: catalogReady
             )
             coordinator.modelContainer = container
             return coordinator
@@ -89,6 +90,85 @@ struct SyncCoordinatorTests {
             )
             try catalog.save(to: catalogURL)
         }
+    }
+
+    // MARK: - Launch catalog gate
+
+    /// Catalog entries on disk, as album name -> image shas.
+    private func albumsOnDisk(_ f: Fixture) throws -> [String: [String]] {
+        let catalog = try Catalog.load(from: f.catalogURL)
+        var albums: [String: [String]] = [:]
+        for year in catalog.years.values {
+            for month in year.months.values {
+                for day in month.days.values {
+                    for (name, album) in day.albums { albums[name, default: []] += album.images.map(\.sha256) }
+                }
+            }
+        }
+        return albums
+    }
+
+    /// Launch's catalog load runs off the main thread now, so the UI is live
+    /// before the shared catalog is loaded. A delete in that window used to save
+    /// the still-empty shared catalog over catalog.json, wiping every album. It
+    /// must wait for the launch load and then apply to the real catalog.
+    @Test func catalogWritesWaitForTheLaunchLoadInsteadOfSavingAnEmptyCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        let finished = CompletionFlag()
+        let delete = Task {
+            await coordinator.removeAlbumFromCatalog(name: "Beach", year: "2026", month: "07", day: "28")
+            finished.value = true
+        }
+
+        // Give the delete every chance to run ahead of the launch load.
+        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!finished.value, "a catalog write ran before the launch load finished")
+        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
+
+        await coordinator.loadCatalogAtLaunch()
+        await delete.value
+
+        #expect(finished.value)
+        #expect(coordinator.isCatalogReady)
+        // Trip survived; the delete still happened (as a tombstone for Beach).
+        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
+        let tombstones = try Catalog.load(from: f.catalogURL).deletions ?? []
+        #expect(tombstones.map(\.album) == ["Beach"])
+    }
+
+    /// Launch verifies — and repairs from the PAR2 sidecar — before loading, and
+    /// only then opens the gate.
+    @Test func launchLoadRepairsADamagedCatalogBeforeOpeningTheGate() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        var damaged = try Data(contentsOf: f.catalogURL)
+        damaged[damaged.count / 2] ^= 0xFF
+        try damaged.write(to: f.catalogURL)
+
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        #expect(!coordinator.isCatalogReady)
+        await coordinator.loadCatalogAtLaunch()
+
+        #expect(coordinator.isCatalogReady)
+        #expect(coordinator.catalogIntegrity == .repaired)
+        let loaded = await f.catalogService.currentCatalog()
+        #expect(loaded.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.map(\.sha256) == ["aa11"])
+        // Hydrated into the store as part of the same launch step.
+        #expect(try f.container.mainContext.fetchCount(FetchDescriptor<ImageRecord>()) == 1)
+    }
+
+    @Test func aReadyCoordinatorDoesNotWait() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let coordinator = f.makeCoordinator()
+        #expect(coordinator.isCatalogReady)
+        await coordinator.waitUntilCatalogReady()  // returns immediately; would hang otherwise
     }
 
     // MARK: - pushAfterLocalChange

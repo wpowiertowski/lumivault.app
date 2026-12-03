@@ -13,6 +13,12 @@ struct NearDuplicatesView: View {
     @State private var groups: [NearDuplicateGroup] = []
     @State private var isScanning = false
     @State private var scanComplete = false
+    /// The running scan. Cancelled when the sheet closes or a new scan starts, so
+    /// closing mid-scan and scanning again never runs two O(n²) passes at once.
+    @State private var scanTask: Task<Void, Never>?
+    /// The threshold the current (or running) scan uses. The header shows it
+    /// rather than the live setting, which can change after the scan started.
+    @State private var scannedThreshold: Int?
 
     @State private var pendingDelete: PendingDelete?
     @State private var showingDeleteConfirmation = false
@@ -32,6 +38,7 @@ struct NearDuplicatesView: View {
             content
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onDisappear { scanTask?.cancel() }
         .alert("Delete Photo", isPresented: $showingDeleteConfirmation) {
             Button("Delete", role: .destructive) { deleteImage() }
             Button("Cancel", role: .cancel) { pendingDelete = nil }
@@ -50,7 +57,7 @@ struct NearDuplicatesView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Near-Duplicate Detection")
                     .font(Constants.Design.monoHeadline)
-                Text("Images with perceptual hash distance < \(nearDuplicateThreshold)")
+                Text("Images with perceptual hash distance < \(scannedThreshold ?? nearDuplicateThreshold)")
                     .font(Constants.Design.monoCaption)
                     .foregroundStyle(.secondary)
             }
@@ -130,10 +137,19 @@ struct NearDuplicatesView: View {
         // for the whole scan — `Task {}` here inherits the main actor.
         let items = clusteringItems(allImages)
         let threshold = nearDuplicateThreshold
-        Task {
-            let result = await Task.detached(priority: .userInitiated) {
+        scannedThreshold = threshold
+        scanTask?.cancel()
+        scanTask = Task {
+            // A detached task does not inherit cancellation, so forward it.
+            let clustering = Task.detached(priority: .userInitiated) {
                 NearDuplicateClustering.groups(from: items, threshold: threshold)
-            }.value
+            }
+            let result = await withTaskCancellationHandler {
+                await clustering.value
+            } onCancel: {
+                clustering.cancel()
+            }
+            guard !Task.isCancelled else { return }
             groups = result
             scanComplete = true
             isScanning = false
@@ -271,6 +287,9 @@ nonisolated enum NearDuplicateClustering {
         }
 
         for i in 0..<items.count {
+            // Cooperative cancellation: a cancelled scan's result is discarded,
+            // so stop instead of finishing an O(n²) pass nobody will see.
+            if Task.isCancelled { return [] }
             let anchor = items[i]
             if grouped.contains(anchor.sha256) { continue }
 

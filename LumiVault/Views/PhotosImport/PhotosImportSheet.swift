@@ -634,6 +634,10 @@ struct PhotosImportSheet: View {
         nonisolated(unsafe) let ctx = modelContext
         importTask = Task { @MainActor in
             // Load existing catalog so new images are appended rather than overwriting it
+            // Not before launch has verified/repaired and loaded catalog.json:
+            // reading it mid-repair fails, and this import would then save a
+            // catalog holding only its own files over the real one.
+            await syncCoordinator.waitUntilCatalogReady()
             try? await catalogService.load(from: Constants.Paths.resolvedCatalogURL)
 
             let coordinator = PipelinedImportCoordinator(catalogService: catalogService, encryptionService: encryptionService)
