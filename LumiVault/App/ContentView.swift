@@ -118,9 +118,11 @@ struct ContentView: View {
                 Button("Not Now", role: .cancel) { }
             } message: {
                 Text("""
-                    catalog.json could not be read, even after attempting a repair. \
-                    To protect it, LumiVault will not import, delete, sync or heal \
-                    until the catalog is restored from an external volume or B2 backup.
+                    catalog.json could not be read: it is damaged beyond repair, or \
+                    missing from where it should be (for example on a disk that is not \
+                    connected). To protect it, LumiVault will not import, delete, sync \
+                    or heal until you reconnect it and relaunch, or restore the catalog \
+                    from an external volume or B2 backup.
                     """)
             }
             .alert("Catalog Integrity Warning", isPresented: $showingIntegrityAlert) {

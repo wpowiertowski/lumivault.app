@@ -201,6 +201,19 @@ final class SyncCoordinator: @unchecked Sendable {
         // launch load (not setup) because whoever starts the load must see it.
         migrateLegacyCatalogIfNeeded()
 
+        // Absent but expected (sidecar left behind, or its folder gone — an external
+        // disk that is not mounted) is not a fresh install: starting from an empty
+        // catalog there is how a later save wiped the real one.
+        if catalogIsMissing {
+            isCatalogUnavailable = true
+            lastError = Self.catalogUnavailableMessage
+            pendingCatalogNotice = .unavailable
+            Logger(subsystem: "app.lumivault", category: "sync").error(
+                "catalog.json is missing from \(self.catalogURL.path, privacy: .public) where one is expected. Catalog writes are paused."
+            )
+            return
+        }
+
         let exists = FileManager.default.fileExists(atPath: catalogURL.path)
 
         // Verify catalog integrity before loading — off the main actor:
@@ -284,11 +297,22 @@ final class SyncCoordinator: @unchecked Sendable {
         for waiter in waiters.values { waiter.resume() }
     }
 
+    /// catalog.json is absent, but something says it should exist: its checksum
+    /// sidecar is still there, or the folder it lives in is gone (the catalog is
+    /// on an external disk that is not mounted). Distinguishes "unreachable" from
+    /// "no catalog yet" — the first must never be answered with an empty catalog.
+    var catalogIsMissing: Bool {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: catalogURL.path) else { return false }
+        return fm.fileExists(atPath: Catalog.checksumURL(for: catalogURL).path)
+            || !fm.fileExists(atPath: catalogURL.deletingLastPathComponent().path)
+    }
+
     /// Waits for the launch load, then reports whether the catalog may be
     /// written. Records why not in `lastError` when it may not.
     private func mayWriteCatalog() async -> Bool {
         await waitUntilCatalogReady()
-        if isCatalogUnavailable {
+        if isCatalogUnavailable || catalogIsMissing {
             lastError = Self.catalogUnavailableMessage
             return false
         }
@@ -296,7 +320,7 @@ final class SyncCoordinator: @unchecked Sendable {
     }
 
     nonisolated static let catalogUnavailableMessage =
-        "catalog.json is damaged and could not be repaired. Catalog changes are paused — restore the catalog from a backup in Settings."
+        "catalog.json could not be read: it is damaged, or missing from where it should be (for example on a disk that is not connected). Catalog changes are paused — reconnect it and relaunch, or restore the catalog from a backup in Settings."
 
     struct CatalogUnavailableError: LocalizedError {
         var errorDescription: String? { SyncCoordinator.catalogUnavailableMessage }
@@ -309,7 +333,7 @@ final class SyncCoordinator: @unchecked Sendable {
     /// with a catalog holding only the files it just imported.
     func loadCatalogForImport(into service: CatalogService) async throws {
         try await waitUntilCatalogReadyOrCancelled()
-        if isCatalogUnavailable { throw CatalogUnavailableError() }
+        if isCatalogUnavailable || catalogIsMissing { throw CatalogUnavailableError() }
         guard FileManager.default.fileExists(atPath: catalogURL.path) else { return } // first import
         try await service.load(from: catalogURL)
     }
@@ -349,7 +373,7 @@ final class SyncCoordinator: @unchecked Sendable {
     /// a later restore would bring back entries pointing at files that are gone.
     func ensureCatalogWritable() async throws {
         await waitUntilCatalogReady()
-        if isCatalogUnavailable { throw CatalogUnavailableError() }
+        if isCatalogUnavailable || catalogIsMissing { throw CatalogUnavailableError() }
     }
 
     /// Hand the launch notice to the first window that asks for it.
@@ -513,6 +537,8 @@ final class SyncCoordinator: @unchecked Sendable {
         // write is ordered with every other save of catalog.json and its .sha256 /
         // .par2 sidecars. Writing it from a separate task could interleave with a
         // concurrent save and leave the catalog and its checksum mismatched.
+        let wasPaused = isCatalogUnavailable
+
         // Inside a catalog session, so a restore neither lands mid-import (and gets
         // overwritten by the import's save) nor mid-sync.
         try await withCatalogSession {
@@ -523,12 +549,24 @@ final class SyncCoordinator: @unchecked Sendable {
             if lastError == Self.catalogUnavailableMessage { lastError = nil }
 
             // Rebuild SwiftData from the restored catalog so @Query-backed views populate.
-            // The catalog is the authoritative source for filename/size/par2/b2 fields, and
-            // for encryption fields when it states them (a catalog without them leaves a
-            // record's encryption state alone — see `hydrate`). Local-only state
-            // (storageLocations, perceptualHash, thumbnailState) is preserved when a record
-            // already exists and is rediscovered by sync/verify flows otherwise.
+            // The catalog is the authoritative source for filename/size/par2/b2/encryption
+            // fields; local-only state (storageLocations, perceptualHash, thumbnailState) is
+            // preserved when a record already exists and is rediscovered by sync/verify
+            // flows otherwise.
             hydrateSwiftData(from: catalog)
+        }
+
+        // Leaving the paused state: syncs and pushes were refused the whole time
+        // (the launch sync left `syncStatus` at .error), so iCloud, volumes and B2
+        // still hold their old copies. Catch them up now — after the session above
+        // is released, since both take it or read the catalog it guards.
+        if wasPaused {
+            if defaults.bool(forKey: "iCloudSyncEnabled"), syncService != nil {
+                await performSync()
+            } else if syncStatus == .error {
+                syncStatus = .idle
+            }
+            await pushAfterLocalChange(reloadFromDisk: false)
         }
         return catalog
     }
@@ -743,17 +781,13 @@ final class SyncCoordinator: @unchecked Sendable {
                     assignIfChanged(\.sizeBytes, catalogImage.sizeBytes, on: existing)
                     assignIfChanged(\.par2Filename, catalogImage.par2Filename, on: existing)
                     assignIfChanged(\.b2FileId, catalogImage.b2FileId, on: existing)
-                    // Encryption fields only when the catalog states them. They were
-                    // added to the format later, and a catalog re-saved by an older
-                    // build drops them — that means "not recorded", not "plaintext".
-                    // Nothing ever un-encrypts a stored file, so applying the absence
-                    // would mark an encrypted record plaintext and break every read
-                    // of its file (thumbnails, verify, export).
-                    if isEncrypted {
-                        assignIfChanged(\.isEncrypted, true, on: existing)
-                        assignIfChanged(\.encryptionKeyId, catalogImage.encryptionKeyId, on: existing)
-                        assignIfChanged(\.encryptionNonce, nonce, on: existing)
-                    }
+                    // The catalog is authoritative for encryption, absent fields
+                    // included: every released build writes them (encryption predates
+                    // v1.0.0), so an entry without them describes a plaintext file —
+                    // e.g. one deleted and re-imported with encryption off.
+                    assignIfChanged(\.isEncrypted, isEncrypted, on: existing)
+                    assignIfChanged(\.encryptionKeyId, catalogImage.encryptionKeyId, on: existing)
+                    assignIfChanged(\.encryptionNonce, nonce, on: existing)
                     if let mediaTypeRaw = catalogImage.mediaType {
                         assignIfChanged(\.mediaTypeRaw, mediaTypeRaw, on: existing)
                     }

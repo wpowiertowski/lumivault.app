@@ -3734,11 +3734,12 @@ struct HydrationTests {
         #expect(!recorder.updated.contains(aa.persistentModelID))
     }
 
-    /// A catalog re-saved by a build that predates the encryption fields carries
-    /// no encryption keys at all. Hydrating from it must not turn an encrypted
-    /// record into a plaintext one — the stored file is still ciphertext, and a
-    /// record claiming otherwise breaks thumbnails, verification and export.
-    @Test func catalogResavedByAnOlderBuildKeepsRecordsEncrypted() throws {
+    /// The catalog is authoritative for encryption in both directions. A photo
+    /// deleted and re-imported with encryption off is plaintext on disk; keeping
+    /// the record encrypted (with the old nonce) made thumbnails, verify and
+    /// export try to decrypt a plaintext file. Every released build writes the
+    /// encryption fields, so their absence means plaintext.
+    @Test func hydrationFollowsTheCatalogsEncryptionStateInBothDirections() throws {
         let container = try makeContainer()
         let context = container.mainContext
         let nonce = Data(repeating: 9, count: 12)
@@ -3747,21 +3748,21 @@ struct HydrationTests {
         encrypted.encryptionKeyId = "key-1"
         encrypted.encryptionNonce = nonce.base64EncodedString()
         SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [encrypted]]), into: context)
-
-        // The same entry as an older build writes it back: encryption keys gone.
-        SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [image("ee", "secret.heic")]]), into: context)
-
         let record = try #require(try context.fetch(FetchDescriptor<ImageRecord>()).first)
+        #expect(record.isEncrypted)
+        #expect(record.encryptionNonce == nonce)
+
+        // Re-imported as plaintext elsewhere: the entry no longer carries encryption.
+        SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [image("ee", "secret.heic")]]), into: context)
+        #expect(!record.isEncrypted)
+        #expect(record.encryptionKeyId == nil)
+        #expect(record.encryptionNonce == nil)
+
+        // And back: encryption stated again is applied again.
+        SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [encrypted]]), into: context)
         #expect(record.isEncrypted)
         #expect(record.encryptionKeyId == "key-1")
         #expect(record.encryptionNonce == nonce)
-
-        // A catalog that does state encryption still updates it (e.g. a re-keyed id).
-        var rekeyed = encrypted
-        rekeyed.encryptionKeyId = "key-2"
-        SyncCoordinator.hydrate(catalog: makeCatalog(albums: ["Trip": [rekeyed]]), into: context)
-        #expect(record.encryptionKeyId == "key-2")
-        #expect(record.isEncrypted)
     }
 
     /// Catalogs written before the encryption, video and `added_at` fields existed

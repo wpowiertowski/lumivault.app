@@ -473,6 +473,130 @@ struct SyncCoordinatorTests {
         }
     }
 
+    // MARK: - Missing (unreachable) catalog
+
+    /// A catalog that is absent but expected — its checksum sidecar left behind —
+    /// is not a fresh install. Treating it as one opened the gate with an empty
+    /// catalog, and the next write saved that and pushed it everywhere.
+    @Test(.timeLimit(.minutes(1)))
+    func aMissingCatalogWithItsSidecarLeftBehindPausesChanges() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        try f.registerVolume()
+        try FileManager.default.removeItem(at: f.catalogURL)   // sidecars stay
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogUnavailable)
+        #expect(coordinator.pendingCatalogNotice == .unavailable)
+
+        try await finishes {
+            await coordinator.removeAlbumFromCatalog(name: "Trip", year: "2026", month: "07", day: "28")
+            await coordinator.pushAfterLocalChange(reloadFromDisk: false)
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path), "an empty catalog was saved")
+        #expect(!FileManager.default.fileExists(atPath: f.volumeURL.appendingPathComponent("catalog.json").path))
+    }
+
+    /// `catalogPath` pointing at a disk that is not mounted: the catalog's folder
+    /// does not exist at launch.
+    @Test(.timeLimit(.minutes(1)))
+    func aCatalogOnADiskThatIsNotMountedPausesChanges() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let unmounted = f.root.appendingPathComponent("Volumes/Archive/LumiVault/catalog.json")
+        let coordinator = SyncCoordinator(
+            catalogService: f.catalogService,
+            backupService: f.backupService,
+            settingsSyncService: SettingsSyncService(
+                syncURL: f.root.appendingPathComponent("settings.json"), defaultsSuiteName: f.suiteName
+            ),
+            catalogURL: unmounted,
+            defaults: f.defaults,
+            catalogReady: false
+        )
+        coordinator.modelContainer = f.container
+
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogUnavailable)
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes { try await coordinator.loadCatalogForImport(into: CatalogService()) }
+        }
+        #expect(!FileManager.default.fileExists(atPath: unmounted.deletingLastPathComponent().path),
+                "a phantom catalog folder was created")
+    }
+
+    /// The disk goes away after launch. Deletes, imports and pushes must stop
+    /// rather than write the in-memory catalog somewhere it does not belong.
+    @Test(.timeLimit(.minutes(1)))
+    func aCatalogThatDisappearsAfterLaunchBlocksWrites() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        try f.registerVolume()
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(!coordinator.isCatalogUnavailable)
+
+        try FileManager.default.removeItem(at: f.catalogURL)   // "ejected"; sidecars stay
+
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes { try await coordinator.ensureCatalogWritable() }
+        }
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes { try await coordinator.loadCatalogForImport(into: CatalogService()) }
+        }
+        try await finishes {
+            await coordinator.removeAlbumFromCatalog(name: "Trip", year: "2026", month: "07", day: "28")
+            await coordinator.pushAfterLocalChange(reloadFromDisk: false)
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+        #expect(!FileManager.default.fileExists(atPath: f.volumeURL.appendingPathComponent("catalog.json").path))
+    }
+
+    /// Fresh install — no catalog, no sidecar, folder present — still starts empty.
+    @Test(.timeLimit(.minutes(1)))
+    func aFreshInstallIsNotMistakenForAMissingCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(!coordinator.isCatalogUnavailable)
+        #expect(coordinator.pendingCatalogNotice == nil)
+        try await finishes { try await coordinator.ensureCatalogWritable() }
+    }
+
+    // MARK: - Restore out of the paused state
+
+    /// While paused, syncs and pushes were refused (the launch sync left an
+    /// error status). A restore that ends the paused state catches iCloud,
+    /// volumes and B2 up instead of leaving their old copies in place.
+    @Test(.timeLimit(.minutes(1)))
+    func restoringOutOfThePausedStateResyncsAndRedistributes() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.registerVolume()
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try Data("{ not a catalog".utf8).write(to: localURL)
+        try catalog(albums: ["Y": "yy00"]).save(to: remoteURL)
+
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogUnavailable)
+        try await finishes { await coordinator.performSync() }   // the refused launch sync
+        #expect(coordinator.syncStatus == .error)
+
+        let backup = try writeBackup(f)
+        _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+
+        #expect(!coordinator.isCatalogUnavailable)
+        #expect(coordinator.syncStatus == .synced)
+        #expect(try albums(at: remoteURL).contains("Restored"), "iCloud was not caught up")
+        let onVolume = f.volumeURL.appendingPathComponent("catalog.json")
+        #expect(try albums(at: onVolume).contains("Restored"), "volumes were not caught up")
+    }
+
     // MARK: - Catalog sessions
 
     /// A coordinator whose sync service merges with a "remote" catalog in a temp

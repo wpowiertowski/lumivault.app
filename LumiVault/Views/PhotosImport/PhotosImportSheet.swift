@@ -232,7 +232,7 @@ struct PhotosImportSheet: View {
         ContentUnavailableView {
             Label("Catalog Changes Paused", systemImage: "exclamationmark.triangle")
         } description: {
-            Text("catalog.json could not be read, even after attempting a repair. Restore it from a backup in Settings before importing.")
+            Text("catalog.json could not be read: it is damaged, or missing from where it should be. Reconnect it and relaunch, or restore it from a backup in Settings, before importing.")
                 .font(Constants.Design.monoCaption)
         }
     }
