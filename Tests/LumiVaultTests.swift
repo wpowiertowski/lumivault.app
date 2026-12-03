@@ -4,6 +4,7 @@ import SwiftData
 import CryptoKit
 import AppKit
 import ImageIO
+import os
 @testable import LumiVault
 
 // MARK: - Catalog Tests
@@ -268,6 +269,41 @@ struct HasherServiceTests {
 
         #expect(size == Int64(spec.size))
         #expect(hash == spec.sha256)
+    }
+
+    /// The streaming hash (now chunked inside autorelease pools so a large video no
+    /// longer stays resident while it is hashed) must agree with a one-shot digest
+    /// across chunk boundaries — the stored sha256 of every existing record is the
+    /// one-shot value, and dedup compares against it.
+    @Test func streamingHashesMatchOneShotDigestsAcrossChunks() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-hash-chunks-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 9 MB + 17 bytes: several 1 MB (SHA-256) and 4 MB (B2 SHA-1) chunks plus a tail.
+        let data = RedundancyServiceTests.PAR2Golden(
+            name: "", size: 9 * 1024 * 1024 + 17, seed: 99, zeroBlocks: [],
+            volName: "", indexSHA256: "", volSHA256: ""
+        ).data()
+        let url = dir.appendingPathComponent("chunks.bin")
+        try data.write(to: url)
+
+        let (hash, size) = try await HasherService().sha256AndSize(of: url)
+        #expect(size == Int64(data.count))
+        #expect(hash == SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        #expect(try await HasherService().sha256(of: url) == hash)
+
+        let sha1 = try B2Service.sha1Hash(ofFileAt: url)
+        #expect(sha1 == Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined())
+
+        // Empty file: both hashers must still return the empty-input digest.
+        let empty = dir.appendingPathComponent("empty.bin")
+        try Data().write(to: empty)
+        let emptyResult = try await HasherService().sha256AndSize(of: empty)
+        #expect(emptyResult.hash == SHA256.hash(data: Data()).map { String(format: "%02x", $0) }.joined())
+        #expect(emptyResult.size == 0)
+        #expect(try B2Service.sha1Hash(ofFileAt: empty) == Insecure.SHA1.hash(data: Data()).map { String(format: "%02x", $0) }.joined())
     }
 
 }
@@ -606,6 +642,175 @@ struct RedundancyServiceTests {
         // Recovery data still covers the original bytes, so verify passes.
         let isValid = try service.verify(par2URL: par2URL, originalFileURL: fileURL)
         #expect(isValid)
+    }
+
+    // MARK: Backwards compatibility with PAR2 sets written by earlier releases
+
+    /// One PAR2 set produced by the release *before* the GPU kernel rewrite.
+    /// The hashes are of the `.par2` index and `.vol0+N.par2` files that release
+    /// wrote for `PAR2Golden.data(...)`; they were cross-checked with
+    /// `par2 verify` (par2cmdline) when recorded. Matching them byte-for-byte is
+    /// the compatibility contract: archives and catalogs already on users' volumes
+    /// and in B2 hold sets from that code, and every set written from now on must
+    /// be indistinguishable from it.
+    nonisolated struct PAR2Golden: Sendable, CustomTestStringConvertible {
+        let name: String
+        let size: Int
+        let seed: UInt64
+        let zeroBlocks: [Int]
+        let volName: String
+        let indexSHA256: String
+        let volSHA256: String
+        var testDescription: String { "\(name) (\(size) bytes)" }
+
+        /// xorshift64* stream with selected 4 KB blocks zeroed. Must not change —
+        /// the golden hashes were recorded from exactly these bytes.
+        func data() -> Data {
+            var state = seed &* 0x9E3779B97F4A7C15 | 1
+            var bytes = [UInt8](repeating: 0, count: size)
+            for i in 0..<size {
+                state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+                bytes[i] = UInt8(truncatingIfNeeded: (state &* 0x2545F4914F6CDD1D) >> 56)
+            }
+            for b in zeroBlocks {
+                let start = b * 4096
+                guard start < size else { continue }
+                for i in start..<min(start + 4096, size) { bytes[i] = 0 }
+            }
+            return Data(bytes)
+        }
+    }
+
+    nonisolated static let par2Goldens: [PAR2Golden] = [
+        // 1 block, 1 recovery row.
+        PAR2Golden(name: "tiny.bin", size: 1, seed: 1, zeroBlocks: [],
+                   volName: "tiny.bin.vol0+1.par2",
+                   indexSHA256: "acee24b7e8ea1f4be8402706d88a137794b68d7d03d978f620fe5d8a64ec78f8",
+                   volSHA256: "1bf82fb931137e4966e9e5e3757cf0961cb3aa73460cc61a85d537eeac7ee4c5"),
+        // Partial last block (zero padding).
+        PAR2Golden(name: "partial.bin", size: 8195, seed: 2, zeroBlocks: [],
+                   volName: "partial.bin.vol0+1.par2",
+                   indexSHA256: "2f4a10ba1a0dac055cc862c32cb871d5717c546d03cdbef7f7ae170298bcad72",
+                   volSHA256: "fbb91306a19fe7490031fc7cef421a92e5e4a6035b6e1ef6504e23b17c2d96d4"),
+        // 9 recovery rows: one full 8-row GPU thread group plus a 1-row remainder,
+        // and all-zero source blocks (the kernel skips zero words).
+        PAR2Golden(name: "ninerows.bin", size: 95 * 4096 - 100, seed: 3, zeroBlocks: [3, 40],
+                   volName: "ninerows.bin.vol0+9.par2",
+                   indexSHA256: "cd281f7cee539c5e59e296b12f786bb8d9dcf0f79d156e370d0735f4afa4d626",
+                   volSHA256: "5315155d1c6a00f7af26dc8ea37c064c725e8db8703f9a8d58c88e024651189a"),
+        // 51 recovery rows (not a multiple of 8) over 513 blocks.
+        PAR2Golden(name: "fiftyone.bin", size: 2_100_000, seed: 4, zeroBlocks: [0, 7, 512],
+                   volName: "fiftyone.bin.vol0+51.par2",
+                   indexSHA256: "6a5498266797895cf5c209fa3337e9ab364ac306d12b0d3b71ed6b77a0ed0ce5",
+                   volSHA256: "c5c6a7651911e3b3eb625b6b0f864aa70f8501656d3f3e24066c415310a3c448"),
+    ]
+
+    private static func sha256Hex(of url: URL) throws -> String {
+        SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Both the GPU path and the CPU fallback must write exactly what the previous
+    /// release wrote. (Without a usable GPU the `allowGPU: true` run takes the CPU
+    /// path too, which is still the right thing to compare.)
+    @Test(arguments: par2Goldens, [true, false])
+    func par2OutputIsByteIdenticalToPreviousRelease(golden: PAR2Golden, allowGPU: Bool) throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-par2-golden-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent(golden.name)
+        try golden.data().write(to: fileURL)
+
+        let indexURL = try RedundancyService().generatePAR2(for: fileURL, outputDirectory: dir, allowGPU: allowGPU)
+        let volURL = dir.appendingPathComponent(golden.volName)
+
+        #expect(indexURL.lastPathComponent == "\(golden.name).par2")
+        #expect(FileManager.default.fileExists(atPath: volURL.path), "vol file name changed")
+        #expect(try Self.sha256Hex(of: indexURL) == golden.indexSHA256)
+        #expect(try Self.sha256Hex(of: volURL) == golden.volSHA256)
+    }
+
+    /// Repair across several recovery rows — rows 0–4 come from the same 8-row GPU
+    /// thread, so a mis-stepped coefficient for any of them fails this.
+    @Test func par2RepairsFiveCorruptBlocksAcrossGPURowGroup() throws {
+        let golden = Self.par2Goldens[2] // ninerows.bin: 95 blocks, 9 recovery rows
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-par2-rows-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let original = golden.data()
+        let fileURL = dir.appendingPathComponent(golden.name)
+        try original.write(to: fileURL)
+        let par2URL = try RedundancyService().generatePAR2(for: fileURL, outputDirectory: dir)
+
+        var corrupted = original
+        for block in [1, 20, 41, 60, 94] {
+            let offset = block * 4096
+            guard offset < corrupted.count else { continue }
+            corrupted[offset] ^= 0xFF
+        }
+        try corrupted.write(to: fileURL)
+
+        let repaired = try RedundancyService().repair(par2URL: par2URL, corruptedFileURL: fileURL)
+        #expect(repaired == original)
+    }
+
+    /// Cancelling an import used to have no effect on GPU generation: the flag was
+    /// only read by the CPU path, so a large video ran to completion regardless.
+    @Test(arguments: [true, false])
+    func par2GenerationStopsWhenCancelled(allowGPU: Bool) throws {
+        let golden = Self.par2Goldens[3]
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-par2-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent(golden.name)
+        try golden.data().write(to: fileURL)
+
+        let cancelFlag = OSAllocatedUnfairLock(initialState: true)
+        #expect(throws: CancellationError.self) {
+            _ = try RedundancyService().generatePAR2(
+                for: fileURL, outputDirectory: dir, cancelFlag: cancelFlag, allowGPU: allowGPU
+            )
+        }
+        // Nothing half-written next to the file.
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".par2") }
+        #expect(leftovers.isEmpty)
+    }
+
+    /// Progress is reported as the work happens and ends at 1.0. The GPU path used
+    /// to report a fixed 0.5 before the dispatch and 1.0 after it.
+    @Test(arguments: [true, false])
+    func par2ProgressIsMonotonicAndCompletes(allowGPU: Bool) throws {
+        let golden = Self.par2Goldens[3]
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-par2-progress-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent(golden.name)
+        try golden.data().write(to: fileURL)
+
+        let reports = OSAllocatedUnfairLock(initialState: [Double]())
+        _ = try RedundancyService().generatePAR2(
+            for: fileURL, outputDirectory: dir,
+            onProgress: { fraction in reports.withLock { $0.append(fraction) } },
+            allowGPU: allowGPU
+        )
+
+        let values = reports.withLock { $0 }
+        #expect(!values.isEmpty)
+        #expect(values.allSatisfy { $0 > 0 && $0 <= 1.0 })
+        #expect(values.contains(1.0))
+        // The CPU path reports from parallel workers, so only the GPU path's
+        // sequence is ordered and ends on 1.0.
+        if allowGPU && RedundancyService.isGPUAvailable {
+            #expect(values == values.sorted())
+            #expect(values.last == 1.0)
+        }
     }
 
 }
@@ -3721,6 +3926,47 @@ struct ThumbnailCacheTests {
         for size in [ThumbnailSize.grid, ThumbnailSize.list] {
             let location = await service.cacheLocation(for: sha, size: size)
             #expect(!FileManager.default.fileExists(atPath: location.path))
+        }
+    }
+
+    /// Thumbnails already on disk were written by earlier releases; the read path
+    /// now decodes eagerly through ImageIO instead of `NSImage(contentsOf:)`, and
+    /// must still load them, at their pixel size, and serve repeats from memory.
+    @Test func thumbnailsWrittenByEarlierReleasesStillLoad() async throws {
+        let root = try makeScratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sha = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00"
+        let service = ThumbnailService(cacheRoot: root.appendingPathComponent("Thumbnails"))
+
+        // Write the cache files directly, the way the earlier writer did: an opaque
+        // RGB HEIC at quality 0.65, at the sha-keyed location — no service call.
+        for (size, dims) in [(ThumbnailSize.grid, (256, 192)), (ThumbnailSize.list, (64, 48))] {
+            let location = await service.cacheLocation(for: sha, size: size)
+            try FileManager.default.createDirectory(
+                at: location.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            let ctx = try #require(CGContext(
+                data: nil, width: dims.0, height: dims.1, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: dims.0, height: dims.1))
+            let dest = try #require(CGImageDestinationCreateWithURL(
+                location as CFURL, "public.heic" as CFString, 1, nil
+            ))
+            CGImageDestinationAddImage(dest, try #require(ctx.makeImage()),
+                                       [kCGImageDestinationLossyCompressionQuality: 0.65] as CFDictionary)
+            #expect(CGImageDestinationFinalize(dest))
+
+            let loaded = try #require(await service.thumbnail(for: sha, size: size))
+            let rep = try #require(loaded.representations.first)
+            #expect(rep.pixelsWide == dims.0)
+            #expect(rep.pixelsHigh == dims.1)
+
+            // Second read comes from the memory cache, not a fresh decode.
+            let again = await service.thumbnail(for: sha, size: size)
+            #expect(again === loaded)
         }
     }
 }

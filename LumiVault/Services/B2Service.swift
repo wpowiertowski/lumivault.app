@@ -576,13 +576,17 @@ actor B2Service {
     }
 
     /// Incremental SHA-1 over a file on disk — constant memory regardless of size.
+    /// The per-chunk autorelease pool is what makes that true: chunks come back
+    /// autoreleased, and without it the whole file stayed resident until return.
     nonisolated static func sha1Hash(ofFileAt url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = Insecure.SHA1()
-        while let chunk = try handle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty {
+        while try autoreleasepool(invoking: { () throws -> Bool in
+            guard let chunk = try handle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
-        }
+            return true
+        }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

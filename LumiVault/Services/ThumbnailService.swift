@@ -69,10 +69,23 @@ actor ThumbnailService {
         }
 
         let fileURL = storageURL(for: sha256, size: size)
-        guard let image = NSImage(contentsOf: fileURL) else { return nil }
+        guard let cgImage = Self.decodeImmediately(at: fileURL) else { return nil }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
 
-        memoryCache.setObject(image, forKey: key, cost: image.tiffRepresentation?.count ?? 0)
+        // Cost is the decoded bitmap's size. This used to be
+        // `image.tiffRepresentation?.count` — a full TIFF encode of every thumbnail
+        // just to weigh it, ~9x the cost of loading it.
+        memoryCache.setObject(image, forKey: key, cost: cgImage.bytesPerRow * cgImage.height)
         return image
+    }
+
+    /// Decode a stored thumbnail here, on the thumbnail actor. `NSImage(contentsOf:)`
+    /// defers decoding until first draw, which put the HEIC decode of every tile on
+    /// the main thread while scrolling the grid.
+    private static func decodeImmediately(at url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+        return CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
     }
 
     func generateThumbnail(for fileURL: URL, sha256: String) throws {
