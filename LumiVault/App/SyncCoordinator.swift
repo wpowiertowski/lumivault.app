@@ -49,6 +49,31 @@ final class SyncCoordinator: @unchecked Sendable {
     /// Cancellable waiters (imports): resumed when the gate opens, or with
     /// `CancellationError` when their task is cancelled first.
     @ObservationIgnored private var readyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    /// What launch found about catalog.json that the user must be told, until a
+    /// window takes it. Kept here rather than derived in the view from
+    /// `catalogIntegrity` changes: launch can finish before any window exists
+    /// (it starts in `App.init`), and an `.onChange` attached later never sees
+    /// a value set before it.
+    private(set) var pendingCatalogNotice: CatalogNotice?
+
+    enum CatalogNotice: Equatable {
+        /// Checksum mismatch that PAR2 could not repair; the catalog still decoded.
+        case corrupt(expected: String, actual: String)
+        /// Checksum mismatch that PAR2 repaired.
+        case repaired
+        /// catalog.json could not be decoded: catalog changes are paused.
+        case unavailable
+    }
+
+    /// One whole catalog read-modify-write cycle at a time. Imports and resyncs
+    /// load catalog.json into their own `CatalogService` and save it back much
+    /// later; a sync merges into the shared one and saves; a restore replaces it.
+    /// Interleaved, any of them could save a catalog loaded before another's
+    /// save and erase it (a merged remote album, an import, a restore). Each
+    /// holds the session for its whole cycle.
+    @ObservationIgnored private var sessionHeld = false
+    @ObservationIgnored private var sessionQueue: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var defaultsObserver: NSObjectProtocol?
     var modelContainer: ModelContainer?
 
@@ -58,7 +83,9 @@ final class SyncCoordinator: @unchecked Sendable {
     /// distribution logic without touching the user's `~/Pictures/LumiVault` —
     /// several of these paths *write* the catalog, so a global default here is a
     /// live hazard, not just an isolation nuisance.
-    private let catalogURL: URL
+    /// Imports pass this to `PipelinedImportCoordinator`, so an import saves to
+    /// the same file `loadCatalogForImport` read it from.
+    let catalogURL: URL
     private let defaults: UserDefaults
 
     enum SyncStatus: Sendable {
@@ -181,6 +208,14 @@ final class SyncCoordinator: @unchecked Sendable {
         // repair), which held up the first frames of every launch.
         if exists {
             catalogIntegrity = await Self.verifyCatalogIntegrity(at: catalogURL)
+            switch catalogIntegrity {
+            case .corrupt(let expected, let actual):
+                pendingCatalogNotice = .corrupt(expected: expected, actual: actual)
+            case .repaired:
+                pendingCatalogNotice = .repaired
+            default:
+                break
+            }
         }
 
         do {
@@ -191,6 +226,10 @@ final class SyncCoordinator: @unchecked Sendable {
             // write replace the user's catalog with nothing.
             isCatalogUnavailable = true
             lastError = Self.catalogUnavailableMessage
+            // Whatever the checksum said: a catalog with a matching or missing
+            // sidecar can still fail to decode (e.g. written by an incompatible
+            // build), and the user has to learn that changes are paused.
+            pendingCatalogNotice = .unavailable
             Logger(subsystem: "app.lumivault", category: "sync").error(
                 "catalog.json exists but could not be read: \(error.localizedDescription, privacy: .public). Catalog writes are paused."
             )
@@ -275,6 +314,89 @@ final class SyncCoordinator: @unchecked Sendable {
         try await service.load(from: catalogURL)
     }
 
+    /// Run an import or resync as one catalog session: wait for launch, take the
+    /// session (both cancellably), load the catalog into `service`, run `body`,
+    /// then reload the shared catalog from disk before letting the next session
+    /// in — so a sync or delete that follows starts from what the import saved,
+    /// even when the import was cancelled part-way or skipped its push.
+    func performCatalogImport(
+        into service: CatalogService,
+        _ body: () async throws -> Void
+    ) async throws {
+        try await waitUntilCatalogReadyOrCancelled()
+        try await withCatalogSession {
+            // Refresh on every exit, before the session is released: a cancelled
+            // or failed import may still have saved what it archived so far.
+            do {
+                try await loadCatalogForImport(into: service)
+                try await body()
+            } catch {
+                await refreshSharedCatalogAfterImport()
+                throw error
+            }
+            await refreshSharedCatalogAfterImport()
+        }
+    }
+
+    private func refreshSharedCatalogAfterImport() async {
+        guard !isCatalogUnavailable else { return }
+        try? await catalogService.load(from: catalogURL)
+    }
+
+    /// Throws `CatalogUnavailableError` when catalog changes are paused (after
+    /// waiting for launch). Destructive flows call this *before* deleting files
+    /// or re-uploading them: the catalog update afterwards would be refused, and
+    /// a later restore would bring back entries pointing at files that are gone.
+    func ensureCatalogWritable() async throws {
+        await waitUntilCatalogReady()
+        if isCatalogUnavailable { throw CatalogUnavailableError() }
+    }
+
+    /// Hand the launch notice to the first window that asks for it.
+    func takeCatalogNotice() -> CatalogNotice? {
+        defer { pendingCatalogNotice = nil }
+        return pendingCatalogNotice
+    }
+
+    /// Run `body` holding the catalog session. Waiting for it is cancellable.
+    func withCatalogSession<T>(_ body: () async throws -> T) async throws -> T {
+        try await acquireCatalogSession()
+        defer { releaseCatalogSession() }
+        return try await body()
+    }
+
+    private func acquireCatalogSession() async throws {
+        if !sessionHeld {
+            sessionHeld = true
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    sessionQueue.append((id, continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if let index = self.sessionQueue.firstIndex(where: { $0.id == id }) {
+                    self.sessionQueue.remove(at: index).continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+        // Resumed normally: the releasing holder handed the session to us.
+    }
+
+    private func releaseCatalogSession() {
+        if sessionQueue.isEmpty {
+            sessionHeld = false
+        } else {
+            sessionQueue.removeFirst().continuation.resume()  // hand over; stays held
+        }
+    }
+
     // MARK: - Public API
 
     func performSync() async {
@@ -299,14 +421,18 @@ final class SyncCoordinator: @unchecked Sendable {
         }
 
         do {
-            let hasRemoteChanges = try await service.sync()
-            if hasRemoteChanges {
-                // Rebuild SwiftData from the merged catalog so @Query-backed views reflect
-                // albums/images that arrived from other Macs. Without this, a second Mac
-                // pulls catalog.json but the sidebar and grid stay empty. Skipped when the
-                // sync was an echo of our own push — hydration is expensive main-actor work.
-                let merged = await catalogService.currentCatalog()
-                await MainActor.run { hydrateSwiftData(from: merged) }
+            // Held for pull → merge → save: an import or restore must not load the
+            // catalog mid-merge and later save its pre-merge copy over the result.
+            try await withCatalogSession {
+                let hasRemoteChanges = try await service.sync()
+                if hasRemoteChanges {
+                    // Rebuild SwiftData from the merged catalog so @Query-backed views reflect
+                    // albums/images that arrived from other Macs. Without this, a second Mac
+                    // pulls catalog.json but the sidebar and grid stay empty. Skipped when the
+                    // sync was an echo of our own push — hydration is expensive main-actor work.
+                    let merged = await catalogService.currentCatalog()
+                    hydrateSwiftData(from: merged)
+                }
             }
             await syncSettings()
             await MainActor.run {
@@ -387,18 +513,23 @@ final class SyncCoordinator: @unchecked Sendable {
         // write is ordered with every other save of catalog.json and its .sha256 /
         // .par2 sidecars. Writing it from a separate task could interleave with a
         // concurrent save and leave the catalog and its checksum mismatched.
-        try await catalogService.replace(with: catalog, savingTo: catalogURL)
-        isCatalogUnavailable = false
-        catalogIntegrity = .valid
-        if lastError == Self.catalogUnavailableMessage { lastError = nil }
+        // Inside a catalog session, so a restore neither lands mid-import (and gets
+        // overwritten by the import's save) nor mid-sync.
+        try await withCatalogSession {
+            try await catalogService.replace(with: catalog, savingTo: catalogURL)
+            isCatalogUnavailable = false
+            catalogIntegrity = .valid
+            if pendingCatalogNotice == .unavailable { pendingCatalogNotice = nil }
+            if lastError == Self.catalogUnavailableMessage { lastError = nil }
 
-        // Rebuild SwiftData from the restored catalog so @Query-backed views populate.
-        // The catalog is the authoritative source for filename/size/par2/b2 fields, and
-        // for encryption fields when it states them (a catalog without them leaves a
-        // record's encryption state alone — see `hydrate`). Local-only state
-        // (storageLocations, perceptualHash, thumbnailState) is preserved when a record
-        // already exists and is rediscovered by sync/verify flows otherwise.
-        hydrateSwiftData(from: catalog)
+            // Rebuild SwiftData from the restored catalog so @Query-backed views populate.
+            // The catalog is the authoritative source for filename/size/par2/b2 fields, and
+            // for encryption fields when it states them (a catalog without them leaves a
+            // record's encryption state alone — see `hydrate`). Local-only state
+            // (storageLocations, perceptualHash, thumbnailState) is preserved when a record
+            // already exists and is rediscovered by sync/verify flows otherwise.
+            hydrateSwiftData(from: catalog)
+        }
         return catalog
     }
 
@@ -752,23 +883,32 @@ final class SyncCoordinator: @unchecked Sendable {
     /// Remove an album from the catalog and save.
     func removeAlbumFromCatalog(name: String, year: String, month: String, day: String) async {
         guard await mayWriteCatalog() else { return }
-        await catalogService.removeAlbum(name: name, year: year, month: month, day: day)
-        try? await catalogService.save(to: catalogURL)
+        // A session, so an import in flight cannot save its earlier copy over this.
+        try? await withCatalogSession {
+            await catalogService.removeAlbum(name: name, year: year, month: month, day: day)
+            try? await catalogService.save(to: catalogURL)
+        }
     }
 
     /// Remove a single image from a catalog album and save.
     func removeImageFromCatalog(sha256: String, albumName: String, year: String, month: String, day: String) async {
         guard await mayWriteCatalog() else { return }
-        await catalogService.removeImage(sha256: sha256, fromAlbum: albumName, year: year, month: month, day: day)
-        try? await catalogService.save(to: catalogURL)
+        // A session, so an import in flight cannot save its earlier copy over this.
+        try? await withCatalogSession {
+            await catalogService.removeImage(sha256: sha256, fromAlbum: albumName, year: year, month: month, day: day)
+            try? await catalogService.save(to: catalogURL)
+        }
     }
 
     /// Update an image's B2 fileId in the catalog and save. Used after the integrity
     /// heal pass re-uploads a file that had gone missing from B2.
     func updateImageB2FileId(sha256: String, b2FileId: String) async {
         guard await mayWriteCatalog() else { return }
-        await catalogService.updateImageB2FileId(sha256: sha256, b2FileId: b2FileId)
-        try? await catalogService.save(to: catalogURL)
+        // A session, so an import in flight cannot save its earlier copy over this.
+        try? await withCatalogSession {
+            await catalogService.updateImageB2FileId(sha256: sha256, b2FileId: b2FileId)
+            try? await catalogService.save(to: catalogURL)
+        }
     }
 
     /// Sync the settings document (import defaults, B2/encryption config, volume

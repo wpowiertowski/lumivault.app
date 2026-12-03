@@ -262,23 +262,27 @@ struct ImportSheet: View {
         nonisolated(unsafe) let ctx = modelContext
         let urls = selectedURLs
         importTask = Task { @MainActor in
+            // Saves to the catalog file the coordinator loads it from.
             let coordinator = PipelinedImportCoordinator(
                 catalogService: catalogService,
-                encryptionService: encryptionService
+                encryptionService: encryptionService,
+                catalogURL: syncCoordinator.catalogURL
             )
 
             do {
-                // Waits for launch to finish with catalog.json, and throws rather
-                // than letting the import start from an empty catalog it would
-                // then save over the real one.
-                try await syncCoordinator.loadCatalogForImport(into: catalogService)
-                try await coordinator.importFiles(
-                    urls: urls,
-                    settings: importSettings,
-                    modelContext: ctx,
-                    progress: progress
-                )
-                await syncCoordinator.pushAfterLocalChange()
+                // One catalog session: waits for launch and for any sync, restore
+                // or other import, loads catalog.json (refusing to start from an
+                // empty catalog when one exists), and holds off the others until
+                // this import has saved and pushed.
+                try await syncCoordinator.performCatalogImport(into: catalogService) {
+                    try await coordinator.importFiles(
+                        urls: urls,
+                        settings: importSettings,
+                        modelContext: ctx,
+                        progress: progress
+                    )
+                    await syncCoordinator.pushAfterLocalChange()
+                }
             } catch is CancellationError {
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")

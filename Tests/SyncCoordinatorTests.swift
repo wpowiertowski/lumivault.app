@@ -387,6 +387,256 @@ struct SyncCoordinatorTests {
         try await finishes { try await coordinator.waitUntilCatalogReadyOrCancelled() }
     }
 
+    // MARK: - Launch notices
+
+    @Test(.timeLimit(.minutes(1)))
+    func launchLeavesOneNoticeForTheFirstWindowToTake() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        var damaged = try Data(contentsOf: f.catalogURL)
+        damaged[damaged.count / 2] ^= 0xFF
+        try damaged.write(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        // Launch runs before any window exists; the notice waits for one.
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.pendingCatalogNotice == .repaired)
+        #expect(coordinator.takeCatalogNotice() == .repaired)
+        // A second window does not show it again.
+        #expect(coordinator.takeCatalogNotice() == nil)
+    }
+
+    /// A catalog whose checksum matches but which this build cannot decode
+    /// reports `.valid` integrity — the old alert keyed on `.corrupt` never
+    /// fired, and catalog changes were paused without a word.
+    @Test(.timeLimit(.minutes(1)))
+    func anUndecodableCatalogWithAMatchingChecksumStillTellsTheUser() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let garbage = Data("{ \"version\": \"from an incompatible build\" }".utf8)
+        try garbage.write(to: f.catalogURL)
+        try Catalog.sha256Hex(of: garbage).write(to: Catalog.checksumURL(for: f.catalogURL), atomically: true, encoding: .utf8)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.catalogIntegrity == .valid)
+        #expect(coordinator.isCatalogUnavailable)
+        #expect(coordinator.pendingCatalogNotice == .unavailable)
+
+        // Restoring clears it.
+        let backup = try writeBackup(f)
+        _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        #expect(coordinator.pendingCatalogNotice == nil)
+    }
+
+    /// Checksum mismatch PAR2 cannot fix, but the JSON still decodes: the user is
+    /// warned (corrupt), and catalog changes are not paused — there is content.
+    @Test(.timeLimit(.minutes(1)))
+    func aDecodableButUnrepairableCatalogWarnsWithoutPausing() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        var text = try String(contentsOf: f.catalogURL, encoding: .utf8)
+        text = text.replacingOccurrences(of: "one.heic", with: "uno.heic")
+        try text.write(to: f.catalogURL, atomically: true, encoding: .utf8)
+        for name in try FileManager.default.contentsOfDirectory(atPath: f.root.path)
+        where name.hasPrefix("catalog.json.") && name.hasSuffix(".par2") {
+            try FileManager.default.removeItem(at: f.root.appendingPathComponent(name))
+        }
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        guard case .corrupt = coordinator.pendingCatalogNotice else {
+            Issue.record("expected a corrupt notice, got \(String(describing: coordinator.pendingCatalogNotice))")
+            return
+        }
+        #expect(!coordinator.isCatalogUnavailable)
+        try await finishes { try await coordinator.ensureCatalogWritable() }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func destructiveFlowsCanAskWhetherCatalogChangesArePaused() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let healthy = f.makeCoordinator(catalogReady: false)
+        try await finishes { try await healthy.ensureCatalogWritable() }
+
+        let g = try Fixture()
+        defer { g.cleanup() }
+        try g.seedCatalogOnDisk(album: "Trip")
+        try breakCatalogBeyondRepair(g)
+        let paused = g.makeCoordinator(catalogReady: false)
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes { try await paused.ensureCatalogWritable() }
+        }
+    }
+
+    // MARK: - Catalog sessions
+
+    /// A coordinator whose sync service merges with a "remote" catalog in a temp
+    /// directory. The test SyncService saves the merge to `local-catalog.json`
+    /// beside its target, so that file is this coordinator's catalog.
+    private func makeSyncingCoordinator(_ f: Fixture) throws -> (SyncCoordinator, localURL: URL, remoteURL: URL) {
+        let dir = f.root.appendingPathComponent("sync", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let remoteURL = dir.appendingPathComponent("remote-catalog.json")
+        let localURL = dir.appendingPathComponent("local-catalog.json")
+        let coordinator = SyncCoordinator(
+            catalogService: f.catalogService,
+            backupService: f.backupService,
+            settingsSyncService: SettingsSyncService(
+                syncURL: f.root.appendingPathComponent("settings.json"),
+                defaultsSuiteName: f.suiteName
+            ),
+            catalogURL: localURL,
+            defaults: f.defaults,
+            syncService: SyncService(catalogService: f.catalogService, syncURL: remoteURL),
+            catalogReady: false
+        )
+        coordinator.modelContainer = f.container
+        return (coordinator, localURL, remoteURL)
+    }
+
+    private func catalog(albums: [String: String]) -> Catalog {
+        var entries: [String: CatalogAlbum] = [:]
+        for (name, sha) in albums {
+            entries[name] = CatalogAlbum(addedAt: .now, images: [
+                CatalogImage(filename: "\(sha).heic", sha256: sha, sizeBytes: 1, par2Filename: "")
+            ])
+        }
+        return Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(
+            days: ["28": CatalogDay(albums: entries)]
+        )])])
+    }
+
+    private func albums(at url: URL) throws -> Set<String> {
+        let c = try Catalog.load(from: url)
+        return Set(c.years.values.flatMap { $0.months.values.flatMap { $0.days.values.flatMap { $0.albums.keys } } })
+    }
+
+    /// Runs an import session that pauses after loading, until the test lets it
+    /// add album "New" and save — the window another flow could slip into.
+    private struct PausedImport {
+        let task: Task<Void, Error>
+        let loaded: AsyncStream<Void>
+        let proceed: AsyncStream<Void>.Continuation
+    }
+
+    private func startPausedImport(_ coordinator: SyncCoordinator) -> PausedImport {
+        let (loaded, loadedContinuation) = AsyncStream<Void>.makeStream()
+        let (proceed, proceedContinuation) = AsyncStream<Void>.makeStream()
+        let importService = CatalogService()
+        let url = coordinator.catalogURL
+        let task = Task { @MainActor in
+            try await coordinator.performCatalogImport(into: importService) {
+                loadedContinuation.yield()
+                for await _ in proceed { break }
+                await importService.addImage(
+                    CatalogImage(filename: "new.heic", sha256: "nn00", sizeBytes: 1, par2Filename: ""),
+                    toAlbum: "New", year: "2026", month: "07", day: "28"
+                )
+                try await importService.save(to: url)
+            }
+        }
+        return PausedImport(task: task, loaded: loaded, proceed: proceedContinuation)
+    }
+
+    /// Review scenario: another Mac added album Y. A launch sync merges it while
+    /// an import that loaded the catalog before the merge is still running; the
+    /// import's save then dropped Y. The sync now waits for the import's session
+    /// and merges into what the import saved.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncDuringAnImportWaitsAndKeepsBothChanges() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "Y": "yy00"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let paused = startPausedImport(coordinator)
+        for await _ in paused.loaded { break }
+
+        let sync = Task { @MainActor in await coordinator.performSync() }
+        try await Task.sleep(for: .milliseconds(300))   // ample time for an unblocked sync to finish
+        paused.proceed.yield()
+        try await finishes { try await paused.task.value }
+        try await finishes { await sync.value }
+
+        #expect(try albums(at: localURL) == ["Trip", "New", "Y"])
+    }
+
+    /// A restore issued while an import is running applies after it, instead of
+    /// being overwritten by the import's later save.
+    @Test(.timeLimit(.minutes(1)))
+    func aRestoreDuringAnImportIsNotOverwrittenByIt() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        let backup = try writeBackup(f)
+
+        let paused = startPausedImport(coordinator)
+        for await _ in paused.loaded { break }
+        let restore = Task { @MainActor in try await coordinator.restoreCatalog(from: .file(backup)) }
+        try await Task.sleep(for: .milliseconds(300))
+        paused.proceed.yield()
+        try await finishes { try await paused.task.value }
+        _ = try await finishes { try await restore.value }
+
+        #expect(try albums(at: f.catalogURL) == ["Restored"])
+    }
+
+    /// A delete's catalog update issued during an import used to be saved from
+    /// the shared catalog and then overwritten by the import's save. It now runs
+    /// after the import, on the catalog the import saved.
+    @Test(.timeLimit(.minutes(1)))
+    func aDeleteDuringAnImportKeepsBothTheImportAndTheDelete() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try catalog(albums: ["Trip": "aa11", "Old": "oo00"]).save(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let paused = startPausedImport(coordinator)
+        for await _ in paused.loaded { break }
+        let delete = Task { @MainActor in
+            await coordinator.removeAlbumFromCatalog(name: "Old", year: "2026", month: "07", day: "28")
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        paused.proceed.yield()
+        try await finishes { try await paused.task.value }
+        try await finishes { await delete.value }
+
+        #expect(try albums(at: f.catalogURL) == ["Trip", "New"])
+    }
+
+    /// Waiting for another session is cancellable, like waiting for launch.
+    @Test(.timeLimit(.minutes(1)))
+    func anImportCancelledWhileWaitingForAnotherSessionStops() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let holder = startPausedImport(coordinator)
+        for await _ in holder.loaded { break }
+
+        let waiter = Task { @MainActor in
+            try await coordinator.performCatalogImport(into: CatalogService()) {}
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        waiter.cancel()
+        await #expect(throws: CancellationError.self) { try await finishes { try await waiter.value } }
+
+        holder.proceed.yield()
+        try await finishes { try await holder.task.value }
+    }
+
     // MARK: - pushAfterLocalChange
 
     @Test func pushDistributesTheCatalogToEveryRegisteredVolume() async throws {

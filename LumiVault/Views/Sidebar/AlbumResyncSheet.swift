@@ -269,25 +269,29 @@ struct AlbumResyncSheet: View {
         let capturedCreds = b2Credentials
 
         resyncTask = Task { @MainActor in
+            // Saves to the catalog file the coordinator loads it from.
             let coordinator = PipelinedImportCoordinator(
                 catalogService: catalogService,
-                encryptionService: encryptionService
+                encryptionService: encryptionService,
+                catalogURL: syncCoordinator.catalogURL
             )
 
             do {
-                // Waits for launch to finish with catalog.json, and throws rather
-                // than letting the resync start from an empty catalog it would
-                // then save over the real one.
-                try await syncCoordinator.loadCatalogForImport(into: catalogService)
-                try await coordinator.resyncAlbum(
-                    albumRecord: resolvedAlbum,
-                    delta: appliedDelta,
-                    settings: settings,
-                    modelContext: ctx,
-                    progress: progress,
-                    mountedVolumes: capturedMounted,
-                    b2Credentials: capturedCreds
-                )
+                // One catalog session: waits for launch and for any sync, restore
+                // or import, loads catalog.json (refusing to start from an empty
+                // catalog when one exists), and holds off the others until this
+                // resync has saved.
+                try await syncCoordinator.performCatalogImport(into: catalogService) {
+                    try await coordinator.resyncAlbum(
+                        albumRecord: resolvedAlbum,
+                        delta: appliedDelta,
+                        settings: settings,
+                        modelContext: ctx,
+                        progress: progress,
+                        mountedVolumes: capturedMounted,
+                        b2Credentials: capturedCreds
+                    )
+                }
             } catch is CancellationError {
                 progress.errors.append("Sync cancelled")
                 progress.phase = .failed

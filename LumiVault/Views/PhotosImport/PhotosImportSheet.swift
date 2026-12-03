@@ -28,6 +28,9 @@ struct PhotosImportSheet: View {
     @Environment(\.encryptionService) private var encryptionService
     @Query private var volumes: [VolumeRecord]
     @State private var catalogAlbumCounts: [String: Int] = [:]
+    /// False until the counts above come from the loaded catalog. Before that
+    /// every album reads as new, so picking is held until they arrive.
+    @State private var catalogCountsLoaded = false
     /// Every Photos asset id tracked anywhere in the catalog. The picker
     /// intersects each album's live asset ids with this to compute sync status
     /// correctly even when duplicates dedup across albums.
@@ -74,7 +77,12 @@ struct PhotosImportSheet: View {
             Group {
                 switch step {
                 case .pickAlbum:
-                    if showingStorageWarning {
+                    if syncCoordinator.isCatalogUnavailable {
+                        // An unreadable catalog yields empty counts, which would show
+                        // every album — archived ones too — as new, and the import
+                        // would only be refused after starting.
+                        catalogPausedView
+                    } else if showingStorageWarning {
                         storageWarningView
                     } else {
                         albumPickerStep
@@ -115,7 +123,8 @@ struct PhotosImportSheet: View {
                     if !showingStorageWarning {
                         Button("Next") { goToSettings() }
                             .keyboardShortcut(.defaultAction)
-                            .disabled(selectedAlbumIds.isEmpty)
+                            .disabled(selectedAlbumIds.isEmpty || !catalogCountsLoaded
+                                      || syncCoordinator.isCatalogUnavailable)
                             .accessibilityIdentifier("import.next")
                     }
 
@@ -160,6 +169,7 @@ struct PhotosImportSheet: View {
             async let counts = syncCoordinator.catalogAlbumCounts()
             async let tracked = allTrackedAssetIds()
             catalogAlbumCounts = await counts
+            catalogCountsLoaded = true
             globalTrackedIds = await tracked
         }
         // Library-monitor rechecks are pointless while this sheet is up: the
@@ -217,6 +227,15 @@ struct PhotosImportSheet: View {
     }
 
     // MARK: - Steps
+
+    private var catalogPausedView: some View {
+        ContentUnavailableView {
+            Label("Catalog Changes Paused", systemImage: "exclamationmark.triangle")
+        } description: {
+            Text("catalog.json could not be read, even after attempting a repair. Restore it from a backup in Settings before importing.")
+                .font(Constants.Design.monoCaption)
+        }
+    }
 
     private var storageWarningView: some View {
         ContentUnavailableView {
@@ -633,88 +652,90 @@ struct PhotosImportSheet: View {
 
         nonisolated(unsafe) let ctx = modelContext
         importTask = Task { @MainActor in
-            // Load the existing catalog so new images are appended to it. Waits for
-            // launch to finish with catalog.json, and stops the import rather than
-            // letting it start from an empty catalog it would then save over the
-            // real one.
+            // Saves to the catalog file the coordinator loads it from.
+            let coordinator = PipelinedImportCoordinator(
+                catalogService: catalogService,
+                encryptionService: encryptionService,
+                catalogURL: syncCoordinator.catalogURL
+            )
+
+            // One catalog session: waits for launch and for any sync, restore or
+            // other import, loads catalog.json so new images are appended to it
+            // (refusing to start from an empty catalog when one exists), and holds
+            // off the others until this import has saved and pushed.
             do {
-                try await syncCoordinator.loadCatalogForImport(into: catalogService)
+                try await syncCoordinator.performCatalogImport(into: catalogService) {
+                    if selectedAlbumIds.count > 1 {
+                        // Multi-album import — use the user-confirmed values from pendingImports.
+                        totalImportAlbums = pendingImports.count
+                        progress.beginRun(globalTotalFiles: pendingImports.reduce(0) { $0 + $1.assetCount })
+
+                        for (index, pending) in pendingImports.enumerated() {
+                            currentImportAlbumIndex = index + 1
+                            currentImportAlbumName = pending.albumName
+
+                            var albumSettings = settings
+                            albumSettings.albumName = pending.albumName
+                            albumSettings.year = pending.year
+                            albumSettings.month = pending.month
+                            albumSettings.day = pending.day
+
+                            progress.beginAlbum()
+
+                            do {
+                                try await coordinator.importAlbum(
+                                    photosAlbumId: pending.id,
+                                    settings: albumSettings,
+                                    modelContext: ctx,
+                                    progress: progress
+                                )
+                                // Accumulate completed files for smooth global progress
+                                progress.finishAlbum()
+                            } catch is CancellationError {
+                                progress.phase = .failed
+                                progress.errors.append("Import cancelled")
+                                break
+                            } catch {
+                                progress.finishAlbum()
+                                progress.errors.append("Import failed for \"\(pending.albumName)\": \(error.localizedDescription)")
+                            }
+                        }
+
+                        await syncCoordinator.pushAfterLocalChange()
+                    } else {
+                        // Single album import
+                        guard let albumId = selectedAlbumIds.first else { return }
+
+                        // `progress` lives for the whole sheet, so a multi-album run
+                        // earlier in this session would otherwise leave `fraction`
+                        // weighting this import against that run's grand total — with
+                        // `completedAlbumFiles` already at that total, the bar would sit
+                        // pinned at 100% for the whole import. 0 = single-album mode.
+                        progress.beginRun(globalTotalFiles: 0)
+                        progress.beginAlbum()
+
+                        do {
+                            try await coordinator.importAlbum(
+                                photosAlbumId: albumId,
+                                settings: settings,
+                                modelContext: ctx,
+                                progress: progress
+                            )
+                            await syncCoordinator.pushAfterLocalChange()
+                        } catch is CancellationError {
+                            progress.phase = .failed
+                            progress.errors.append("Import cancelled")
+                        } catch {
+                            progress.errors.append("Import failed: \(error.localizedDescription)")
+                            progress.phase = .failed
+                        }
+                    }
+                }
             } catch {
                 progress.phase = .failed
                 progress.errors.append(error is CancellationError
                     ? "Import cancelled"
                     : "Import failed: \(error.localizedDescription)")
-                isImporting = false
-                step = .complete
-                return
-            }
-
-            let coordinator = PipelinedImportCoordinator(catalogService: catalogService, encryptionService: encryptionService)
-
-            if selectedAlbumIds.count > 1 {
-                // Multi-album import — use the user-confirmed values from pendingImports.
-                totalImportAlbums = pendingImports.count
-                progress.beginRun(globalTotalFiles: pendingImports.reduce(0) { $0 + $1.assetCount })
-
-                for (index, pending) in pendingImports.enumerated() {
-                    currentImportAlbumIndex = index + 1
-                    currentImportAlbumName = pending.albumName
-
-                    var albumSettings = settings
-                    albumSettings.albumName = pending.albumName
-                    albumSettings.year = pending.year
-                    albumSettings.month = pending.month
-                    albumSettings.day = pending.day
-
-                    progress.beginAlbum()
-
-                    do {
-                        try await coordinator.importAlbum(
-                            photosAlbumId: pending.id,
-                            settings: albumSettings,
-                            modelContext: ctx,
-                            progress: progress
-                        )
-                        // Accumulate completed files for smooth global progress
-                        progress.finishAlbum()
-                    } catch is CancellationError {
-                        progress.phase = .failed
-                        progress.errors.append("Import cancelled")
-                        break
-                    } catch {
-                        progress.finishAlbum()
-                        progress.errors.append("Import failed for \"\(pending.albumName)\": \(error.localizedDescription)")
-                    }
-                }
-
-                await syncCoordinator.pushAfterLocalChange()
-            } else {
-                // Single album import
-                guard let albumId = selectedAlbumIds.first else { return }
-
-                // `progress` lives for the whole sheet, so a multi-album run
-                // earlier in this session would otherwise leave `fraction`
-                // weighting this import against that run's grand total — with
-                // `completedAlbumFiles` already at that total, the bar would sit
-                // pinned at 100% for the whole import. 0 = single-album mode.
-                progress.beginRun(globalTotalFiles: 0)
-                progress.beginAlbum()
-
-                do {
-                    try await coordinator.importAlbum(
-                        photosAlbumId: albumId,
-                        settings: settings,
-                        modelContext: ctx,
-                        progress: progress
-                    )
-                    await syncCoordinator.pushAfterLocalChange()
-                } catch is CancellationError {
-                    progress.phase = .failed
-                    progress.errors.append("Import cancelled")
-                } catch {
-                    progress.errors.append("Import failed: \(error.localizedDescription)")
-                    progress.phase = .failed
-                }
             }
 
             isImporting = false

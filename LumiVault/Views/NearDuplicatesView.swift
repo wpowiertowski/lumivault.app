@@ -194,6 +194,21 @@ struct NearDuplicatesView: View {
         }
 
         Task {
+            // Refuse before anything is deleted. With catalog changes paused the
+            // catalog update below would be skipped, leaving catalog entries for
+            // files that no longer exist — which a restore would bring back.
+            do {
+                try await syncCoordinator.ensureCatalogWritable()
+            } catch {
+                for (_, url) in mountedVolumes {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                progress.errors = [error.localizedDescription]
+                progress.phase = .complete
+                pendingDelete = nil
+                return
+            }
+
             let service = DeletionService()
             let result = await service.deleteImageFiles(
                 images: [input],

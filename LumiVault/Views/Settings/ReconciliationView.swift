@@ -16,6 +16,8 @@ struct ReconciliationView: View {
     @State private var verifyHashes = false
     @State private var repairCorrupted = false
     @State private var healMissing = false
+    /// Set when healing is skipped because catalog changes are paused.
+    @State private var healPausedMessage: String?
     @State private var showingB2SyncSheet = false
     @State private var showingVolumeSyncSheet = false
     @State private var selectedVolume: VolumeRecord?
@@ -98,6 +100,14 @@ struct ReconciliationView: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
+        }
+        .alert("Catalog Changes Paused", isPresented: Binding(
+            get: { healPausedMessage != nil },
+            set: { if !$0 { healPausedMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(healPausedMessage ?? "")
         }
         .sheet(isPresented: $showingB2SyncSheet) {
             if let credentials = loadB2Credentials() {
@@ -286,7 +296,19 @@ struct ReconciliationView: View {
             // Heal missing replicas: fan a file present in one storage back out to
             // any storage that's missing it, then re-scan so the report reflects the
             // restored state.
+            // Healing re-uploads to B2 and records new fileIds in the catalog; with
+            // catalog changes paused the catalog half would be skipped, so the scan
+            // still runs and reports but nothing is healed.
+            var healAllowed = shouldHeal
             if shouldHeal {
+                do {
+                    try await syncCoordinator.ensureCatalogWritable()
+                } catch {
+                    healAllowed = false
+                    healPausedMessage = "Missing replicas were not healed. " + error.localizedDescription
+                }
+            }
+            if healAllowed {
                 let heals = await reconciliationService.healReplicas(
                     discrepancies: result.discrepancies,
                     snapshots: snapshots,

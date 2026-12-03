@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var showingPhotosImport = false
     @State private var showingNearDuplicates = false
     @State private var showingIntegrityAlert = false
+    @State private var showingCatalogPausedAlert = false
     @State private var showingRepairNotice = false
     @State private var showingVolumes = false
     /// Recovery from an unopenable store is automatic but not invisible: the
@@ -95,15 +96,32 @@ struct ContentView: View {
             .onChange(of: selectedAlbum) {
                 selectedImage = nil
             }
-            .onChange(of: syncCoordinator.catalogIntegrity) {
-                switch syncCoordinator.catalogIntegrity {
+            // `initial: true`: launch starts in App.init and can report before this
+            // window exists (or before a later window opens after a Settings-only
+            // launch). Taking the notice means only one window shows it.
+            .onChange(of: syncCoordinator.pendingCatalogNotice, initial: true) {
+                switch syncCoordinator.takeCatalogNotice() {
                 case .corrupt:
                     showingIntegrityAlert = true
                 case .repaired:
                     showingRepairNotice = true
-                default:
+                case .unavailable:
+                    showingCatalogPausedAlert = true
+                case nil:
                     break
                 }
+            }
+            .alert("Catalog Changes Paused", isPresented: $showingCatalogPausedAlert) {
+                Button("Restore from Backup...") {
+                    openSettings()
+                }
+                Button("Not Now", role: .cancel) { }
+            } message: {
+                Text("""
+                    catalog.json could not be read, even after attempting a repair. \
+                    To protect it, LumiVault will not import, delete, sync or heal \
+                    until the catalog is restored from an external volume or B2 backup.
+                    """)
             }
             .alert("Catalog Integrity Warning", isPresented: $showingIntegrityAlert) {
                 Button("Restore from Backup...") {

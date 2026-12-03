@@ -17,6 +17,8 @@ struct IntegritySheet: View {
     @State private var report: ReconciliationReport?
     @State private var showingDetails = false
     @State private var isHealing = false
+    /// Set when a heal is refused because catalog changes are paused.
+    @State private var healPausedMessage: String?
 
     private let reconciliationService = ReconciliationService()
 
@@ -78,6 +80,14 @@ struct IntegritySheet: View {
             }
         }
         .task { await runVerification() }
+        .alert("Catalog Changes Paused", isPresented: Binding(
+            get: { healPausedMessage != nil },
+            set: { if !$0 { healPausedMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(healPausedMessage ?? "")
+        }
     }
 
     // MARK: - Views
@@ -238,6 +248,15 @@ struct IntegritySheet: View {
     /// from a healthy sibling volume or from B2, then re-verify.
     private func runHeal() async {
         guard let report else { return }
+        // A heal re-uploads to B2 and then records the new fileId in the catalog.
+        // With catalog changes paused that second step is skipped, leaving the
+        // catalog naming an object that may no longer exist — so don't start.
+        do {
+            try await syncCoordinator.ensureCatalogWritable()
+        } catch {
+            healPausedMessage = error.localizedDescription
+            return
+        }
         isHealing = true
         defer { isHealing = false }
 
