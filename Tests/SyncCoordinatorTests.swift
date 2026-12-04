@@ -984,11 +984,17 @@ struct SyncCoordinatorTests {
         let trip = SyncCoordinator.catalogFromLibrary(context).years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]
         #expect(trip?.images.map(\.sha256) == ["st00"])
 
-        // B2-only (no stored location to file it by): still not nothing.
+        // B2-only (no stored location to file it by): still not nothing, and the
+        // rebuild keeps it — under a recovery album dated by its import — with its
+        // B2 id, rather than finding nothing and leaving no way out.
         stored.storageLocations = []
         stored.b2FileId = "4_z_live"
+        stored.addedAt = Date(timeIntervalSince1970: 1_785_196_800)   // 2026-07-28 UTC
         try context.save()
         #expect(!coordinator.libraryIsEmpty)
+        let recovered = SyncCoordinator.catalogFromLibrary(context)
+            .years["2026"]?.months["07"]?.days["28"]?.albums[SyncCoordinator.recoveredAlbumName]
+        #expect(recovered?.images.map(\.b2FileId) == ["4_z_live"])
     }
 
     /// Leftover checksum files that cannot be removed keep the catalog "expected",
