@@ -15,6 +15,11 @@ actor SyncService {
     /// Where `sync()` saves the merged catalog locally. Injectable so unit
     /// tests never touch the real `~/Pictures/LumiVault/catalog.json`.
     private let localCatalogURL: URL
+    /// Runs just before `sync()` saves a merge locally. For tests.
+    private var beforeLocalSaveForTesting: (@Sendable () async -> Void)?
+    func setBeforeLocalSaveForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeLocalSaveForTesting = hook
+    }
 
     init(catalogService: CatalogService) {
         self.catalogService = catalogService
@@ -223,6 +228,10 @@ actor SyncService {
         defer { Task { await syncLock.signal() } }
 
         let localBefore = await catalogService.currentCatalog()
+        // Whether catalog.json was there when the sync began. Reading iCloud can
+        // take a while, and a catalog that went missing meanwhile (its folder
+        // deleted, its disk ejected) must not be recreated by this sync's save.
+        let localExisted = FileManager.default.fileExists(atPath: localCatalogURL.path)
         let remoteData = try readSyncTarget()
 
         guard let remoteData else {
@@ -232,6 +241,7 @@ actor SyncService {
             // yet). When it already exists it is byte-identical, so re-saving
             // it (re-encode + SHA-256 + PAR2) would be pure wasted work.
             if !FileManager.default.fileExists(atPath: localCatalogURL.path) {
+                if localExisted { throw SyncError.localCatalogGone }
                 try await catalogService.save(to: localCatalogURL)
             }
             return false
@@ -252,6 +262,10 @@ actor SyncService {
         // skipped for a no-op merge.
         let localChanged = !merged.contentEquals(localBefore)
         if localChanged {
+            if let hook = beforeLocalSaveForTesting { await hook() }
+            if localExisted, !FileManager.default.fileExists(atPath: localCatalogURL.path) {
+                throw SyncError.localCatalogGone
+            }
             try await catalogService.save(to: localCatalogURL)
         }
         return localChanged
@@ -285,11 +299,13 @@ actor SyncService {
     enum SyncError: Error, LocalizedError {
         case iCloudUnavailable
         case downloadTimedOut
+        case localCatalogGone
 
         var errorDescription: String? {
             switch self {
             case .iCloudUnavailable: "iCloud is not available. Sign in to iCloud in System Settings."
             case .downloadTimedOut: "iCloud has not finished downloading the catalog yet. Check your connection and try again."
+            case .localCatalogGone: "catalog.json went missing during the sync, so the sync did not recreate it. Catalog changes are paused: reconnect it and relaunch, or restore the catalog from a backup in Settings."
             }
         }
     }

@@ -33,6 +33,11 @@ final class SyncCoordinator: @unchecked Sendable {
     /// volumes and B2 one push at a time, newest-wins: a push whose snapshot is
     /// older than one already distributed skips, so two quick pushes finishing out
     /// of order cannot leave a volume holding the older catalog.
+    /// iCloud's catalog has been merged in this launch. Until then a push must
+    /// merge rather than overwrite: the launch sync queues behind whatever reached
+    /// the catalog first, and a delete that got there first pushed this Mac's
+    /// catalog over albums other Macs had added while it was off.
+    @ObservationIgnored private var mergedICloudThisLaunch = false
     @ObservationIgnored private var pushGeneration = 0
     @ObservationIgnored private var distributedGeneration = 0
     @ObservationIgnored private let distributionLock = AsyncSemaphore(count: 1)
@@ -686,6 +691,7 @@ final class SyncCoordinator: @unchecked Sendable {
                 lastError = nil
                 do {
                     let hasRemoteChanges = try await service.sync()
+                    mergedICloudThisLaunch = true
                     if let hook = afterSyncPassForTesting { await hook() }
                     if hasRemoteChanges {
                         // Rebuild SwiftData from the merged catalog so @Query-backed views reflect
@@ -704,6 +710,8 @@ final class SyncCoordinator: @unchecked Sendable {
                 } catch {
                     syncStatus = .error
                     lastError = error.localizedDescription
+                    // The catalog may have gone missing mid-sync: pause changes.
+                    refreshCatalogPaused()
                 }
             }
         } catch {
@@ -746,7 +754,17 @@ final class SyncCoordinator: @unchecked Sendable {
                     try? await catalogService.load(from: catalogURL)
                 }
                 if defaults.bool(forKey: "iCloudSyncEnabled"), let service = syncService {
-                    try? await service.pushToICloud()
+                    if mergedICloudThisLaunch {
+                        try? await service.pushToICloud()
+                    } else if let remoteChanges = try? await service.sync() {
+                        // First push this launch: merge (which also pushes) instead
+                        // of overwriting what other Macs added. A merge that brought
+                        // remote changes reloads the views.
+                        mergedICloudThisLaunch = true
+                        if remoteChanges {
+                            hydrateSwiftData(from: await catalogService.currentCatalog())
+                        }
+                    }
                 }
                 pushGeneration += 1
                 return (await catalogService.currentCatalog(), pushGeneration)

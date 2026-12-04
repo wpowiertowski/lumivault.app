@@ -223,7 +223,7 @@ struct NearDuplicatesView: View {
                                                      year: album.year, month: album.month, day: album.day)
                     }
 
-                    // Only `primaryAlbum`'s copy was deleted — catalog entry and files — so
+                    // Only the scanned album's copy was deleted — catalog entry and files — so
                     // an image filed under other albums has to survive here, along with the
                     // sha-keyed thumbnail those albums render from. Deleting the record
                     // outright meant the next hydration re-created it from the catalog

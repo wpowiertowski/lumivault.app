@@ -872,6 +872,47 @@ struct SyncCoordinatorTests {
         #expect(try Data(contentsOf: onVolume) == volumeBefore)
     }
 
+    /// The launch sync queues for the catalog session behind whatever got there
+    /// first. A delete that did pushed this Mac's catalog straight over iCloud's,
+    /// dropping albums other Macs added while this one was off. The first push of
+    /// a launch merges instead.
+    @Test(.timeLimit(.minutes(1)))
+    func theFirstPushOfALaunchMergesICloudInsteadOfOverwritingIt() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "FromOtherMac": "om00"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(try albums(at: remoteURL) == ["Trip", "FromOtherMac"])
+        #expect(try albums(at: localURL) == ["Trip", "FromOtherMac"])
+    }
+
+    /// The catalog vanishes while a sync is reading iCloud (which can wait on a
+    /// download). The sync's local save must not recreate it at the old path.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncDoesNotRecreateACatalogThatVanishesMidSync() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let dir = f.root.appendingPathComponent("sync", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let remoteURL = dir.appendingPathComponent("remote-catalog.json")
+        let localURL = dir.appendingPathComponent("local-catalog.json")
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "FromOtherMac": "om00"]).save(to: remoteURL)
+        try await f.catalogService.load(from: localURL)
+        let service = SyncService(catalogService: f.catalogService, syncURL: remoteURL)
+        let remove = { [self] in try self.removeCatalogFiles(at: localURL) }
+        await service.setBeforeLocalSaveForTesting { @MainActor in try? remove() }
+
+        await #expect(throws: SyncService.SyncError.self) { _ = try await service.sync() }
+        #expect(!FileManager.default.fileExists(atPath: localURL.path), "the sync recreated the vanished catalog")
+    }
+
     // MARK: - Sync requests
 
     /// A sync requested while one is running — after it has already pulled — is
