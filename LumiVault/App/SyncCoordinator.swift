@@ -1119,14 +1119,17 @@ final class SyncCoordinator: @unchecked Sendable {
         }
     }
 
-    /// The library has nothing to rebuild a catalog from: no album holds a photo
-    /// (the rebuild's own rule — photos in no album are invisible to it). With a
-    /// missing catalog, starting fresh is offered instead. A library that cannot
-    /// be read counts as not empty: this is the only guard on starting fresh.
+    /// The library has nothing to rebuild a catalog from, and nothing a fresh
+    /// start could lose: the rebuild finds no photo (in an album, or filed by its
+    /// stored path), and no other record points at a stored copy — a stored
+    /// location or a B2 file, whose encryption nonce may exist nowhere else. With
+    /// a missing catalog, starting fresh is offered instead. A library that
+    /// cannot be read counts as not empty: this is the only guard on starting fresh.
     var libraryIsEmpty: Bool {
         guard let context = modelContainer?.mainContext,
-              let albums = try? context.fetch(FetchDescriptor<AlbumRecord>()) else { return false }
-        return !albums.contains { !$0.images.isEmpty }
+              let records = try? context.fetch(FetchDescriptor<ImageRecord>()) else { return false }
+        guard Self.catalogFromLibrary(context).years.isEmpty else { return false }
+        return !records.contains { !$0.storageLocations.isEmpty || $0.b2FileId != nil }
     }
 
     struct StartFreshIncompleteError: LocalizedError {
@@ -1178,6 +1181,8 @@ final class SyncCoordinator: @unchecked Sendable {
             // took their stale encryption, PAR2 and B2 fields into the new catalog.
             discardRecordsOutsideAlbums()
             isCatalogUnavailable = false
+            catalogFailedToDecode = false    // as in adoptCatalog
+            catalogIntegrity = nil
             mergedICloudThisLaunch = false   // as in adoptCatalog
             refreshCatalogPaused()
             pendingCatalogNotice = nil
@@ -1189,11 +1194,13 @@ final class SyncCoordinator: @unchecked Sendable {
         return started
     }
 
-    /// Delete the library's photos that belong to no album, and albums with no
-    /// photos — what an empty library (by the rebuild's rule) may still hold.
+    /// Delete what an empty library may still hold: photos in no album that point
+    /// at no stored copy, and albums with no photos. (`libraryIsEmpty` refuses a
+    /// fresh start while any record points at one.)
     private func discardRecordsOutsideAlbums() {
         guard let context = modelContainer?.mainContext else { return }
-        for record in (try? context.fetch(FetchDescriptor<ImageRecord>())) ?? [] where record.albums.isEmpty {
+        for record in (try? context.fetch(FetchDescriptor<ImageRecord>())) ?? []
+        where record.albums.isEmpty && record.storageLocations.isEmpty && record.b2FileId == nil {
             context.delete(record)
         }
         for album in (try? context.fetch(FetchDescriptor<AlbumRecord>())) ?? [] where album.images.isEmpty {
@@ -1223,10 +1230,32 @@ final class SyncCoordinator: @unchecked Sendable {
     /// with no photos are left out: deleting an album's last photo drops it from
     /// the catalog but leaves its record.
     static func catalogFromLibrary(_ context: ModelContext) -> Catalog {
+        // Album slots → their records. A photo that lost its album memberships (the
+        // documented failed migration drops every one, records intact) is filed
+        // under the album its stored bytes' path names, `year/month/day/album/file`
+        // — left out, a rebuild found nothing, and a fresh start deleted it.
+        struct Slot: Hashable { let year, month, day, name: String }
+        var slots: [Slot: (addedAt: Date, records: [ImageRecord])] = [:]
+        func add(_ records: [ImageRecord], to slot: Slot, addedAt: Date) {
+            var entry = slots[slot] ?? (addedAt, [])
+            entry.addedAt = min(entry.addedAt, addedAt)
+            let known = Set(entry.records.map(\.sha256))
+            entry.records += records.filter { !known.contains($0.sha256) }
+            slots[slot] = entry
+        }
+        for album in (try? context.fetch(FetchDescriptor<AlbumRecord>())) ?? [] where !album.images.isEmpty {
+            add(album.images, to: Slot(year: album.year, month: album.month, day: album.day, name: album.name),
+                addedAt: album.addedAt)
+        }
+        for record in (try? context.fetch(FetchDescriptor<ImageRecord>())) ?? [] where record.albums.isEmpty {
+            guard let slot = storedAlbumSlot(of: record).map({ Slot(year: $0.0, month: $0.1, day: $0.2, name: $0.3) })
+            else { continue }
+            add([record], to: slot, addedAt: record.addedAt)
+        }
+
         var catalog = Catalog(version: 1, lastUpdated: .now, years: [:])
-        let albums = (try? context.fetch(FetchDescriptor<AlbumRecord>())) ?? []
-        for album in albums where !album.images.isEmpty {
-            let images = album.images
+        for (slot, entry) in slots {
+            let images = entry.records
                 .sorted { ($0.addedAt, $0.sha256) < ($1.addedAt, $1.sha256) }
                 .map { record in
                     CatalogImage(
@@ -1243,25 +1272,27 @@ final class SyncCoordinator: @unchecked Sendable {
                         durationSeconds: record.durationSeconds
                     )
                 }
-            var year = catalog.years[album.year] ?? CatalogYear(months: [:])
-            var month = year.months[album.month] ?? CatalogMonth(days: [:])
-            var day = month.days[album.day] ?? CatalogDay(albums: [:])
-            // Two records for one album slot (not known to happen) are combined,
-            // never one dropped from a catalog that goes on to every backup.
-            if let existing = day.albums[album.name] {
-                let known = Set(existing.images.map(\.sha256))
-                day.albums[album.name] = CatalogAlbum(
-                    addedAt: min(existing.addedAt, album.addedAt),
-                    images: existing.images + images.filter { !known.contains($0.sha256) }
-                )
-            } else {
-                day.albums[album.name] = CatalogAlbum(addedAt: album.addedAt, images: images)
-            }
-            month.days[album.day] = day
-            year.months[album.month] = month
-            catalog.years[album.year] = year
+            var year = catalog.years[slot.year] ?? CatalogYear(months: [:])
+            var month = year.months[slot.month] ?? CatalogMonth(days: [:])
+            var day = month.days[slot.day] ?? CatalogDay(albums: [:])
+            day.albums[slot.name] = CatalogAlbum(addedAt: entry.addedAt, images: images)
+            month.days[slot.day] = day
+            year.months[slot.month] = month
+            catalog.years[slot.year] = year
         }
         return catalog
+    }
+
+    /// The album a record's first stored copy lives under, from its relative path
+    /// `year/month/day/album/filename`; nil when it has none or the path is not
+    /// a safe album path.
+    static func storedAlbumSlot(of record: ImageRecord) -> (String, String, String, String)? {
+        guard let path = record.storageLocations.first?.relativePath else { return nil }
+        let parts = path.split(separator: "/").map(String.init)
+        guard parts.count == 5,
+              PathComponentValidation.isSafeAlbum(year: parts[0], month: parts[1], day: parts[2], albumName: parts[3])
+        else { return nil }
+        return (parts[0], parts[1], parts[2], parts[3])
     }
 
     /// Hydrate only when SwiftData's image count doesn't match the catalog —
