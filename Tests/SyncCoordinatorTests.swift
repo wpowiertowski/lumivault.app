@@ -1161,6 +1161,7 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.pushAfterLocalChange() }
 
         #expect(try Data(contentsOf: remoteURL) == newer, "a newer-format catalog was overwritten")
+        #expect(coordinator.lastError == SyncService.SyncError.remoteCatalogUnsupported.localizedDescription)
     }
 
     /// Valid JSON that fails to decode is "newer" only when it says so (a format

@@ -835,6 +835,11 @@ final class SyncCoordinator: @unchecked Sendable {
                             isCatalogUnavailable = true
                             refreshCatalogPaused()
                             throw CatalogUnavailableError()
+                        } catch SyncService.SyncError.remoteCatalogUnsupported {
+                            // Written by a newer version: left alone, and the volumes
+                            // and B2 still get this push. Said here too — a sync says
+                            // it, but a later success can clear that.
+                            lastError = SyncService.SyncError.remoteCatalogUnsupported.localizedDescription
                         } catch {
                             // The merge already changed the shared catalog, then
                             // writing it to iCloud or disk failed: drop it for what is
