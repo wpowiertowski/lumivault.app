@@ -147,7 +147,7 @@ struct SyncCoordinatorTests {
 
         // Nothing has called setup() or loadCatalogAtLaunch().
         try await finishes {
-            try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Beach", year: "2026", month: "07", day: "28") }
+            try await coordinator.performCatalogEdit { try await $0.removeAlbum(name: "Beach", year: "2026", month: "07", day: "28") }
         }
 
         #expect(coordinator.isCatalogReady)
@@ -262,9 +262,9 @@ struct SyncCoordinatorTests {
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
             try await finishes {
                 try await coordinator.performCatalogEdit { editor in
-                    await editor.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
-                    await editor.removeImage(sha256: "aa11", albumName: "Trip", year: "2026", month: "07", day: "28")
-                    await editor.updateImageB2FileId(sha256: "aa11", b2FileId: "b2")
+                    try await editor.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
+                    try await editor.removeImage(sha256: "aa11", albumName: "Trip", year: "2026", month: "07", day: "28")
+                    try await editor.updateImageB2FileId(sha256: "aa11", b2FileId: "b2")
                 }
             }
         }
@@ -372,7 +372,7 @@ struct SyncCoordinatorTests {
             let restore = Task { _ = try? await coordinator.restoreCatalog(from: .file(backup)) }
             let delete = Task {
                 _ = try? await coordinator.performCatalogEdit {
-                    await $0.removeAlbum(name: "Gone\(round)", year: "2026", month: "07", day: "28")
+                    try await $0.removeAlbum(name: "Gone\(round)", year: "2026", month: "07", day: "28")
                 }
             }
             try await finishes {
@@ -507,7 +507,7 @@ struct SyncCoordinatorTests {
 
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
             try await finishes {
-                try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
+                try await coordinator.performCatalogEdit { try await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
             }
         }
         try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
@@ -616,7 +616,7 @@ struct SyncCoordinatorTests {
         }
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
             try await finishes {
-                try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
+                try await coordinator.performCatalogEdit { try await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
             }
         }
         try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
@@ -708,6 +708,129 @@ struct SyncCoordinatorTests {
         #expect(!coordinator.isCatalogUnavailable)
         #expect(coordinator.pendingCatalogNotice == nil)
         try await finishes { try await coordinator.performCatalogEdit { _ in } }
+    }
+
+    // MARK: - Catalog gone mid-operation
+
+    /// Remove catalog.json and its sidecars — its folder deleted or moved.
+    private func removeCatalogFiles(at url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        for name in try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        where name.hasPrefix(url.lastPathComponent) {
+            try FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+    }
+
+    /// A delete or heal changes files first and edits the catalog last. If the
+    /// catalog vanished in between, the edit's save used to create it again at
+    /// the old path holding only this session's view (which the next push then
+    /// copied over every backup), or fail with the error swallowed. It must throw,
+    /// leave nothing at the old path, and pause catalog changes.
+    @Test(.timeLimit(.minutes(1)))
+    func anEditAfterTheCatalogVanishesThrowsAndDoesNotRecreateIt() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        await #expect(throws: SyncCoordinator.CatalogGoneError.self) {
+            try await finishes {
+                try await coordinator.performCatalogEdit { editor in
+                    try self.removeCatalogFiles(at: f.catalogURL)   // gone while files were deleted
+                    try await editor.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
+                }
+            }
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path), "the edit recreated the vanished catalog")
+        #expect(coordinator.isCatalogPaused)
+    }
+
+    /// The failure a delete flow reports once its files are gone.
+    @Test func aFailedCatalogEditIsDescribedNotThrown() async {
+        struct DiskFull: LocalizedError { var errorDescription: String? { "The disk is full." } }
+        #expect(await SyncCoordinator.catalogNotUpdated { } == nil)
+        let message = await SyncCoordinator.catalogNotUpdated { throw DiskFull() }
+        #expect(message == "The files were deleted, but catalog.json was not updated. The disk is full.")
+    }
+
+    /// An import saves through `saveCatalog(from:)`. A first import creates
+    /// catalog.json; if it then vanishes before the import's next save, that save
+    /// must be refused too — not treated as another first import.
+    @Test(.timeLimit(.minutes(1)))
+    func anImportSaveDoesNotRecreateACatalogThatVanished() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(!coordinator.isCatalogPaused)   // a fresh install
+
+        let importService = CatalogService()
+        await importService.addImage(
+            CatalogImage(filename: "new.heic", sha256: "nn00", sizeBytes: 1, par2Filename: ""),
+            toAlbum: "New", year: "2026", month: "07", day: "28"
+        )
+        try await coordinator.saveCatalog(from: importService)      // creates it
+        #expect(try albumsOnDisk(f) == ["New": ["nn00"]])
+
+        try removeCatalogFiles(at: f.catalogURL)
+        await #expect(throws: SyncCoordinator.CatalogGoneError.self) {
+            try await coordinator.saveCatalog(from: importService)
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+        #expect(coordinator.isCatalogPaused)
+    }
+
+    /// A restore decides whether it is leaving the paused state — and so whether
+    /// to catch iCloud up — once it holds the session. Read before its wait, it
+    /// missed a catalog that vanished while it waited, and iCloud never caught up.
+    @Test(.timeLimit(.minutes(1)))
+    func aRestoreReadsThePausedStateAfterItsWait() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(!coordinator.isCatalogPaused)
+
+        let holder = holdSession(coordinator)
+        for await _ in holder.started { break }
+        let backup = try writeBackup(f)
+        let restore = Task { @MainActor in try await coordinator.restoreCatalog(from: .file(backup)) }
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }
+        try removeCatalogFiles(at: localURL)
+        holder.release.yield()
+        try await finishes { try await holder.task.value }
+        _ = try await finishes { try await restore.value }
+
+        // Leaving the (now) paused state catches iCloud up with the restored catalog.
+        try await eventually { coordinator.syncStatus == .synced }
+        #expect(try albums(at: remoteURL) == ["Restored", "Trip"])
+    }
+
+    /// Several new B2 fileIds are recorded with one save; ids that did not change
+    /// do not touch the catalog's date (which would read as a change to sync).
+    @Test(.timeLimit(.minutes(1)))
+    func b2FileIdsAreRecordedInOneEditAndUnchangedIdsAreNoOps() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try catalog(albums: ["A": "aa11", "B": "bb22"]).save(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        try await coordinator.performCatalogEdit {
+            try await $0.updateImageB2FileIds(["aa11": "id-a", "bb22": "id-b", "zz99": "id-z"])
+        }
+        let saved = try Catalog.load(from: f.catalogURL)
+        let ids = saved.years.values.flatMap { $0.months.values.flatMap { $0.days.values.flatMap {
+            $0.albums.values.flatMap { $0.images.map { ($0.sha256, $0.b2FileId) } } } } }
+        #expect(Dictionary(uniqueKeysWithValues: ids) == ["aa11": "id-a", "bb22": "id-b"])
+
+        let before = await f.catalogService.currentCatalog().lastUpdated
+        await f.catalogService.updateImageB2FileIds(["aa11": "id-a"])
+        #expect(await f.catalogService.currentCatalog().lastUpdated == before)
     }
 
     // MARK: - Restore out of the paused state
@@ -937,7 +1060,7 @@ struct SyncCoordinatorTests {
         let paused = startPausedImport(coordinator)
         for await _ in paused.loaded { break }
         let delete = Task { @MainActor in
-            try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28") }
+            try await coordinator.performCatalogEdit { try await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28") }
         }
         try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         paused.proceed.yield()
@@ -1022,7 +1145,7 @@ struct SyncCoordinatorTests {
         let edit = Task { @MainActor in
             try await coordinator.performCatalogEdit { editor in
                 bodyStarted.value = true          // "files deleted" from here on
-                await editor.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
+                try await editor.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
             }
         }
         try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
@@ -1147,7 +1270,7 @@ struct SyncCoordinatorTests {
         for await _ in snapshotted { break }
 
         try await finishes {
-            try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28") }
+            try await coordinator.performCatalogEdit { try await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28") }
         }
         try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
         secondDoneContinuation.yield()
@@ -1418,7 +1541,7 @@ struct SyncCoordinatorTests {
 
         let coordinator = f.makeCoordinator()
         try await f.catalogService.load(from: f.catalogURL)
-        try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
+        try await coordinator.performCatalogEdit { try await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
 
         // Persisted, not just mutated in memory.
         let onDisk = try Catalog.load(from: f.catalogURL)
@@ -1432,7 +1555,7 @@ struct SyncCoordinatorTests {
 
         let coordinator = f.makeCoordinator()
         try await f.catalogService.load(from: f.catalogURL)
-        try await coordinator.performCatalogEdit { await $0.updateImageB2FileId(sha256: "aa11", b2FileId: "4_zabc123") }
+        try await coordinator.performCatalogEdit { try await $0.updateImageB2FileId(sha256: "aa11", b2FileId: "4_zabc123") }
 
         let image = try Catalog.load(from: f.catalogURL)
             .years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first
@@ -1513,5 +1636,62 @@ func eventually(within seconds: Double = 20, _ condition: @MainActor () -> Bool)
     while !condition() {
         if ContinuousClock.now >= deadline { throw DeadlineExceeded(seconds: seconds) }
         try await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+// MARK: - iCloud download wait
+
+/// Restore from iCloud reads iCloud's catalog straight after asking for it to
+/// download. A copy iCloud had evicted is only a `.catalog.json.icloud`
+/// placeholder until then, and the read reported "no catalog" for one that was there.
+@Suite
+struct ICloudDownloadWaitTests {
+    private func makeDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-icloudwait-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test func aDownloadedFileIsReadAtOnce() async throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        try Data("{}".utf8).write(to: url)
+        #expect(try await SyncService.waitForICloudDownload(of: url, timeout: .seconds(5)))
+    }
+
+    @Test func noFileAndNoPlaceholderMeansICloudHasNone() async throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        #expect(try await SyncService.waitForICloudDownload(of: url, timeout: .seconds(5)) == false)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anEvictedCopyIsWaitedForUntilItDownloads() async throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        let placeholder = SyncService.iCloudPlaceholderURL(for: url)
+        #expect(placeholder.lastPathComponent == ".catalog.json.icloud")
+        try Data().write(to: placeholder)
+        let download = Task {
+            try await Task.sleep(for: .milliseconds(200))
+            try Data("{}".utf8).write(to: url)
+            try FileManager.default.removeItem(at: placeholder)
+        }
+        #expect(try await SyncService.waitForICloudDownload(of: url, timeout: .seconds(20), pollInterval: .milliseconds(20)))
+        try await download.value
+    }
+
+    @Test func aDownloadThatNeverFinishesTimesOut() async throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        try Data().write(to: SyncService.iCloudPlaceholderURL(for: url))
+        await #expect(throws: SyncService.SyncError.self) {
+            try await SyncService.waitForICloudDownload(of: url, timeout: .milliseconds(100), pollInterval: .milliseconds(20))
+        }
     }
 }

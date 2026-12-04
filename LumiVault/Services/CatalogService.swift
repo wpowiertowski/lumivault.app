@@ -126,14 +126,23 @@ actor CatalogService {
     /// appears in the catalog tree. Used after the heal pass re-uploads a file that
     /// went missing from B2 and B2 assigns it a fresh fileId.
     func updateImageB2FileId(sha256: String, b2FileId: String) {
+        updateImageB2FileIds([sha256: b2FileId])
+    }
+
+    /// `updateImageB2FileId` for many images in one pass over the catalog, saved once —
+    /// a heal can re-upload many files, and a pass per image is quadratic.
+    func updateImageB2FileIds(_ fileIds: [String: String]) {
+        guard !fileIds.isEmpty else { return }
         var didChange = false
         for (year, var yearEntry) in catalog.years {
             for (month, var monthEntry) in yearEntry.months {
                 for (day, var dayEntry) in monthEntry.days {
                     for (albumName, var album) in dayEntry.albums {
                         var albumChanged = false
-                        for index in album.images.indices where album.images[index].sha256 == sha256 {
-                            album.images[index].b2FileId = b2FileId
+                        for index in album.images.indices {
+                            guard let fileId = fileIds[album.images[index].sha256],
+                                  album.images[index].b2FileId != fileId else { continue }
+                            album.images[index].b2FileId = fileId
                             albumChanged = true
                         }
                         if albumChanged {

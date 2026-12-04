@@ -655,11 +655,13 @@ struct PhotosImportSheet: View {
 
         nonisolated(unsafe) let ctx = modelContext
         importTask = Task { @MainActor in
-            // Saves to the catalog file the coordinator loads it from.
+            // Saves, through the coordinator, to the catalog file it loads it from (and
+            // never recreates one that went missing mid-import).
             let coordinator = PipelinedImportCoordinator(
                 catalogService: catalogService,
                 encryptionService: encryptionService,
-                catalogURL: syncCoordinator.catalogURL
+                catalogURL: syncCoordinator.catalogURL,
+                saveCatalog: { [syncCoordinator] in try await syncCoordinator.saveCatalog(from: $0) }
             )
 
             // One catalog session: waits for launch and for any sync, restore or

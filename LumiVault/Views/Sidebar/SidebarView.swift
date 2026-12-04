@@ -191,7 +191,7 @@ struct SidebarView: View {
             // are paused. The album's images are read inside it: a resync that held
             // the session may have added photos, and files captured before the wait
             // would leave those orphaned on every volume and B2.
-            let outcome: (result: DeletionService.DeletionResult, deletedSHAs: [String])?
+            let outcome: (result: DeletionService.DeletionResult, deletedSHAs: [String], catalogError: String?)?
             do {
                 outcome = try await syncCoordinator.performCatalogEdit(onWait: {
                     progress.phase = .waitingForCatalog
@@ -225,7 +225,11 @@ struct SidebarView: View {
                     }
 
                     progress.phase = .updatingCatalog
-                    await editor.removeAlbum(name: album.name, year: album.year, month: album.month, day: album.day)
+                    // The files are gone whatever happens here, so a failed catalog
+                    // save is reported, not thrown, and the records still go.
+                    let catalogError = await SyncCoordinator.catalogNotUpdated {
+                        try await editor.removeAlbum(name: album.name, year: album.year, month: album.month, day: album.day)
+                    }
 
                     // Remove from SwiftData. The album/image relationship is many-to-many
                     // with a nullify rule, so deleting the album only drops memberships —
@@ -249,7 +253,7 @@ struct SidebarView: View {
                     }
                     modelContext.delete(album)
                     try? modelContext.save()
-                    return (result, deletedSHAs)
+                    return (result, deletedSHAs, catalogError)
                 }
             } catch {
                 progress.errors = [error is CancellationError
@@ -271,8 +275,10 @@ struct SidebarView: View {
                 await thumbSvc.removeThumbnails(for: sha)
             }
             progress.phase = .complete
-            progress.errors = outcome.result.errors
+            progress.errors = outcome.result.errors + [outcome.catalogError].compactMap { $0 }
             albumToDelete = nil
+            // Not distributed: it would disagree with the catalog on disk.
+            if outcome.catalogError != nil { return }
 
             // Distribute updated catalog in background (iCloud, volumes, B2).
             // Skip reload — in-memory catalog was already updated by the edit.

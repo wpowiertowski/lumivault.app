@@ -431,6 +431,49 @@ struct PipelineOrchestrationTests {
         #expect(day?.albums["Trip"]?.images.isEmpty ?? true, "Trip kept its catalog entry")
     }
 
+    /// The app saves an import's catalog through `SyncCoordinator.saveCatalog(from:)`,
+    /// which refuses to recreate a catalog that vanished mid-import. Both of the
+    /// pipeline's saves — the catalog sink and a resync with nothing to add — must
+    /// go through the saver it is given, and a refused save must be reported (the
+    /// resync's was a silent `try?`), never replaced by a plain write.
+    @Test func catalogSavesGoThroughTheInjectedSaverAndReportARefusal() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        struct Refused: LocalizedError { var errorDescription: String? { "refused" } }
+        final class Calls { var count = 0 }
+        let calls = Calls()
+        let coordinator = PipelinedImportCoordinator(
+            catalogService: h.catalogService,
+            encryptionService: h.encryptionService,
+            catalogURL: h.catalogURL,
+            saveCatalog: { _ in
+                calls.count += 1
+                throw Refused()
+            }
+        )
+
+        try await coordinator.importFiles(
+            urls: try h.makeImages(count: 1), settings: h.settings(albumName: "Trip"),
+            modelContext: h.context, progress: h.progress
+        )
+        #expect(calls.count == 1)
+        #expect(h.progress.errors.contains("Catalog save failed: refused"))
+        #expect(!FileManager.default.fileExists(atPath: h.catalogURL.path))
+
+        let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
+        h.progress.errors = []
+        try await coordinator.resyncAlbum(
+            albumRecord: trip,
+            delta: AlbumDelta(added: [], removed: [], untrackable: [], albumMissing: false),
+            settings: h.settings(albumName: "Trip"),
+            modelContext: h.context,
+            progress: h.progress
+        )
+        #expect(calls.count == 2)
+        #expect(h.progress.errors == ["Catalog save failed: refused"])
+        #expect(!FileManager.default.fileExists(atPath: h.catalogURL.path))
+    }
+
     @Test func deletingTheOnlyAlbumAnImageBelongsToRemovesTheImage() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }

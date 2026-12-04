@@ -132,14 +132,31 @@ class PipelinedImportCoordinator: @unchecked Sendable {
     /// volume is not enough; the catalog save has to be redirected too.
     private let catalogURL: URL
 
+    /// Saves the catalog in place of a plain save to `catalogURL`. The app passes
+    /// `SyncCoordinator.saveCatalog(from:)`, which refuses to recreate a catalog
+    /// that went missing mid-import (its folder deleted, its disk ejected): the
+    /// plain save created the folder again and wrote a catalog holding only what
+    /// the import had loaded and added.
+    private let saveCatalog: (@MainActor (CatalogService) async throws -> Void)?
+
     init(
         catalogService: CatalogService,
         encryptionService: EncryptionService,
-        catalogURL: URL = Constants.Paths.resolvedCatalogURL
+        catalogURL: URL = Constants.Paths.resolvedCatalogURL,
+        saveCatalog: (@MainActor (CatalogService) async throws -> Void)? = nil
     ) {
         self.catalogService = catalogService
         self.encryptionService = encryptionService
         self.catalogURL = catalogURL
+        self.saveCatalog = saveCatalog
+    }
+
+    private func persistCatalog() async throws {
+        if let saveCatalog {
+            try await saveCatalog(catalogService)
+        } else {
+            try await catalogService.save(to: catalogURL)
+        }
     }
 
     func importAlbum(
@@ -601,7 +618,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
             do {
                 try modelContext.save()
-                try await catalogService.save(to: catalogURL)
+                try await persistCatalog()
             } catch {
                 progress.errors.append("Catalog save failed: \(error.localizedDescription)")
             }
@@ -805,7 +822,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             )
         } else {
             // No additions — make sure the catalog reflects any deletions we made.
-            try? await catalogService.save(to: catalogURL)
+            do {
+                try await persistCatalog()
+            } catch {
+                progress.errors.append("Catalog save failed: \(error.localizedDescription)")
+            }
             await MainActor.run { progress.phase = .complete }
         }
     }

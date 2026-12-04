@@ -177,7 +177,7 @@ struct NearDuplicatesView: View {
             // waits (the sheet says so) and refuses, before anything is deleted, while
             // catalog changes are paused. The album and inputs are read inside it:
             // while it waited the photo may have been removed or refiled.
-            let outcome: (result: DeletionService.DeletionResult, sha256: String, recordDeleted: Bool)?
+            let outcome: (result: DeletionService.DeletionResult, sha256: String, recordDeleted: Bool, catalogError: String?)?
             do {
                 outcome = try await syncCoordinator.performCatalogEdit(onWait: {
                     progress.phase = .waitingForCatalog
@@ -216,8 +216,12 @@ struct NearDuplicatesView: View {
                     }
 
                     progress.phase = .updatingCatalog
-                    await editor.removeImage(sha256: sha256, albumName: album.name,
-                                             year: album.year, month: album.month, day: album.day)
+                    // The files are gone whatever happens here, so a failed catalog
+                    // save is reported, not thrown, and the records still go.
+                    let catalogError = await SyncCoordinator.catalogNotUpdated {
+                        try await editor.removeImage(sha256: sha256, albumName: album.name,
+                                                     year: album.year, month: album.month, day: album.day)
+                    }
 
                     // Only `primaryAlbum`'s copy was deleted — catalog entry and files — so
                     // an image filed under other albums has to survive here, along with the
@@ -227,7 +231,7 @@ struct NearDuplicatesView: View {
                     // locations: the "deleted" near-duplicate came back looking broken.
                     let recordDeleted = image.removeFromAlbum(album, context: modelContext)
                     try? modelContext.save()
-                    return (result, sha256, recordDeleted)
+                    return (result, sha256, recordDeleted, catalogError)
                 }
             } catch {
                 progress.errors = [error is CancellationError
@@ -258,8 +262,10 @@ struct NearDuplicatesView: View {
             }
 
             progress.phase = .complete
-            progress.errors = outcome.result.errors
+            progress.errors = outcome.result.errors + [outcome.catalogError].compactMap { $0 }
             pendingDelete = nil
+            // Not distributed: it would disagree with the catalog on disk.
+            if outcome.catalogError != nil { return }
 
             // In its own task: a Cancel that arrived as the delete started must
             // not drop distributing what was deleted.
