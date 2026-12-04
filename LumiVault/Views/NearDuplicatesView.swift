@@ -172,7 +172,7 @@ struct NearDuplicatesView: View {
         let groupID = pending.groupID
         let albumID = pending.albumID
 
-        Task {
+        let deletion = Task {
             // One catalog session from the first file deleted to the records removed;
             // waits (the sheet says so) and refuses, before anything is deleted, while
             // catalog changes are paused. The album and inputs are read inside it:
@@ -182,6 +182,8 @@ struct NearDuplicatesView: View {
                 outcome = try await syncCoordinator.performCatalogEdit(onWait: {
                     progress.phase = .waitingForCatalog
                 }) { editor in
+                    // Cancelled while waiting (the sheet's Cancel): nothing touched yet.
+                    try Task.checkCancellation()
                     // The album the scan showed, not whatever is primary now: while
                     // this waited the photo may have been refiled, and deleting the
                     // other album's copy is not what the user asked for.
@@ -199,13 +201,13 @@ struct NearDuplicatesView: View {
                         albumPath: "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
                     )
                     let mountedVolumes = PhotoGridView.accessMountedVolumes(volumes)
-                    let result = await DeletionService().deleteImageFiles(
+                    let result = await Task { await DeletionService().deleteImageFiles(
                         images: [input],
                         mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
                         b2Credentials: B2Credentials.load(),
                         progress: progress,
                         entireAlbum: false
-                    )
+                    ) }.value  // runs to completion once started
                     for (_, url) in mountedVolumes {
                         url.stopAccessingSecurityScopedResource()
                     }
@@ -225,7 +227,9 @@ struct NearDuplicatesView: View {
                     return (result, sha256, recordDeleted)
                 }
             } catch {
-                progress.errors = [error.localizedDescription]
+                progress.errors = [error is CancellationError
+                    ? "Cancelled while waiting for other catalog work — nothing was deleted."
+                    : error.localizedDescription]
                 progress.phase = .refused
                 pendingDelete = nil
                 return
@@ -254,6 +258,7 @@ struct NearDuplicatesView: View {
 
             await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
         }
+        progress.cancelWaiting = { deletion.cancel() }
     }
 
     private func clusteringItems(_ images: [ImageRecord]) -> [NearDuplicateClustering.Item] {

@@ -7,6 +7,10 @@ final class DeletionProgress: @unchecked Sendable {
     var totalItems: Int = 0
     var processedItems: Int = 0
     var errors: [String] = []
+    /// Set by a delete while it waits for the catalog session: cancels that wait
+    /// (and with it the delete — nothing has been touched yet). Once deletion
+    /// starts, the sheet no longer offers it.
+    @ObservationIgnored var cancelWaiting: (() -> Void)?
 
     var fraction: Double {
         guard totalItems > 0 else { return 0 }

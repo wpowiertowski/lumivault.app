@@ -354,7 +354,7 @@ struct ReconciliationView: View {
     private func applyB2WriteBacks(_ heals: [HealResult], editor: SyncCoordinator.CatalogEditor) async {
         for heal in heals {
             guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
-            if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
+            if let record = images.first(where: { $0.isLive && $0.sha256 == heal.sha256 }) {
                 record.b2FileId = newFileId
             }
             await editor.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
@@ -364,8 +364,11 @@ struct ReconciliationView: View {
 
     /// Rebuild image snapshots from the current SwiftData state (post write-back)
     /// for the confirmation re-scan after healing.
+    /// Snapshots of the images still in the store. Called inside the heal's
+    /// catalog session too, after a wait in which a sync may have deleted records
+    /// still in the `@Query` array — reading a deleted model traps.
     private func rebuildSnapshots() -> [ImageSnapshot] {
-        images.map { image in
+        images.filter(\.isLive).map { image in
             ImageSnapshot(
                 sha256: image.sha256,
                 filename: image.filename,

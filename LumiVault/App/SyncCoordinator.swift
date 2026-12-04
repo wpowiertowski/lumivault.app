@@ -27,6 +27,15 @@ final class SyncCoordinator: @unchecked Sendable {
     @ObservationIgnored private var syncRequestedDuringRun = false
     /// catalog.json has existed at some point this session (see `catalogIsMissing`).
     @ObservationIgnored private var catalogFileSeen = false
+    /// Push snapshots are numbered inside the catalog session, and distributed to
+    /// volumes and B2 one push at a time, newest-wins: a push whose snapshot is
+    /// older than one already distributed skips, so two quick pushes finishing out
+    /// of order cannot leave a volume holding the older catalog.
+    @ObservationIgnored private var pushGeneration = 0
+    @ObservationIgnored private var distributedGeneration = 0
+    @ObservationIgnored private let distributionLock = AsyncSemaphore(count: 1)
+    /// Test seam: awaited with a push's generation before it distributes.
+    @ObservationIgnored var beforeDistributionForTesting: ((Int) async -> Void)?
     /// Test seam: awaited after a sync's pull/merge/save, while it is still running.
     @ObservationIgnored var afterSyncPassForTesting: (() async -> Void)?
     /// Where external disks mount. Injectable so tests can model an unmounted disk.
@@ -377,6 +386,13 @@ final class SyncCoordinator: @unchecked Sendable {
         var errorDescription: String? { SyncCoordinator.catalogUnavailableMessage }
     }
 
+    struct CatalogReachableAgainError: LocalizedError {
+        let path: String
+        var errorDescription: String? {
+            "catalog.json is readable again at \(path). Relaunch LumiVault to use it — restoring would replace it with the backup."
+        }
+    }
+
     struct CatalogDiskNotConnectedError: LocalizedError {
         let path: String
         var errorDescription: String? {
@@ -556,6 +572,14 @@ final class SyncCoordinator: @unchecked Sendable {
             // may have turned it off while this waited.
             try await withCatalogSession {
                 syncQueued = false
+                // Re-check once the session is ours: the catalog may have gone
+                // missing while this waited (a disk ejected, its folder moved), and
+                // the merge's save would recreate it at the old path.
+                if isCatalogUnavailable || catalogIsMissing {
+                    syncStatus = .error
+                    lastError = Self.catalogUnavailableMessage
+                    return
+                }
                 guard defaults.bool(forKey: "iCloudSyncEnabled"),
                       let service = syncService,
                       await service.isICloudAvailable else { return }
@@ -615,8 +639,12 @@ final class SyncCoordinator: @unchecked Sendable {
     func pushAfterLocalChange(reloadFromDisk: Bool = true) async {
         guard await mayWriteCatalog() else { return }
         let snapshot: Catalog
+        let generation: Int
         do {
-            snapshot = try await withCatalogSession {
+            (snapshot, generation) = try await withCatalogSession {
+                if isCatalogUnavailable || catalogIsMissing {
+                    throw CatalogUnavailableError()   // went missing while this waited
+                }
                 if reloadFromDisk {
                     // Reload local catalog to pick up changes made by external CatalogService instances
                     try? await catalogService.load(from: catalogURL)
@@ -624,12 +652,21 @@ final class SyncCoordinator: @unchecked Sendable {
                 if defaults.bool(forKey: "iCloudSyncEnabled"), let service = syncService {
                     try? await service.pushToICloud()
                 }
-                return await catalogService.currentCatalog()
+                pushGeneration += 1
+                return (await catalogService.currentCatalog(), pushGeneration)
             }
         } catch {
-            return  // cancelled while waiting for the session
+            return  // cancelled while waiting, or the catalog went missing meanwhile
         }
         let catalog = snapshot
+        if let hook = beforeDistributionForTesting { await hook(generation) }
+
+        await distributionLock.wait()
+        defer { Task { await self.distributionLock.signal() } }
+        // A newer snapshot has already gone out: writing this one would put an
+        // older catalog back on the volumes and B2.
+        guard generation > distributedGeneration else { return }
+        distributedGeneration = generation
 
         // Backup to all external volumes
         let volumeSnapshots = await MainActor.run {
@@ -682,6 +719,20 @@ final class SyncCoordinator: @unchecked Sendable {
         // Inside a catalog session, so a restore neither lands mid-import (and gets
         // overwritten by the import's save) nor mid-sync.
         try await withCatalogSession {
+            // Re-check once the session is ours — the disk may have gone while
+            // this waited.
+            if catalogDiskIsNotConnected {
+                throw CatalogDiskNotConnectedError(path: catalogURL.path)
+            }
+            // Paused because catalog.json was missing at launch, and now it is
+            // back and readable (the disk was reconnected): restoring would
+            // replace the current catalog with an older backup. Relaunching
+            // picks it up instead.
+            if isCatalogUnavailable,
+               FileManager.default.fileExists(atPath: catalogURL.path),
+               (try? Catalog.load(from: catalogURL)) != nil {
+                throw CatalogReachableAgainError(path: catalogURL.path)
+            }
             try await catalogService.replace(with: catalog, savingTo: catalogURL)
             isCatalogUnavailable = false
             catalogIntegrity = .valid

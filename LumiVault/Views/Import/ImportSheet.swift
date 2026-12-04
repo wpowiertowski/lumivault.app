@@ -292,6 +292,9 @@ struct ImportSheet: View {
             } catch is CancellationError {
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")
+                // What was archived before the cancel is in catalog.json; distribute
+                // it (in its own task — this one is cancelled).
+                await Task { await syncCoordinator.pushAfterLocalChange() }.value
             } catch {
                 progress.phase = .failed
                 progress.errors.append("Import failed: \(error.localizedDescription)")

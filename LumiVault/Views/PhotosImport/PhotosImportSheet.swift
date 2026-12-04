@@ -164,13 +164,12 @@ struct PhotosImportSheet: View {
         }
         .frame(width: 600, height: 500)
         .task {
-            // Overlap the two loads — catalogAlbumCounts runs on the catalog
-            // actor, the tracked-id scan on the model context.
-            async let counts = syncCoordinator.catalogAlbumCounts()
-            async let tracked = allTrackedAssetIds()
-            catalogAlbumCounts = await counts
+            // Both after the launch load: the counts come from the catalog, and the
+            // tracked ids from the store, which launch hydration may still be
+            // rebuilding — read before it, archived albums show as new.
+            catalogAlbumCounts = await syncCoordinator.catalogAlbumCounts()
+            globalTrackedIds = await allTrackedAssetIds()
             catalogCountsLoaded = true
-            globalTrackedIds = await tracked
         }
         // Library-monitor rechecks are pointless while this sheet is up: the
         // import mutates the same model context the diff reads, and iCloud
@@ -732,6 +731,9 @@ struct PhotosImportSheet: View {
                         } catch is CancellationError {
                             progress.phase = .failed
                             progress.errors.append("Import cancelled")
+                            // What was archived before the cancel is in catalog.json;
+                            // distribute it like the multi-album path does.
+                            shouldPush = true
                         } catch {
                             progress.errors.append("Import failed: \(error.localizedDescription)")
                             progress.phase = .failed

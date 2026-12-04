@@ -184,7 +184,7 @@ struct SidebarView: View {
         self.deletionProgress = progress
         showingDeletionProgress = true
 
-        Task {
+        let deletion = Task {
             // One catalog session from the first file deleted to the records removed.
             // It waits for any import, resync, sync or restore in progress (the sheet
             // says so) and refuses, before anything is deleted, while catalog changes
@@ -196,6 +196,8 @@ struct SidebarView: View {
                 outcome = try await syncCoordinator.performCatalogEdit(onWait: {
                     progress.phase = .waitingForCatalog
                 }) { editor in
+                    // Cancelled while waiting (the sheet's Cancel): nothing touched yet.
+                    try Task.checkCancellation()
                     guard album.isLive else { return nil }
                     let albumPath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
                     let imageInputs = album.images.map { image in
@@ -209,12 +211,12 @@ struct SidebarView: View {
                         )
                     }
                     let mountedVolumes = PhotoGridView.accessMountedVolumes(volumes)
-                    let result = await DeletionService().deleteImageFiles(
+                    let result = await Task { await DeletionService().deleteImageFiles(
                         images: imageInputs,
                         mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
                         b2Credentials: B2Credentials.load(),
                         progress: progress
-                    )
+                    ) }.value  // runs to completion once started
                     for (_, url) in mountedVolumes {
                         url.stopAccessingSecurityScopedResource()
                     }
@@ -247,7 +249,9 @@ struct SidebarView: View {
                     return (result, deletedSHAs)
                 }
             } catch {
-                progress.errors = [error.localizedDescription]
+                progress.errors = [error is CancellationError
+                    ? "Cancelled while waiting for other catalog work — nothing was deleted."
+                    : error.localizedDescription]
                 progress.phase = .refused
                 albumToDelete = nil
                 return
@@ -271,6 +275,7 @@ struct SidebarView: View {
             // Skip reload — in-memory catalog was already updated by the edit.
             await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
         }
+        progress.cancelWaiting = { deletion.cancel() }
     }
 }
 

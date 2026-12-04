@@ -1007,6 +1007,109 @@ struct SyncCoordinatorTests {
         #expect(!bodyRan.value)
     }
 
+    /// Holds the catalog session with an edit whose body waits until released —
+    /// a session holder that writes nothing itself.
+    private func holdSession(_ coordinator: SyncCoordinator) -> (task: Task<Void, Error>, started: AsyncStream<Void>, release: AsyncStream<Void>.Continuation) {
+        let (started, startedContinuation) = AsyncStream<Void>.makeStream()
+        let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
+        let task = Task { @MainActor in
+            try await coordinator.performCatalogEdit { _ in
+                startedContinuation.yield()
+                for await _ in release { break }
+            }
+        }
+        return (task, started, releaseContinuation)
+    }
+
+    /// The catalog vanishes while a sync waits for the session. Once it runs, the
+    /// sync must not merge and save — that would recreate catalog.json at the old
+    /// path, a copy that diverges from the real one.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncWaitingWhileTheCatalogVanishesDoesNotRecreateIt() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "Y": "yy00"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let holder = holdSession(coordinator)
+        for await _ in holder.started { break }
+        let sync = Task { @MainActor in await coordinator.performSync() }
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }
+
+        let dir = localURL.deletingLastPathComponent()
+        for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasPrefix("local-catalog.json") {
+            try FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+        holder.release.yield()
+        try await finishes { try await holder.task.value }
+        try await finishes { await sync.value }
+
+        #expect(!FileManager.default.fileExists(atPath: localURL.path), "the sync recreated the vanished catalog")
+        #expect(coordinator.syncStatus == .error)
+    }
+
+    /// Paused because catalog.json was missing at launch; then its disk comes
+    /// back and the catalog is readable again. "Restore from Backup…" must not
+    /// replace that current catalog with an older backup.
+    @Test(.timeLimit(.minutes(1)))
+    func aRestoreAfterTheCatalogIsReachableAgainIsRefused() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let current = try Data(contentsOf: f.catalogURL)
+        try FileManager.default.moveItem(at: f.catalogURL, to: f.root.appendingPathComponent("away.json"))
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogUnavailable)
+
+        // The disk is reconnected.
+        try FileManager.default.moveItem(at: f.root.appendingPathComponent("away.json"), to: f.catalogURL)
+        let backup = try writeBackup(f)
+        await #expect(throws: SyncCoordinator.CatalogReachableAgainError.self) {
+            _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        }
+        #expect(try Data(contentsOf: f.catalogURL) == current)
+    }
+
+    /// Two quick pushes (delete A, delete B) whose distribution finishes out of
+    /// order must not leave a volume with the older snapshot.
+    @Test(.timeLimit(.minutes(1)))
+    func anOlderPushNeverOverwritesANewerOneOnTheVolumes() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try catalog(albums: ["Trip": "aa11", "Old": "oo00"]).save(to: f.catalogURL)
+        try f.registerVolume()
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        // Hold the first push's distribution until the second has distributed.
+        // The hook runs after the snapshot, so "snapshotted" means push 1 holds
+        // the catalog with Old in it.
+        let (snapshotted, snapshottedContinuation) = AsyncStream<Void>.makeStream()
+        let (secondDone, secondDoneContinuation) = AsyncStream<Void>.makeStream()
+        coordinator.beforeDistributionForTesting = { generation in
+            if generation == 1 {
+                snapshottedContinuation.yield()
+                for await _ in secondDone { break }
+            }
+        }
+        let first = Task { @MainActor in await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
+        for await _ in snapshotted { break }
+
+        try await finishes {
+            try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28") }
+        }
+        try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
+        secondDoneContinuation.yield()
+        try await finishes { await first.value }
+
+        let onVolume = f.volumeURL.appendingPathComponent("catalog.json")
+        #expect(try albums(at: onVolume) == ["Trip"], "the older snapshot (with Old) reached the volume last")
+    }
+
     /// Waiting for another session is cancellable, like waiting for launch.
     @Test(.timeLimit(.minutes(1)))
     func anImportCancelledWhileWaitingForAnotherSessionStops() async throws {

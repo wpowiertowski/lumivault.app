@@ -59,6 +59,13 @@ struct AlbumDeletionSheet: View {
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.tertiary)
                 }
+
+                // Waiting can last as long as an import in another window; until
+                // deletion starts, the user can back out.
+                if progress.phase == .waitingForCatalog {
+                    Button("Cancel") { progress.cancelWaiting?() }
+                        .keyboardShortcut(.cancelAction)
+                }
             }
         }
         .padding(24)
