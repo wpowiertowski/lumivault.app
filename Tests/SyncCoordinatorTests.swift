@@ -944,7 +944,7 @@ struct SyncCoordinatorTests {
             CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
             toAlbum: "Old", year: "2026", month: "07", day: "28"
         )
-        await #expect(throws: SyncCoordinator.LibraryNotEmptyError.self) {
+        await #expect(throws: SyncCoordinator.LoadedCatalogNotEmptyError.self) {
             try await finishes { try await coordinator.startFreshWithoutCatalog() }
         }
         // Only deletion markers left (everything deleted before it went missing):
