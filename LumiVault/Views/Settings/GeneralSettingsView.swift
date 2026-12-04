@@ -5,6 +5,7 @@ struct GeneralSettingsView: View {
     @AppStorage("redundancyPercentage") private var redundancyPercentage = 10.0
     @AppStorage("thumbnailCacheLimit") private var thumbnailCacheLimit = 2.0 // GB
     @AppStorage("b2Enabled") private var b2Enabled = false
+    @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled = false
     @State private var isRestoring = false
     /// The restore is waiting for an import (or sync) to release the catalog.
     @State private var restoreWaiting = false
@@ -133,7 +134,9 @@ struct GeneralSettingsView: View {
                     catalog.json is missing and this Mac's library has no photos to rebuild \
                     it from. LumiVault will start over as on a first launch. If you have a \
                     backup, restore it instead: your first import copies the new catalog to \
-                    your volumes and B2, replacing the catalog backups there.
+                    your volumes and B2, replacing the catalog backups there.\(iCloudSyncEnabled
+                        ? " With iCloud sync on, iCloud's catalog is merged back in."
+                        : "")
                     """)
             }
 
@@ -247,9 +250,11 @@ struct GeneralSettingsView: View {
         Task {
             do {
                 let started = try await syncCoordinator.startFreshWithoutCatalog()
-                restoreResult = RestoreResult(success: true, message: started
-                    ? "Started fresh — your next import creates a new catalog"
-                    : "catalog.json is back, so there was nothing to replace")
+                restoreResult = RestoreResult(success: true, message: !started
+                    ? "catalog.json is back, so there was nothing to replace"
+                    : iCloudSyncEnabled
+                        ? "Started fresh — iCloud's catalog is being merged back in"
+                        : "Started fresh — your next import creates a new catalog")
             } catch {
                 restoreResult = RestoreResult(success: false, message: error.localizedDescription)
             }

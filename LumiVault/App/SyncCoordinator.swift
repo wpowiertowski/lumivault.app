@@ -1043,6 +1043,7 @@ final class SyncCoordinator: @unchecked Sendable {
     /// file system.
     var canRebuildCatalog: Bool {
         isCatalogPaused && !catalogFailedToDecode && !catalogDiskIsNotConnected
+            && !FileManager.default.fileExists(atPath: catalogURL.path)
     }
 
     /// Replace a missing catalog.json with one rebuilt from this Mac's library
@@ -1108,11 +1109,21 @@ final class SyncCoordinator: @unchecked Sendable {
         }
     }
 
-    /// The library holds no photos. With a missing catalog that leaves nothing to
-    /// rebuild from, and starting fresh is offered instead. Fetches a count.
+    /// The library has nothing to rebuild a catalog from: no album holds a photo
+    /// (the rebuild's own rule — photos in no album are invisible to it). With a
+    /// missing catalog, starting fresh is offered instead. A library that cannot
+    /// be read counts as not empty: this is the only guard on starting fresh.
     var libraryIsEmpty: Bool {
-        guard let context = modelContainer?.mainContext else { return true }
-        return ((try? context.fetchCount(FetchDescriptor<ImageRecord>())) ?? 0) == 0
+        guard let context = modelContainer?.mainContext,
+              let albums = try? context.fetch(FetchDescriptor<AlbumRecord>()) else { return false }
+        return !albums.contains { !$0.images.isEmpty }
+    }
+
+    struct StartFreshIncompleteError: LocalizedError {
+        let folder: String
+        var errorDescription: String? {
+            "The old catalog's checksum files in \(folder) could not be removed, and they keep catalog changes paused. Remove catalog.json.sha256 and the catalog.json PAR2 files there, then try again."
+        }
     }
 
     /// The way out for a missing catalog with an empty library and no backup —
@@ -1137,8 +1148,14 @@ final class SyncCoordinator: @unchecked Sendable {
             defaults.removeObject(forKey: Self.catalogSeenAtPathKey)
             catalogFileSeen = false
             Catalog.removeSidecars(of: catalogURL)
+            // Whatever is still loaded (a catalog that went missing mid-session,
+            // refused edits included) must not become the new catalog's content.
+            await catalogService.clear()
             isCatalogUnavailable = false
             refreshCatalogPaused()
+            if isCatalogPaused {
+                throw StartFreshIncompleteError(folder: catalogURL.deletingLastPathComponent().path)
+            }
             pendingCatalogNotice = nil
             if lastError == Self.catalogUnavailableMessage { lastError = nil }
             return true
