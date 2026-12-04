@@ -41,6 +41,15 @@ final class SyncCoordinator: @unchecked Sendable {
     /// the catalog first, and a delete that got there first pushed this Mac's
     /// catalog over albums other Macs had added while it was off.
     @ObservationIgnored private var mergedICloudThisLaunch = false
+
+    /// Record that a sync merged iCloud's catalog — unless it can have done
+    /// nothing: from an empty catalog with no change, iCloud's was not there to
+    /// see (a new Mac before iCloud delivered it). Marked merged then, the next
+    /// push overwrote iCloud's catalog when it arrived.
+    private func noteICloudMerged(from before: Catalog, remoteChanges: Bool) {
+        if before.years.isEmpty && (before.deletions ?? []).isEmpty && !remoteChanges { return }
+        mergedICloudThisLaunch = true
+    }
     /// Test seam: awaited with a push's generation before it distributes.
     @ObservationIgnored var beforeDistributionForTesting: ((Int) async -> Void)?
     /// Test seam: awaited after a sync's pull/merge/save, while it is still running.
@@ -719,7 +728,7 @@ final class SyncCoordinator: @unchecked Sendable {
                 let beforeMerge = await catalogService.currentCatalog()
                 do {
                     let hasRemoteChanges = try await service.sync()
-                    mergedICloudThisLaunch = true
+                    noteICloudMerged(from: beforeMerge, remoteChanges: hasRemoteChanges)
                     if let hook = afterSyncPassForTesting { await hook() }
                     if hasRemoteChanges {
                         // Rebuild SwiftData from the merged catalog so @Query-backed views reflect
@@ -806,14 +815,16 @@ final class SyncCoordinator: @unchecked Sendable {
                         let beforeMerge = await catalogService.currentCatalog()
                         do {
                             let remoteChanges = try await service.sync()
-                            mergedICloudThisLaunch = true
+                            noteICloudMerged(from: beforeMerge, remoteChanges: remoteChanges)
                             if remoteChanges {
                                 hydrateSwiftData(from: await catalogService.currentCatalog())
                             }
                         } catch is DecodingError {
-                            // iCloud's copy cannot be read, so there is nothing to
-                            // merge: replace it with this Mac's, as a push always did.
-                            // Left alone, no push would ever repair it.
+                            // iCloud's copy is not JSON at all — damaged — so there is
+                            // nothing to merge: replace it with this Mac's, as a push
+                            // always did. Left alone, no push would ever repair it. (A
+                            // catalog in a format this build cannot read throws
+                            // remoteCatalogUnsupported instead, and is left alone.)
                             if (try? await service.pushToICloud()) != nil { mergedICloudThisLaunch = true }
                         } catch SyncService.SyncError.localCatalogGone {
                             // Gone mid-merge: the merge is in memory, not on disk. As

@@ -132,10 +132,13 @@ actor SyncService {
 
     // MARK: - Pull (sync target → local)
 
-    /// iCloud's catalog bytes; nil only when iCloud holds no catalog. Every caller
-    /// treats nil as "seed iCloud with the local catalog", so anything else —
-    /// a copy still downloading, a file that exists but cannot be read — must not
-    /// come back as nil: that overwrote iCloud's newer catalog with this Mac's.
+    /// iCloud's catalog bytes; nil when this Mac sees no catalog in iCloud. Every
+    /// caller treats nil as "seed iCloud with the local catalog", so anything else
+    /// — a file that exists but cannot be read, a legacy `.icloud` placeholder
+    /// still downloading — must not come back as nil: that overwrote iCloud's
+    /// newer catalog with this Mac's. (Current iCloud Drive keeps an evicted file
+    /// at its own name, and the coordinated read downloads it; a catalog whose
+    /// metadata has not reached this Mac yet cannot be told from none at all.)
     private func readSyncTarget() async throws -> Data? {
         if usesICloud {
             // A copy iCloud has evicted from this Mac is only a placeholder until it
@@ -249,7 +252,15 @@ actor SyncService {
             return false
         }
 
-        let remote = try decodeCatalog(remoteData)
+        let remote: Catalog
+        do {
+            remote = try decodeCatalog(remoteData)
+        } catch where (try? JSONSerialization.jsonObject(with: remoteData)) != nil {
+            // Valid JSON this build cannot decode: written by a newer version, not
+            // damaged. Callers must leave it alone (a damaged file still throws the
+            // decoding error, and the first push replaces it).
+            throw SyncError.remoteCatalogUnsupported
+        }
         let merged = await catalogService.merge(remote: remote)
 
         // Push when our merged view differs in content from what the target
@@ -302,11 +313,13 @@ actor SyncService {
         case iCloudUnavailable
         case downloadTimedOut
         case localCatalogGone
+        case remoteCatalogUnsupported
 
         var errorDescription: String? {
             switch self {
             case .iCloudUnavailable: "iCloud is not available. Sign in to iCloud in System Settings."
             case .downloadTimedOut: "iCloud has not finished downloading the catalog yet. Check your connection and try again."
+            case .remoteCatalogUnsupported: "iCloud's catalog was written by a newer version of LumiVault and cannot be read here. Update LumiVault on this Mac to keep syncing."
             case .localCatalogGone: "catalog.json went missing during the sync, so the sync did not recreate it. Catalog changes are paused: reconnect it and relaunch, or restore the catalog from a backup in Settings."
             }
         }

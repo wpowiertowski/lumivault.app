@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 // MARK: - catalog.json Codable Structs
 
@@ -316,6 +317,9 @@ nonisolated extension Catalog {
             let redundancy = RedundancyService()
             _ = try redundancy.generatePAR2(for: url, outputDirectory: dir)
         } catch {
+            Logger(subsystem: "app.lumivault", category: "catalog").error(
+                "catalog.json saved, but its sidecars could not be written: \(error.localizedDescription, privacy: .public). Removed the stale ones; it loads as \"no checksum yet\" until the next save."
+            )
             Catalog.removeSidecars(of: url)
         }
     }

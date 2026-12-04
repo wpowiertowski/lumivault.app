@@ -1120,6 +1120,49 @@ struct SyncCoordinatorTests {
         #expect(try albums(at: remoteURL) == ["Trip"])
     }
 
+    /// A new Mac's launch sync finds nothing — an empty catalog, and iCloud's not
+    /// delivered yet. That merged nothing, so the first push must still merge:
+    /// marked merged, it overwrote iCloud's catalog once that arrived.
+    @Test(.timeLimit(.minutes(1)))
+    func aLaunchSyncThatSawNothingLeavesTheFirstPushMerging() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        try await finishes { await coordinator.performSync() }        // sees nothing
+        #expect(!FileManager.default.fileExists(atPath: remoteURL.path))
+
+        try catalog(albums: ["FromOtherMac": "om00"]).save(to: remoteURL)   // arrives
+        await f.catalogService.addImage(
+            CatalogImage(filename: "n.heic", sha256: "nn00", sizeBytes: 1, par2Filename: ""),
+            toAlbum: "New", year: "2026", month: "07", day: "28"
+        )
+        try await f.catalogService.save(to: localURL)                  // an import
+        try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
+
+        #expect(try albums(at: remoteURL) == ["FromOtherMac", "New"], "the push overwrote iCloud's catalog")
+    }
+
+    /// iCloud's catalog is valid JSON this build cannot decode — written by a newer
+    /// version, not damaged. The first push must leave it alone rather than
+    /// replace the newer Mac's catalog with this one's older view.
+    @Test(.timeLimit(.minutes(1)))
+    func theFirstPushLeavesANewerFormatICloudCatalogAlone() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        let newer = Data(#"{"version": 99, "format": "from the future"}"#.utf8)
+        try newer.write(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(try Data(contentsOf: remoteURL) == newer, "a newer-format catalog was overwritten")
+    }
+
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a
     /// download). The sync's local save must not recreate it at the old path.
     @Test(.timeLimit(.minutes(1)))
