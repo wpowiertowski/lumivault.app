@@ -1463,6 +1463,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             progress.currentFile = 0
             progress.activeStages.insert(.uploading)
         }
+        var uploadsProcessed = 0
 
         for await item in inputCh.stream {
             await inputCh.consumed()
@@ -1476,12 +1477,15 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
             let remotePath = "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)/\(snap.filename)"
 
+            uploadsProcessed += 1
+            let processed = uploadsProcessed
             do {
-                let alreadyExists = try await self.b2Service.fileExists(
-                    fileName: remotePath,
+                // One listing answers both "is something at the path" and its size.
+                let atPath = try await self.b2Service.listAllFiles(
                     bucketId: credentials.bucketId,
-                    credentials: credentials
-                )
+                    credentials: credentials,
+                    prefix: remotePath
+                ).first { $0.fileName == remotePath }
 
                 // Adopt what is already at the path only when it is plainly this
                 // file: unencrypted, and the size of the bytes about to be uploaded.
@@ -1498,13 +1502,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 let hasFreshCiphertext = item.encryptionNonce != nil
                 let mayUpload = !recordIsEncrypted || hasFreshCiphertext
                 var adoptable: B2FileListing?
-                if alreadyExists, !recordIsEncrypted, !hasFreshCiphertext {
+                if let atPath, !recordIsEncrypted, !hasFreshCiphertext {
                     let size = (try? FileManager.default.attributesOfItem(atPath: item.activeFileURL.path)[.size] as? NSNumber)?.int64Value
-                    adoptable = try await self.b2Service.listAllFiles(
-                        bucketId: credentials.bucketId,
-                        credentials: credentials,
-                        prefix: remotePath
-                    ).first { $0.fileName == remotePath && $0.contentLength == size }
+                    adoptable = atPath.contentLength == size ? atPath : nil
                 }
                 if adoptable == nil, mayUpload {
                     let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in
@@ -1574,14 +1574,18 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 let counted = adoptable != nil || mayUpload
                 await MainActor.run {
                     if counted { progress.filesUploaded += 1 }
-                    // Every item advances the bar, uploaded or not.
-                    progress.currentFile += 1
+                    // This stage's own count of items, uploaded or not: the shared
+                    // counter is also set by stages running alongside it.
+                    progress.currentFile = processed
                     progress.currentFilename = fname
                 }
             } catch {
                 let errMsg = error.localizedDescription
                 mutableItem.error = errMsg
-                await MainActor.run { progress.errors.append(errMsg) }
+                await MainActor.run {
+                    progress.errors.append(errMsg)
+                    progress.currentFile = processed
+                }
             }
 
             await outputCh.send(mutableItem)
