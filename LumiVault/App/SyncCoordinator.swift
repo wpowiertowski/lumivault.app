@@ -1065,13 +1065,14 @@ final class SyncCoordinator: @unchecked Sendable {
             if catalogDiskIsNotConnected { throw CatalogDiskNotConnectedError(path: catalogURL.path) }
             if catalogFailedToDecode { throw CatalogUnavailableError() }
             if FileManager.default.fileExists(atPath: catalogURL.path) {
-                throw CatalogReachableAgainError(path: catalogURL.path)
+                throw CatalogReturnedError(path: catalogURL.path)
             }
             guard let context = modelContainer?.mainContext else { throw CatalogUnavailableError() }
             var catalog = Self.catalogFromLibrary(context)
             // An empty library (its store was reset, say) would rebuild the empty
             // catalog this exists to avoid, and the next push would copy it over
-            // every backup.
+            // every backup. Albums without photos are left out of the rebuild, so
+            // a library of only those counts as empty too.
             if catalog.years.isEmpty { throw NothingToRebuildError() }
             // A catalog that went missing mid-session is still loaded here, with its
             // deletion markers; keep those for what the library no longer has, so a
@@ -1089,8 +1090,62 @@ final class SyncCoordinator: @unchecked Sendable {
 
     struct NothingToRebuildError: LocalizedError {
         var errorDescription: String? {
-            "This Mac's library is empty, so a rebuilt catalog would hold nothing — and the next change would copy that over your backups. Restore the catalog from a backup instead."
+            "This Mac's library has no photos, so a rebuilt catalog would hold nothing — and the next change would copy that over your backups. Restore the catalog from a backup, or start fresh if you have none."
         }
+    }
+
+    /// catalog.json reappeared before a rebuild or fresh start could run.
+    struct CatalogReturnedError: LocalizedError {
+        let path: String
+        var errorDescription: String? {
+            "catalog.json is at \(path) again. Relaunch LumiVault to load it — rebuilding or starting fresh would replace it."
+        }
+    }
+
+    struct LibraryNotEmptyError: LocalizedError {
+        var errorDescription: String? {
+            "This Mac's library still holds photos. Rebuild the catalog from it instead of starting fresh."
+        }
+    }
+
+    /// The library holds no photos. With a missing catalog that leaves nothing to
+    /// rebuild from, and starting fresh is offered instead. Fetches a count.
+    var libraryIsEmpty: Bool {
+        guard let context = modelContainer?.mainContext else { return true }
+        return ((try? context.fetchCount(FetchDescriptor<ImageRecord>())) ?? 0) == 0
+    }
+
+    /// The way out for a missing catalog with an empty library and no backup —
+    /// someone who deleted their archive to start over. Forgets that a catalog
+    /// lived at this path and leaves the pause without writing one, so the next
+    /// import starts a new catalog as a first install does. Its sidecars, left
+    /// behind, go too: they would keep marking the catalog as expected. Refused
+    /// unless the library is empty (rebuild instead), and in the cases rebuild is.
+    /// Returns false when the catalog came back, or was restored, meanwhile.
+    @discardableResult
+    func startFreshWithoutCatalog() async throws -> Bool {
+        await waitUntilCatalogReady()
+        let started = try await withCatalogSession {
+            refreshCatalogPaused()
+            guard isCatalogPaused else { return false }  // restored meanwhile
+            if catalogDiskIsNotConnected { throw CatalogDiskNotConnectedError(path: catalogURL.path) }
+            if catalogFailedToDecode { throw CatalogUnavailableError() }
+            if FileManager.default.fileExists(atPath: catalogURL.path) {
+                throw CatalogReturnedError(path: catalogURL.path)
+            }
+            guard libraryIsEmpty else { throw LibraryNotEmptyError() }
+            defaults.removeObject(forKey: Self.catalogSeenAtPathKey)
+            catalogFileSeen = false
+            Catalog.removeSidecars(of: catalogURL)
+            isCatalogUnavailable = false
+            refreshCatalogPaused()
+            pendingCatalogNotice = nil
+            if lastError == Self.catalogUnavailableMessage { lastError = nil }
+            return true
+        }
+        // A sync now merges iCloud's catalog, if it has one, into the new start.
+        if started { resumeSyncAfterPause() }
+        return started
     }
 
     /// The deletion markers in `tombstones` for items `catalog` does not hold; nil
@@ -1110,11 +1165,13 @@ final class SyncCoordinator: @unchecked Sendable {
     /// hydration would read them back. The library does not keep encrypted sizes,
     /// so those are left out (nothing reads them, and a merge with a copy that has
     /// them keeps theirs), and keeps one date per photo — its import time, or its
-    /// album's date when hydrated — which stands in for the entry's own.
+    /// album's date when hydrated — which stands in for the entry's own. Albums
+    /// with no photos are left out: deleting an album's last photo drops it from
+    /// the catalog but leaves its record.
     static func catalogFromLibrary(_ context: ModelContext) -> Catalog {
         var catalog = Catalog(version: 1, lastUpdated: .now, years: [:])
         let albums = (try? context.fetch(FetchDescriptor<AlbumRecord>())) ?? []
-        for album in albums {
+        for album in albums where !album.images.isEmpty {
             let images = album.images
                 .sorted { ($0.addedAt, $0.sha256) < ($1.addedAt, $1.sha256) }
                 .map { record in

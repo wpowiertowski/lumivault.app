@@ -20,6 +20,9 @@ struct B2SyncSheet: View {
     @State private var catalogError: String?
     /// Waiting for an import, sync or restore to finish before recording the IDs.
     @State private var waitingForCatalog = false
+    /// The running sync. Cancel stops it after the file in flight; what was
+    /// already uploaded is still recorded.
+    @State private var syncTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 16) {
@@ -49,7 +52,10 @@ struct B2SyncSheet: View {
                     Button("Done") { dismiss() }
                         .keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        syncTask?.cancel()
+                        dismiss()
+                    }
                         .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button("Start Sync") { startSync() }
@@ -178,7 +184,7 @@ struct B2SyncSheet: View {
 
         let b2Service = B2Service()
 
-        Task { @MainActor in
+        syncTask = Task { @MainActor in
             defer {
                 for (volumeID, url) in resolvedVolumes where volumeID != Constants.Storage.libraryVolumeID {
                     url.stopAccessingSecurityScopedResource()
@@ -191,6 +197,9 @@ struct B2SyncSheet: View {
             var fileIds: [(image: ImageRecord, fileId: String)] = []
 
             for image in pending {
+                // Cancelled: stop before the next upload. Cancel used to only close
+                // the sheet, and the uploads (and now the catalog edit) ran on.
+                if Task.isCancelled { break }
                 // Captured before the uploads began: a sync may have deleted the
                 // record since (a peer's deletion), and reading a deleted model traps.
                 guard image.isLive, let album = image.primaryAlbum else {
@@ -257,7 +266,8 @@ struct B2SyncSheet: View {
                 processedImages += 1
             }
 
-            await recordFileIds(fileIds)
+            // In its own task: a cancelled sync still records what it uploaded.
+            await Task { await recordFileIds(fileIds) }.value
             phase = .complete
         }
     }
@@ -271,15 +281,19 @@ struct B2SyncSheet: View {
                 waitingForCatalog = true
             }) { editor in
                 waitingForCatalog = false
-                var bySHA: [String: String] = [:]
-                for (image, fileId) in fileIds where image.isLive {
-                    image.b2FileId = fileId
-                    bySHA[image.sha256] = fileId
-                }
-                try? modelContext.save()
-                return await SyncCoordinator.catalogNotUpdated(after: "Files were uploaded to B2") {
+                let live = fileIds.filter { $0.image.isLive }
+                let bySHA = Dictionary(live.map { ($0.image.sha256, $0.fileId) }, uniquingKeysWith: { _, last in last })
+                let error = await SyncCoordinator.catalogNotUpdated(after: "Files were uploaded to B2") {
                     try await editor.updateImageB2FileIds(bySHA)
                 }
+                // The records only once catalog.json has the IDs: ahead of it, they
+                // disagreed with the catalog, and the sheet called those photos
+                // uploaded until the next hydration erased the IDs again.
+                if error == nil {
+                    for (image, fileId) in live { image.b2FileId = fileId }
+                    try? modelContext.save()
+                }
+                return error
             }
         } catch {
             // Paused while the uploads ran: the files are in B2, unrecorded.
