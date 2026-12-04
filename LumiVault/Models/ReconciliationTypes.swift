@@ -13,8 +13,11 @@ struct ImageSnapshot: Sendable {
     /// replica's bytes hash to ciphertext (not `sha256`), so the heal pass can't
     /// verify a source against `sha256` and instead trusts an intact replica.
     let isEncrypted: Bool
+    /// Size of the stored (unencrypted) file, when known — lets a B2 listing under
+    /// the photo's path be told apart from another upload of the same name.
+    let sizeBytes: Int64?
 
-    /// `isEncrypted` defaults to false so existing callers/tests stay source-compatible.
+    /// `isEncrypted` and `sizeBytes` default so existing callers/tests stay source-compatible.
     /// Explicitly `nonisolated` to match the synthesized memberwise init it replaces
     /// (a hand-written init would otherwise inherit MainActor default isolation).
     nonisolated init(
@@ -24,7 +27,8 @@ struct ImageSnapshot: Sendable {
         b2FileId: String?,
         storageLocations: [StorageLocation],
         albumPath: String,
-        isEncrypted: Bool = false
+        isEncrypted: Bool = false,
+        sizeBytes: Int64? = nil
     ) {
         self.sha256 = sha256
         self.filename = filename
@@ -33,6 +37,14 @@ struct ImageSnapshot: Sendable {
         self.storageLocations = storageLocations
         self.albumPath = albumPath
         self.isEncrypted = isEncrypted
+        self.sizeBytes = sizeBytes
+    }
+
+    /// This snapshot with another B2 fileId.
+    nonisolated func with(b2FileId: String?) -> ImageSnapshot {
+        ImageSnapshot(sha256: sha256, filename: filename, par2Filename: par2Filename, b2FileId: b2FileId,
+                      storageLocations: storageLocations, albumPath: albumPath,
+                      isEncrypted: isEncrypted, sizeBytes: sizeBytes)
     }
 }
 

@@ -245,7 +245,8 @@ struct ReconciliationView: View {
                 b2FileId: image.b2FileId,
                 storageLocations: image.storageLocations,
                 albumPath: image.primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" } ?? "",
-                isEncrypted: image.isEncrypted
+                isEncrypted: image.isEncrypted,
+                sizeBytes: image.sizeBytes
             )
         }
 
@@ -342,7 +343,8 @@ struct ReconciliationView: View {
                 b2FileId: image.b2FileId,
                 storageLocations: image.storageLocations,
                 albumPath: image.primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" } ?? "",
-                isEncrypted: image.isEncrypted
+                isEncrypted: image.isEncrypted,
+                sizeBytes: image.sizeBytes
             )
         }
     }
@@ -358,6 +360,7 @@ struct ReconciliationView: View {
         var dangling: [Discrepancy] = []
         var orphansVolume: [Discrepancy] = []
         var danglingB2: [Discrepancy] = []
+        var staleB2: [Discrepancy] = []
         var orphansB2: [Discrepancy] = []
         var missing: [Discrepancy] = []
         var hashMismatches: [Discrepancy] = []
@@ -366,7 +369,8 @@ struct ReconciliationView: View {
             switch d.kind {
             case .danglingLocation: dangling.append(d)
             case .orphanOnVolume: orphansVolume.append(d)
-            case .danglingB2FileId, .staleB2FileId: danglingB2.append(d)
+            case .danglingB2FileId: danglingB2.append(d)
+            case .staleB2FileId: staleB2.append(d)
             case .orphanInB2: orphansB2.append(d)
             case .missingFromVolume: missing.append(d)
             case .hashMismatch: hashMismatches.append(d)
@@ -378,6 +382,7 @@ struct ReconciliationView: View {
         if !dangling.isEmpty { groups.append(.init(title: "Missing from Volume", items: dangling)) }
         if !orphansVolume.isEmpty { groups.append(.init(title: "Untracked on Volume", items: orphansVolume)) }
         if !danglingB2.isEmpty { groups.append(.init(title: "Missing from B2", items: danglingB2)) }
+        if !staleB2.isEmpty { groups.append(.init(title: "Out-of-Date B2 File ID", items: staleB2)) }
         if !orphansB2.isEmpty { groups.append(.init(title: "Untracked in B2", items: orphansB2)) }
         if !missing.isEmpty { groups.append(.init(title: "Not Mirrored", items: missing)) }
         return groups

@@ -337,6 +337,24 @@ struct CatalogServiceMergeTests {
         var laterNoB2 = legacyA; laterNoB2.addedAt = t0.addingTimeInterval(120); laterNoB2.b2FileId = nil
         #expect(uploaded.reconciled(with: laterNoB2).b2FileId == "id-a")
         #expect(laterNoB2.reconciled(with: uploaded) == uploaded.reconciled(with: laterNoB2))
+
+        // But an id never moves without its encryption: an object encrypted with
+        // one nonce does not decrypt with another copy's fields.
+        var encryptedUpload = uploaded
+        encryptedUpload.encryptionAlgorithm = "AES-256-GCM"; encryptedUpload.encryptionKeyId = "k"
+        encryptedUpload.encryptionNonce = "nonce-a"
+        var laterOtherNonce = laterNoB2
+        laterOtherNonce.encryptionAlgorithm = "AES-256-GCM"; laterOtherNonce.encryptionKeyId = "k"
+        laterOtherNonce.encryptionNonce = "nonce-b"
+        let mixed = encryptedUpload.reconciled(with: laterOtherNonce)
+        #expect(mixed.b2FileId == nil && mixed.encryptionNonce == "nonce-b")
+        #expect(laterOtherNonce.reconciled(with: encryptedUpload) == mixed)
+        #expect(encryptedUpload.reconciled(with: laterNoB2).b2FileId == nil, "unencrypted later copy took an encrypted object's id")
+
+        // A dated copy (a re-import, a heal) is newer than an undated legacy one.
+        var dated = legacyA; dated.addedAt = t0
+        #expect(legacyB.reconciled(with: dated).b2FileId == "id-a")
+        #expect(dated.reconciled(with: legacyB) == legacyB.reconciled(with: dated))
     }
 
     /// `updated_at` is optional: omitted when nil (a catalog with no heals keeps
@@ -1421,7 +1439,7 @@ struct ReconciliationDiffTests {
     @Test func diffB2FlagsAStaleIdWhoseFileIsInB2UnderANewOne() async {
         let spec = TestFixtures.files[0]
         let snapshot = ImageSnapshot(sha256: spec.sha256, filename: spec.name, par2Filename: "", b2FileId: "b2-dead",
-                                     storageLocations: [], albumPath: spec.albumPath)
+                                     storageLocations: [], albumPath: spec.albumPath, sizeBytes: Int64(spec.size))
         let b2Files = [B2FileListing(fileId: "b2-live", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))]
 
         let result = ReconciliationService.diffB2(snapshots: [snapshot], b2Files: b2Files)
@@ -1440,6 +1458,25 @@ struct ReconciliationDiffTests {
         #expect(heals.first?.outcome.b2FileIdToRecord == "b2-live")
         if case .relinkedB2 = heals.first?.outcome {} else {
             Issue.record("Expected .relinkedB2, got \(String(describing: heals.first?.outcome))")
+        }
+    }
+
+    /// B2's listing shows only a name's latest version, so a file at the path
+    /// may be another upload. Relinked only when it is plainly the photo's: not
+    /// encrypted (another upload may use another nonce) and the same size.
+    /// Otherwise the path match counts as before.
+    @Test func diffB2RelinksOnlyAnUnencryptedFileOfTheRightSize() {
+        let spec = TestFixtures.files[0]
+        let listing = B2FileListing(fileId: "b2-live", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))
+        func snapshot(encrypted: Bool, size: Int64?) -> ImageSnapshot {
+            ImageSnapshot(sha256: spec.sha256, filename: spec.name, par2Filename: "", b2FileId: "b2-dead",
+                          storageLocations: [], albumPath: spec.albumPath, isEncrypted: encrypted, sizeBytes: size)
+        }
+        for s in [snapshot(encrypted: true, size: Int64(spec.size)), snapshot(encrypted: false, size: Int64(spec.size) + 1),
+                  snapshot(encrypted: false, size: nil)] {
+            let kinds = ReconciliationService.diffB2(snapshots: [s], b2Files: [listing]).map(\.kind)
+            #expect(!kinds.contains { if case .staleB2FileId = $0 { true } else { false } }, "\(kinds)")
+            #expect(!kinds.contains(.danglingB2FileId), "\(kinds)")
         }
     }
 

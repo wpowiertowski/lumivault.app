@@ -25,14 +25,11 @@ struct IntegritySheet: View {
     }
 
     /// Discrepancies the heal pass can act on: a file missing from a volume that
-    /// may still exist on a sibling volume or in B2, or a stale B2 fileId whose
-    /// file B2 still holds under its current id.
+    /// may still exist on a sibling volume or in B2.
     private var healableCount: Int {
         report?.discrepancies.filter {
-            switch $0.kind {
-            case .danglingLocation, .staleB2FileId: return true
-            default: return false
-            }
+            if case .danglingLocation = $0.kind { return true }
+            return false
         }.count ?? 0
     }
 

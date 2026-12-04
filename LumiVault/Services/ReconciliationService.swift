@@ -257,16 +257,21 @@ actor ReconciliationService {
                 // B2 stores decoded file names, so use the raw unencoded path
                 let expectedPath = "\(snapshot.albumPath)/\(snapshot.filename)"
                 if let current = b2ByName[expectedPath] {
-                    // The file is there under another id: the recorded one is stale
-                    // (it used to pass as fine, leaving B2 loads failing on the dead
-                    // id and the live file listed as untracked). It is the photo's
-                    // file, not an orphan.
-                    referencedB2Ids.insert(current.fileId)
-                    discrepancies.append(Discrepancy(
-                        sha256: snapshot.sha256,
-                        filename: snapshot.filename,
-                        kind: .staleB2FileId(currentFileId: current.fileId)
-                    ))
+                    // The path is there under another id. For an unencrypted photo
+                    // whose size matches, it is the photo's file and the recorded id
+                    // is stale (it used to pass as fine, leaving B2 loads failing on
+                    // the dead id and the live file listed as untracked). Anything
+                    // else stays as it was: the listing shows only a name's latest
+                    // version, so it may be another upload — and an encrypted one
+                    // may use another nonce than the one recorded.
+                    if !snapshot.isEncrypted, let size = snapshot.sizeBytes, current.contentLength == size {
+                        referencedB2Ids.insert(current.fileId)
+                        discrepancies.append(Discrepancy(
+                            sha256: snapshot.sha256,
+                            filename: snapshot.filename,
+                            kind: .staleB2FileId(currentFileId: current.fileId)
+                        ))
+                    }
                 } else {
                     discrepancies.append(Discrepancy(
                         sha256: snapshot.sha256,
@@ -464,7 +469,16 @@ actor ReconciliationService {
             progress.processedItems = 0
         }
 
-        let snapshotsByHash = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        // A stale B2 fileId is replaced by the live one for the rest of the pass, so
+        // a volume restored from B2 in it downloads the file that exists.
+        var liveB2Ids: [String: String] = [:]
+        for discrepancy in healable {
+            if case .staleB2FileId(let current) = discrepancy.kind { liveB2Ids[discrepancy.sha256] = current }
+        }
+        let snapshotsByHash = Dictionary(
+            snapshots.map { snapshot in (snapshot.sha256, liveB2Ids[snapshot.sha256].map(snapshot.with(b2FileId:)) ?? snapshot) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let volumeMap = Dictionary(uniqueKeysWithValues: volumes.map { ($0.volumeID, $0) })
         var results: [HealResult] = []
 

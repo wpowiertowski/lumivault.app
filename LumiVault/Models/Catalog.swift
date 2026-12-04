@@ -252,17 +252,27 @@ nonisolated extension CatalogImage {
     /// and pushed that back to every other Mac. Only copies of one version (or
     /// legacy entries with no dates) are reconciled field by field.
     ///
-    /// One exception: a newer copy with no `b2FileId` takes the older copy's.
-    /// Two Macs can import the same photo independently, and the later import
-    /// lacking an id (B2 off there) must not undo the other's upload. A copy with
-    /// a different id (a re-import, a heal) still replaces it. The one cost — a
-    /// re-import with B2 off keeps the deleted object's id — shows up as a
-    /// missing B2 file in reconciliation, whose heal re-uploads and stamps it.
+    /// A dated copy is newer than an undated (legacy) one: entries written before
+    /// `addedAt` was stamped would otherwise fall back to field by field against
+    /// a re-import or a heal, and the stale id could win again.
+    ///
+    /// One exception: a newer copy with no `b2FileId` takes the older copy's, when
+    /// both describe the same encrypted bytes (both unencrypted, or the same
+    /// nonce). Two Macs can import the same photo independently, and the later
+    /// import lacking an id (B2 off there) must not undo the other's upload. The
+    /// id names one object, encrypted one way, so it never moves without its
+    /// encryption fields: with different ones the newer copy stays whole, and B2
+    /// Sync or a heal uploads its bytes. A copy with a different id (a re-import,
+    /// a heal) still replaces it. The one cost — a re-import with B2 off keeps
+    /// the deleted object's id — shows up as a missing B2 file in reconciliation,
+    /// whose heal re-uploads and stamps it.
     func reconciled(with other: CatalogImage) -> CatalogImage {
-        if let mine = versionDate, let theirs = other.versionDate, mine != theirs {
-            var newer = mine > theirs ? self : other
-            let older = mine > theirs ? other : self
-            if newer.b2FileId == nil { newer.b2FileId = older.b2FileId }
+        let mine = versionDate, theirs = other.versionDate
+        if mine != theirs {
+            let selfIsNewer = (mine ?? .distantPast) > (theirs ?? .distantPast)
+            var newer = selfIsNewer ? self : other
+            let older = selfIsNewer ? other : self
+            if newer.b2FileId == nil, newer.encryptsLike(older) { newer.b2FileId = older.b2FileId }
             // Each date keeps its latest value: `addedAt` is what lets a re-import
             // outlive an older deletion tombstone, and the result stays dated as
             // the newer version.
@@ -318,6 +328,14 @@ nonisolated extension CatalogImage {
             durationSeconds: pick(durationSeconds, other.durationSeconds),
             updatedAt: pick(updatedAt, other.updatedAt)
         )
+    }
+
+    /// Same encryption — both unencrypted, or the same algorithm, key and nonce —
+    /// so a B2 object uploaded for one copy decrypts with the other's fields.
+    private func encryptsLike(_ other: CatalogImage) -> Bool {
+        encryptionAlgorithm == other.encryptionAlgorithm
+            && encryptionKeyId == other.encryptionKeyId
+            && encryptionNonce == other.encryptionNonce
     }
 
     private static func latest(_ a: Date?, _ b: Date?) -> Date? {
