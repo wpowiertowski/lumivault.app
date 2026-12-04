@@ -898,6 +898,78 @@ struct SyncCoordinatorTests {
         #expect(coordinator.isCatalogPaused)
     }
 
+    /// Albums left with no photos (deleting an album's last photo keeps its
+    /// record) are not written into a rebuilt catalog, and a library holding only
+    /// such albums is as empty as one holding nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func emptyAlbumsAreLeftOutOfARebuildAndDoNotCountAsContent() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)
+        let context = f.container.mainContext
+        context.insert(AlbumRecord(name: "Emptied", year: "2026", month: "07", day: "28"))
+        try context.save()
+        #expect(SyncCoordinator.catalogFromLibrary(context).years.isEmpty)
+
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        await #expect(throws: SyncCoordinator.NothingToRebuildError.self) {
+            try await finishes { try await coordinator.rebuildCatalogFromLibrary() }
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+    }
+
+    /// The way out when the catalog is missing and the library has nothing to
+    /// rebuild it from: start over as a first install would. Forgets the marker
+    /// and the sidecars left behind (both kept the catalog "expected"), leaves
+    /// the pause, writes no catalog — and a later relaunch is not paused again.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshEndsThePauseWhenTheLibraryIsEmpty() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)
+        try Data("stale".utf8).write(to: Catalog.checksumURL(for: f.catalogURL))
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogPaused)
+        #expect(coordinator.libraryIsEmpty)
+
+        #expect(try await finishes { try await coordinator.startFreshWithoutCatalog() })
+
+        #expect(!coordinator.isCatalogPaused)
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == nil)
+        #expect(!FileManager.default.fileExists(atPath: Catalog.checksumURL(for: f.catalogURL).path))
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+        let relaunched = f.makeCoordinator(catalogReady: false, catalogService: CatalogService())
+        try await finishes { await relaunched.loadCatalogAtLaunch() }
+        #expect(!relaunched.isCatalogPaused)
+    }
+
+    /// Starting fresh would throw away what the library still lists: refused
+    /// when it holds photos (rebuild instead), and when catalog.json is back.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshIsRefusedWithPhotosInTheLibraryOrTheCatalogBack() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let first = f.makeCoordinator(catalogReady: false)
+        try await finishes { await first.loadCatalogAtLaunch() }      // hydrates one photo
+        try removeCatalogFiles(at: f.catalogURL)
+        let relaunched = f.makeCoordinator(catalogReady: false, catalogService: CatalogService())
+        try await finishes { await relaunched.loadCatalogAtLaunch() }
+
+        await #expect(throws: SyncCoordinator.LibraryNotEmptyError.self) {
+            try await finishes { try await relaunched.startFreshWithoutCatalog() }
+        }
+        #expect(relaunched.isCatalogPaused)
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == f.catalogURL.path)
+
+        try f.seedCatalogOnDisk()                                       // back before a rebuild
+        await #expect(throws: SyncCoordinator.CatalogReturnedError.self) {
+            try await finishes { try await relaunched.rebuildCatalogFromLibrary() }
+        }
+    }
+
     /// A catalog that went missing mid-session is still loaded, deletion markers
     /// and all. The rebuild keeps the markers for what the library no longer
     /// holds, so a merge with another Mac's copy cannot bring back what this Mac
