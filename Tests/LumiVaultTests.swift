@@ -1090,6 +1090,26 @@ struct NearDuplicateClusteringTests {
         #expect(cancelled < full / 3, "cancelled scan took \(cancelled) of an uncancelled \(full)")
     }
 
+    /// Each member carries the album the scan found it in, so deleting it from
+    /// the results acts on that album's copy even if the photo is refiled while
+    /// the delete waits for the catalog.
+    @Test func clusteringCarriesEachMembersAlbumThrough() throws {
+        let container = try ModelContainer(
+            for: ImageRecord.self, AlbumRecord.self, VolumeRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let a = AlbumRecord(name: "A", year: "2026", month: "07", day: "28")
+        let b = AlbumRecord(name: "B", year: "2026", month: "07", day: "29")
+        container.mainContext.insert(a)
+        container.mainContext.insert(b)
+        try container.mainContext.save()
+
+        var first = item("x", [0x00]); first.albumID = a.persistentModelID
+        var second = item("y", [0x01]); second.albumID = b.persistentModelID
+        let group = try #require(NearDuplicateClustering.groups(from: [first, second], threshold: 10).first)
+        #expect(group.members.map(\.albumID) == [a.persistentModelID, b.persistentModelID])
+    }
+
     /// The scan now runs in a detached task; clustering must be callable there.
     @Test nonisolated func clusteringRunsOffTheMainActor() async {
         let items = [Data([0, 0, 0, 0, 0, 0, 0, 0]), Data([1, 0, 0, 0, 0, 0, 0, 0])].enumerated().map {

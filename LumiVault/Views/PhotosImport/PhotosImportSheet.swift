@@ -77,7 +77,7 @@ struct PhotosImportSheet: View {
             Group {
                 switch step {
                 case .pickAlbum:
-                    if syncCoordinator.isCatalogUnavailable {
+                    if syncCoordinator.isCatalogPaused {
                         // An unreadable catalog yields empty counts, which would show
                         // every album — archived ones too — as new, and the import
                         // would only be refused after starting.
@@ -124,7 +124,7 @@ struct PhotosImportSheet: View {
                         Button("Next") { goToSettings() }
                             .keyboardShortcut(.defaultAction)
                             .disabled(selectedAlbumIds.isEmpty || !catalogCountsLoaded
-                                      || syncCoordinator.isCatalogUnavailable)
+                                      || syncCoordinator.isCatalogPaused)
                             .accessibilityIdentifier("import.next")
                     }
 
@@ -666,7 +666,6 @@ struct PhotosImportSheet: View {
             // off the others until this import has saved. The push runs after the
             // session is released — it takes the session itself, and calling it
             // inside would deadlock.
-            // Pushed after the session ends — the push takes the session itself.
             var shouldPush = false
             do {
                 try await syncCoordinator.performCatalogImport(into: catalogService, onWait: {

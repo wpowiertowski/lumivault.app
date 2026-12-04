@@ -319,6 +319,11 @@ final class SyncCoordinator: @unchecked Sendable {
         for waiter in waiters.values { waiter.resume() }
     }
 
+    /// Catalog changes are paused: launch found catalog.json unreadable or
+    /// missing, or it has gone missing since (a disk ejected after launch).
+    /// Views that offer catalog changes check this up front.
+    var isCatalogPaused: Bool { isCatalogUnavailable || catalogIsMissing }
+
     /// catalog.json is absent, but something says it should exist: its checksum
     /// sidecar is still there, or the folder it lives in is gone (the catalog is
     /// on an external disk that is not mounted). Distinguishes "unreachable" from
@@ -473,15 +478,6 @@ final class SyncCoordinator: @unchecked Sendable {
         try? await catalogService.load(from: catalogURL)
     }
 
-    /// Throws `CatalogUnavailableError` when catalog changes are paused (after
-    /// waiting for launch). Destructive flows call this *before* deleting files
-    /// or re-uploading them: the catalog update afterwards would be refused, and
-    /// a later restore would bring back entries pointing at files that are gone.
-    func ensureCatalogWritable() async throws {
-        await waitUntilCatalogReady()
-        if isCatalogUnavailable || catalogIsMissing { throw CatalogUnavailableError() }
-    }
-
     /// Hand the launch notice to the first window that asks for it.
     func takeCatalogNotice() -> CatalogNotice? {
         defer { pendingCatalogNotice = nil }
@@ -579,6 +575,11 @@ final class SyncCoordinator: @unchecked Sendable {
                         let merged = await catalogService.currentCatalog()
                         hydrateSwiftData(from: merged)
                     }
+                    // Status while still holding the session: set after releasing it,
+                    // it overwrote whatever the next sync (already running, or
+                    // failed) had set.
+                    syncStatus = .synced
+                    lastSyncedAt = .now
                     synced = true
                 } catch {
                     syncStatus = .error
@@ -591,8 +592,6 @@ final class SyncCoordinator: @unchecked Sendable {
 
         if synced {
             await syncSettings()
-            syncStatus = .synced
-            lastSyncedAt = .now
         }
         if syncRequestedDuringRun {
             syncRequestedDuringRun = false
@@ -605,7 +604,7 @@ final class SyncCoordinator: @unchecked Sendable {
     ///
     /// - Parameter reloadFromDisk: When `true` (default), reloads the catalog from disk before
     ///   distributing. Set to `false` when the in-memory catalog was already updated directly
-    ///   (e.g. after deletion via `removeAlbumFromCatalog`), so the reload does not risk
+    ///   (e.g. after a delete's `performCatalogEdit`), so the reload does not risk
     ///   restoring stale data if the prior save failed silently.
     ///
     /// Takes the catalog session for the reload, the snapshot and the iCloud
@@ -686,7 +685,9 @@ final class SyncCoordinator: @unchecked Sendable {
             try await catalogService.replace(with: catalog, savingTo: catalogURL)
             isCatalogUnavailable = false
             catalogIntegrity = .valid
-            if pendingCatalogNotice == .unavailable { pendingCatalogNotice = nil }
+            // Any launch notice is about the catalog just replaced — a window opened
+            // later must not warn about it.
+            pendingCatalogNotice = nil
             if lastError == Self.catalogUnavailableMessage { lastError = nil }
 
             // Rebuild SwiftData from the restored catalog so @Query-backed views populate.
@@ -1053,33 +1054,6 @@ final class SyncCoordinator: @unchecked Sendable {
         // picker would show every album — archived ones included — as new.
         await waitUntilCatalogReady()
         return await catalogService.albumImageCounts()
-    }
-
-    // MARK: - Catalog Mutation (for deletion flows)
-
-    /// Remove an album from the catalog and save.
-    func removeAlbumFromCatalog(name: String, year: String, month: String, day: String) async {
-        guard await mayWriteCatalog() else { return }
-        _ = try? await performCatalogEdit { editor in
-            await editor.removeAlbum(name: name, year: year, month: month, day: day)
-        }
-    }
-
-    /// Remove a single image from a catalog album and save.
-    func removeImageFromCatalog(sha256: String, albumName: String, year: String, month: String, day: String) async {
-        guard await mayWriteCatalog() else { return }
-        _ = try? await performCatalogEdit { editor in
-            await editor.removeImage(sha256: sha256, albumName: albumName, year: year, month: month, day: day)
-        }
-    }
-
-    /// Update an image's B2 fileId in the catalog and save. Used after the integrity
-    /// heal pass re-uploads a file that had gone missing from B2.
-    func updateImageB2FileId(sha256: String, b2FileId: String) async {
-        guard await mayWriteCatalog() else { return }
-        _ = try? await performCatalogEdit { editor in
-            await editor.updateImageB2FileId(sha256: sha256, b2FileId: b2FileId)
-        }
     }
 
     /// Sync the settings document (import defaults, B2/encryption config, volume

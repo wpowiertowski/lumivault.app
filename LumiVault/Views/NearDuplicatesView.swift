@@ -29,6 +29,8 @@ struct NearDuplicatesView: View {
         let groupID: NearDuplicateGroup.ID
         let sha256: String
         let filename: String
+        /// The album the scan showed this photo in — the copy the user chose to delete.
+        let albumID: PersistentIdentifier?
     }
 
     var body: some View {
@@ -112,7 +114,8 @@ struct NearDuplicatesView: View {
                                 pendingDelete = PendingDelete(
                                     groupID: group.id,
                                     sha256: member.sha256,
-                                    filename: member.filename
+                                    filename: member.filename,
+                                    albumID: member.albumID
                                 )
                                 showingDeleteConfirmation = true
                             },
@@ -167,6 +170,7 @@ struct NearDuplicatesView: View {
         self.deletionProgress = progress
         showingDeletionProgress = true
         let groupID = pending.groupID
+        let albumID = pending.albumID
 
         Task {
             // One catalog session from the first file deleted to the records removed;
@@ -178,7 +182,13 @@ struct NearDuplicatesView: View {
                 outcome = try await syncCoordinator.performCatalogEdit(onWait: {
                     progress.phase = .waitingForCatalog
                 }) { editor in
-                    guard image.isLive, let album = image.primaryAlbum else { return nil }
+                    // The album the scan showed, not whatever is primary now: while
+                    // this waited the photo may have been refiled, and deleting the
+                    // other album's copy is not what the user asked for.
+                    guard image.isLive,
+                          let album = image.albums.first(where: { $0.persistentModelID == albumID }) else {
+                        return nil
+                    }
                     let sha256 = image.sha256
                     let input = DeletionService.ImageDeletionInput(
                         sha256: sha256,
@@ -221,7 +231,7 @@ struct NearDuplicatesView: View {
                 return
             }
             guard let outcome else {
-                progress.errors = ["The photo was already removed."]
+                progress.errors = ["The photo is no longer in the album the scan showed, so nothing was deleted. Scan again to see where it is now."]
                 progress.phase = .refused
                 pendingDelete = nil
                 return
@@ -254,7 +264,8 @@ struct NearDuplicatesView: View {
                 filename: image.filename,
                 sizeBytes: image.sizeBytes,
                 albumName: image.primaryAlbum?.name ?? "Unknown",
-                hash: hash
+                hash: hash,
+                albumID: image.primaryAlbum?.persistentModelID
             )
         }
     }
@@ -271,6 +282,8 @@ nonisolated enum NearDuplicateClustering {
         let sizeBytes: Int64
         let albumName: String
         let hash: Data
+        /// The album named by `albumName`, so a delete acts on that copy.
+        var albumID: PersistentIdentifier? = nil
     }
 
     static func groups(from items: [Item], threshold: Int) -> [NearDuplicateGroup] {
@@ -308,7 +321,8 @@ nonisolated enum NearDuplicateClustering {
                     filename: anchor.filename,
                     sizeBytes: anchor.sizeBytes,
                     albumName: anchor.albumName,
-                    distanceToFirst: 0
+                    distanceToFirst: 0,
+                    albumID: anchor.albumID
                 )
             ]
 
@@ -328,7 +342,8 @@ nonisolated enum NearDuplicateClustering {
                         filename: candidate.filename,
                         sizeBytes: candidate.sizeBytes,
                         albumName: candidate.albumName,
-                        distanceToFirst: distance(i, j)
+                        distanceToFirst: distance(i, j),
+                        albumID: candidate.albumID
                     ))
                     memberIndices.append(j)
                     grouped.insert(candidate.sha256)
@@ -359,6 +374,7 @@ nonisolated struct NearDuplicateGroup: Identifiable, Sendable {
         let sizeBytes: Int64
         let albumName: String
         let distanceToFirst: Int
+        var albumID: PersistentIdentifier? = nil
     }
 }
 

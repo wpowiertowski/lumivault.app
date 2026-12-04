@@ -190,8 +190,11 @@ struct IntegritySheet: View {
 
     // MARK: - Verification
 
+    /// Snapshots of the images still in the store. A record deleted since the sheet
+    /// opened (e.g. a peer's deletion applied by a sync) is skipped: it must not be
+    /// healed back, and reading a deleted model traps.
     private func makeSnapshots() -> [ImageSnapshot] {
-        images.map { image in
+        images.filter(\.isLive).map { image in
             ImageSnapshot(
                 sha256: image.sha256,
                 filename: image.filename,
@@ -253,7 +256,6 @@ struct IntegritySheet: View {
         isHealing = true
         defer { isHealing = false }
 
-        let snapshots = makeSnapshots()
         let volumeSnapshots = resolveVolumeSnapshots()
         // Include the local library as a first-class heal target/source.
         let allTargets = [StorageResolver.librarySnapshot()] + volumeSnapshots
@@ -267,8 +269,13 @@ struct IntegritySheet: View {
             heals = try await syncCoordinator.performCatalogEdit(onWait: {
                 progress.phase = .waitingForCatalog
             }) { editor in
+                // Re-read inside the session: the report dates from before the wait,
+                // and a sync that ran first may have deleted photos it lists —
+                // healing those would re-upload deleted files as orphans.
+                let snapshots = makeSnapshots()
+                let liveSHAs = Set(snapshots.map(\.sha256))
                 let heals = await reconciliationService.healReplicas(
-                    discrepancies: report.discrepancies,
+                    discrepancies: report.discrepancies.filter { liveSHAs.contains($0.sha256) },
                     snapshots: snapshots,
                     volumes: allTargets,
                     b2Credentials: b2Creds,
@@ -278,7 +285,7 @@ struct IntegritySheet: View {
                 // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
                 for heal in heals {
                     guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
-                    if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
+                    if let record = images.first(where: { $0.isLive && $0.sha256 == heal.sha256 }) {
                         record.b2FileId = newFileId
                     }
                     await editor.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
@@ -290,6 +297,7 @@ struct IntegritySheet: View {
             for vs in volumeSnapshots {
                 vs.mountURL.stopAccessingSecurityScopedResource()
             }
+            progress.phase = .complete
             healPausedMessage = error.localizedDescription
             return
         }

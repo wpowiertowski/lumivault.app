@@ -307,9 +307,14 @@ struct ReconciliationView: View {
                     heals = try await syncCoordinator.performCatalogEdit(onWait: {
                         progress.phase = .waitingForCatalog
                     }) { editor in
+                        // Re-read inside the session: the scan dates from before the
+                        // wait, and a sync that ran first may have deleted photos it
+                        // lists — healing those would re-upload deleted files.
+                        let liveSnapshots = rebuildSnapshots()
+                        let liveSHAs = Set(liveSnapshots.map(\.sha256))
                         let heals = await reconciliationService.healReplicas(
-                            discrepancies: result.discrepancies,
-                            snapshots: snapshots,
+                            discrepancies: result.discrepancies.filter { liveSHAs.contains($0.sha256) },
+                            snapshots: liveSnapshots,
                             volumes: allTargets,
                             b2Credentials: b2Creds,
                             progress: progress
@@ -318,6 +323,7 @@ struct ReconciliationView: View {
                         return heals
                     }
                 } catch {
+                    progress.phase = .complete
                     healPausedMessage = "Missing replicas were not healed. " + error.localizedDescription
                 }
                 self.healResults = heals

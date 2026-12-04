@@ -146,7 +146,9 @@ struct SyncCoordinatorTests {
         let coordinator = f.makeCoordinator(catalogReady: false)
 
         // Nothing has called setup() or loadCatalogAtLaunch().
-        try await finishes { await coordinator.removeAlbumFromCatalog(name: "Beach", year: "2026", month: "07", day: "28") }
+        try await finishes {
+            try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Beach", year: "2026", month: "07", day: "28") }
+        }
 
         #expect(coordinator.isCatalogReady)
         // Trip survived; the delete still happened (as a tombstone for Beach).
@@ -257,12 +259,16 @@ struct SyncCoordinatorTests {
         let untouched = try Data(contentsOf: f.catalogURL)
         let coordinator = f.makeCoordinator(catalogReady: false)
 
-        try await finishes {
-            await coordinator.removeAlbumFromCatalog(name: "Trip", year: "2026", month: "07", day: "28")
-            await coordinator.removeImageFromCatalog(sha256: "aa11", albumName: "Trip", year: "2026", month: "07", day: "28")
-            await coordinator.updateImageB2FileId(sha256: "aa11", b2FileId: "b2")
-            await coordinator.pushAfterLocalChange(reloadFromDisk: false)
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes {
+                try await coordinator.performCatalogEdit { editor in
+                    await editor.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
+                    await editor.removeImage(sha256: "aa11", albumName: "Trip", year: "2026", month: "07", day: "28")
+                    await editor.updateImageB2FileId(sha256: "aa11", b2FileId: "b2")
+                }
+            }
         }
+        try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
 
         #expect(coordinator.isCatalogUnavailable)
         #expect(coordinator.lastError == SyncCoordinator.catalogUnavailableMessage)
@@ -365,7 +371,9 @@ struct SyncCoordinatorTests {
         for round in 0..<40 {
             let restore = Task { _ = try? await coordinator.restoreCatalog(from: .file(backup)) }
             let delete = Task {
-                await coordinator.removeAlbumFromCatalog(name: "Gone\(round)", year: "2026", month: "07", day: "28")
+                _ = try? await coordinator.performCatalogEdit {
+                    await $0.removeAlbum(name: "Gone\(round)", year: "2026", month: "07", day: "28")
+                }
             }
             try await finishes {
                 await restore.value
@@ -452,16 +460,22 @@ struct SyncCoordinatorTests {
             return
         }
         #expect(!coordinator.isCatalogUnavailable)
-        try await finishes { try await coordinator.ensureCatalogWritable() }
+        try await finishes { try await coordinator.performCatalogEdit { _ in } }
+
+        // Restored (e.g. from Settings, before any main window took the notice):
+        // a window opened afterwards must not warn about the replaced catalog.
+        let backup = try writeBackup(f)
+        _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        #expect(coordinator.pendingCatalogNotice == nil)
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func destructiveFlowsCanAskWhetherCatalogChangesArePaused() async throws {
+    func catalogEditsRunWhenHealthyAndAreRefusedWhilePaused() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.seedCatalogOnDisk(album: "Trip")
         let healthy = f.makeCoordinator(catalogReady: false)
-        try await finishes { try await healthy.ensureCatalogWritable() }
+        try await finishes { try await healthy.performCatalogEdit { _ in } }
 
         let g = try Fixture()
         defer { g.cleanup() }
@@ -469,7 +483,7 @@ struct SyncCoordinatorTests {
         try breakCatalogBeyondRepair(g)
         let paused = g.makeCoordinator(catalogReady: false)
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
-            try await finishes { try await paused.ensureCatalogWritable() }
+            try await finishes { try await paused.performCatalogEdit { _ in } }
         }
     }
 
@@ -491,10 +505,12 @@ struct SyncCoordinatorTests {
         #expect(coordinator.isCatalogUnavailable)
         #expect(coordinator.pendingCatalogNotice == .unavailable)
 
-        try await finishes {
-            await coordinator.removeAlbumFromCatalog(name: "Trip", year: "2026", month: "07", day: "28")
-            await coordinator.pushAfterLocalChange(reloadFromDisk: false)
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes {
+                try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
+            }
         }
+        try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
         #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path), "an empty catalog was saved")
         #expect(!FileManager.default.fileExists(atPath: f.volumeURL.appendingPathComponent("catalog.json").path))
     }
@@ -583,19 +599,26 @@ struct SyncCoordinatorTests {
         let coordinator = f.makeCoordinator(catalogReady: false)
         try await finishes { await coordinator.loadCatalogAtLaunch() }
         #expect(!coordinator.isCatalogUnavailable)
+        #expect(!coordinator.isCatalogPaused)
 
         try FileManager.default.removeItem(at: f.catalogURL)   // "ejected"; sidecars stay
+        // Launch set nothing, but views that offer catalog changes (the Photos
+        // picker) must still see that changes are paused.
+        #expect(!coordinator.isCatalogUnavailable)
+        #expect(coordinator.isCatalogPaused)
 
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
-            try await finishes { try await coordinator.ensureCatalogWritable() }
+            try await finishes { try await coordinator.performCatalogEdit { _ in } }
         }
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
             try await finishes { try await coordinator.loadCatalogForImport(into: CatalogService()) }
         }
-        try await finishes {
-            await coordinator.removeAlbumFromCatalog(name: "Trip", year: "2026", month: "07", day: "28")
-            await coordinator.pushAfterLocalChange(reloadFromDisk: false)
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes {
+                try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
+            }
         }
+        try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
         #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
         #expect(!FileManager.default.fileExists(atPath: f.volumeURL.appendingPathComponent("catalog.json").path))
     }
@@ -637,7 +660,7 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.loadCatalogAtLaunch() }
         #expect(!coordinator.isCatalogUnavailable)
         #expect(coordinator.pendingCatalogNotice == nil)
-        try await finishes { try await coordinator.ensureCatalogWritable() }
+        try await finishes { try await coordinator.performCatalogEdit { _ in } }
     }
 
     // MARK: - Restore out of the paused state
@@ -867,12 +890,12 @@ struct SyncCoordinatorTests {
         let paused = startPausedImport(coordinator)
         for await _ in paused.loaded { break }
         let delete = Task { @MainActor in
-            await coordinator.removeAlbumFromCatalog(name: "Old", year: "2026", month: "07", day: "28")
+            try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28") }
         }
         try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         paused.proceed.yield()
         try await finishes { try await paused.task.value }
-        try await finishes { await delete.value }
+        try await finishes { try await delete.value }
 
         #expect(try albums(at: f.catalogURL) == ["Trip", "New"])
     }
@@ -1180,7 +1203,7 @@ struct SyncCoordinatorTests {
 
         let coordinator = f.makeCoordinator()
         try await f.catalogService.load(from: f.catalogURL)
-        await coordinator.removeAlbumFromCatalog(name: "Trip", year: "2026", month: "07", day: "28")
+        try await coordinator.performCatalogEdit { await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28") }
 
         // Persisted, not just mutated in memory.
         let onDisk = try Catalog.load(from: f.catalogURL)
@@ -1194,7 +1217,7 @@ struct SyncCoordinatorTests {
 
         let coordinator = f.makeCoordinator()
         try await f.catalogService.load(from: f.catalogURL)
-        await coordinator.updateImageB2FileId(sha256: "aa11", b2FileId: "4_zabc123")
+        try await coordinator.performCatalogEdit { await $0.updateImageB2FileId(sha256: "aa11", b2FileId: "4_zabc123") }
 
         let image = try Catalog.load(from: f.catalogURL)
             .years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first

@@ -142,12 +142,13 @@ final class PhotosImportProgress: @unchecked Sendable {
         completedAlbumFiles += totalFiles
     }
 
-    /// Text for the main import pipeline label.
-    /// Multiple parallel stages running → "Processing items";
-    /// exactly one → that stage's description; none → the current phase rawValue.
     /// Waiting for another import, sync or restore to release the catalog.
     var waitingForCatalog = false
 
+    /// Text for the main import pipeline label.
+    /// Waiting for the catalog → says so; multiple parallel stages running →
+    /// "Processing items"; exactly one → that stage's description; none → the
+    /// current phase rawValue.
     var displayLabel: String {
         if waitingForCatalog { return "Waiting for other catalog work to finish" }
         if activeStages.count > 1 { return "Processing items" }

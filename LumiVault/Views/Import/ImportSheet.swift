@@ -285,8 +285,10 @@ struct ImportSheet: View {
                         progress: progress
                     )
                 }
-                // After the session: the push takes it itself.
-                await syncCoordinator.pushAfterLocalChange()
+                // After the session: the push takes it itself. In its own task, so
+                // a Cancel pressed while it waits does not drop the distribution of
+                // what was already imported.
+                await Task { await syncCoordinator.pushAfterLocalChange() }.value
             } catch is CancellationError {
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")

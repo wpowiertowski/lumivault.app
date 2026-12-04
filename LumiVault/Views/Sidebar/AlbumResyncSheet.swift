@@ -325,10 +325,18 @@ struct AlbumResyncSheet: View {
             // in-memory catalog is a *separate* instance and is now stale (still
             // holds the removed images), so pushing without reloading would
             // re-upload them to iCloud/volumes/B2 and resurrect the deletions.
-            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: true)
+            //
+            // In its own task: a cancelled resync's task is cancelled too, and the
+            // push would give up waiting for the session — leaving iCloud, volumes
+            // and B2 listing files the resync already removed.
+            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: true) }.value
             photosMonitor.resume()
-            photosMonitor.clearDelta(for: resolvedAlbum)
-            await photosMonitor.recheck(album: resolvedAlbum)
+            // The album may be gone (a peer's deletion applied while this waited —
+            // AlbumRemovedError); its delta and recheck then read a deleted model.
+            if resolvedAlbum.isLive {
+                photosMonitor.clearDelta(for: resolvedAlbum)
+                await photosMonitor.recheck(album: resolvedAlbum)
+            }
 
             isResyncing = false
             didComplete = true
