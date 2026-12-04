@@ -1090,6 +1090,26 @@ struct NearDuplicateClusteringTests {
         #expect(cancelled < full / 3, "cancelled scan took \(cancelled) of an uncancelled \(full)")
     }
 
+    /// Each member carries the album the scan found it in, so deleting it from
+    /// the results acts on that album's copy even if the photo is refiled while
+    /// the delete waits for the catalog.
+    @Test func clusteringCarriesEachMembersAlbumThrough() throws {
+        let container = try ModelContainer(
+            for: ImageRecord.self, AlbumRecord.self, VolumeRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let a = AlbumRecord(name: "A", year: "2026", month: "07", day: "28")
+        let b = AlbumRecord(name: "B", year: "2026", month: "07", day: "29")
+        container.mainContext.insert(a)
+        container.mainContext.insert(b)
+        try container.mainContext.save()
+
+        var first = item("x", [0x00]); first.albumID = a.persistentModelID
+        var second = item("y", [0x01]); second.albumID = b.persistentModelID
+        let group = try #require(NearDuplicateClustering.groups(from: [first, second], threshold: 10).first)
+        #expect(group.members.map(\.albumID) == [a.persistentModelID, b.persistentModelID])
+    }
+
     /// The scan now runs in a detached task; clustering must be callable there.
     @Test nonisolated func clusteringRunsOffTheMainActor() async {
         let items = [Data([0, 0, 0, 0, 0, 0, 0, 0]), Data([1, 0, 0, 0, 0, 0, 0, 0])].enumerated().map {
@@ -3806,6 +3826,72 @@ struct HydrationTests {
         #expect(a.albums.map(\.name) == ["Old Trip"])
         #expect(known.mediaType == .video)
         #expect(known.durationSeconds == 9)
+    }
+}
+
+// MARK: - Main-thread work moved off the main actor (Tier 2)
+
+@Suite
+@MainActor
+struct OffMainCatalogWorkTests {
+
+    private func makeScratchDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-offmain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// `CatalogService.load` now decodes on its own executor instead of hopping to
+    /// the main actor. The result must be exactly what `Catalog.load` produces,
+    /// including for a catalog in the pre-tombstone, pre-video shape.
+    @Test func catalogServiceLoadMatchesDirectDecodeForCurrentAndLegacyCatalogs() async throws {
+        let dir = try makeScratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let current = TestFixtures.catalog()
+        let currentURL = dir.appendingPathComponent("current.json")
+        try current.save(to: currentURL)
+
+        let legacyURL = dir.appendingPathComponent("legacy.json")
+        try Data("""
+        { "version": 1, "last_updated": "2024-05-06T07:08:09Z",
+          "years": { "2024": { "months": { "05": { "days": { "06": { "albums": {
+            "Legacy": { "added_at": "2024-05-06T07:08:09Z", "images": [
+              { "filename": "x.heic", "sha256": "x1", "size_bytes": 3, "par2_filename": "x.heic.par2" }
+            ] } } } } } } } } }
+        """.utf8).write(to: legacyURL)
+
+        for url in [currentURL, legacyURL] {
+            let service = CatalogService()
+            try await service.load(from: url)
+            let loaded = await service.currentCatalog()
+            #expect(loaded == (try Catalog.load(from: url)))
+        }
+        let legacy = try Catalog.load(from: legacyURL)
+        #expect(legacy.deletions == nil)
+        #expect(legacy.years["2024"]?.months["05"]?.days["06"]?.albums["Legacy"]?.images.first?.mediaType == nil)
+    }
+
+    /// The launch integrity check runs off the main actor now; it must still
+    /// detect, repair (via the catalog's own PAR2 sidecar) and report.
+    @Test func launchIntegrityCheckStillValidatesAndRepairsOffMain() async throws {
+        let dir = try makeScratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        try TestFixtures.catalog().save(to: url)
+        let pristine = try Data(contentsOf: url)
+
+        #expect(await SyncCoordinator.verifyCatalogIntegrity(at: url) == .valid)
+
+        var damaged = pristine
+        damaged[damaged.count / 2] ^= 0xFF
+        try damaged.write(to: url)
+        #expect(await SyncCoordinator.verifyCatalogIntegrity(at: url) == .repaired)
+        #expect(try Data(contentsOf: url) == pristine)
+
+        try FileManager.default.removeItem(at: Catalog.checksumURL(for: url))
+        #expect(await SyncCoordinator.verifyCatalogIntegrity(at: url) == .checksumMissing)
     }
 }
 

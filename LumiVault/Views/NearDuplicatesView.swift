@@ -29,6 +29,8 @@ struct NearDuplicatesView: View {
         let groupID: NearDuplicateGroup.ID
         let sha256: String
         let filename: String
+        /// The album the scan showed this photo in — the copy the user chose to delete.
+        let albumID: PersistentIdentifier?
     }
 
     var body: some View {
@@ -112,7 +114,8 @@ struct NearDuplicatesView: View {
                                 pendingDelete = PendingDelete(
                                     groupID: group.id,
                                     sha256: member.sha256,
-                                    filename: member.filename
+                                    filename: member.filename,
+                                    albumID: member.albumID
                                 )
                                 showingDeleteConfirmation = true
                             },
@@ -158,8 +161,7 @@ struct NearDuplicatesView: View {
 
     private func deleteImage() {
         guard let pending = pendingDelete,
-              let image = allImages.first(where: { $0.sha256 == pending.sha256 }),
-              let album = image.primaryAlbum else {
+              let image = allImages.first(where: { $0.sha256 == pending.sha256 }) else {
             pendingDelete = nil
             return
         }
@@ -167,78 +169,103 @@ struct NearDuplicatesView: View {
         let progress = DeletionProgress()
         self.deletionProgress = progress
         showingDeletionProgress = true
-
-        let input = DeletionService.ImageDeletionInput(
-            sha256: image.sha256,
-            filename: image.filename,
-            par2Filename: image.par2Filename,
-            b2FileId: image.b2FileId,
-            storageLocations: image.storageLocations,
-            albumPath: "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
-        )
-
-        let albumName = album.name
-        let year = album.year
-        let month = album.month
-        let day = album.day
-        let sha256 = image.sha256
         let groupID = pending.groupID
+        let albumID = pending.albumID
 
-        let b2Credentials = B2Credentials.load()
+        let deletion = Task {
+            // One catalog session from the first file deleted to the records removed;
+            // waits (the sheet says so) and refuses, before anything is deleted, while
+            // catalog changes are paused. The album and inputs are read inside it:
+            // while it waited the photo may have been removed or refiled.
+            let outcome: (result: DeletionService.DeletionResult, sha256: String, recordDeleted: Bool)?
+            do {
+                outcome = try await syncCoordinator.performCatalogEdit(onWait: {
+                    progress.phase = .waitingForCatalog
+                }) { editor in
+                    // Cancelled while waiting (the sheet's Cancel): nothing touched yet.
+                    try Task.checkCancellation()
+                    // Started: no more Cancel — from here the delete runs to the end.
+                    progress.cancelWaiting = nil
+                    progress.phase = .removingFromVolumes
+                    // The album the scan showed, not whatever is primary now: while
+                    // this waited the photo may have been refiled, and deleting the
+                    // other album's copy is not what the user asked for.
+                    guard image.isLive,
+                          let album = image.albums.first(where: { $0.persistentModelID == albumID }) else {
+                        return nil
+                    }
+                    let sha256 = image.sha256
+                    let input = DeletionService.ImageDeletionInput(
+                        sha256: sha256,
+                        filename: image.filename,
+                        par2Filename: image.par2Filename,
+                        b2FileId: image.b2FileId,
+                        storageLocations: image.storageLocations,
+                        albumPath: "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
+                    )
+                    let mountedVolumes = PhotoGridView.accessMountedVolumes(volumes)
+                    let result = await Task { await DeletionService().deleteImageFiles(
+                        images: [input],
+                        mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
+                        b2Credentials: B2Credentials.load(),
+                        progress: progress,
+                        entireAlbum: false
+                    ) }.value  // runs to completion once started
+                    for (_, url) in mountedVolumes {
+                        url.stopAccessingSecurityScopedResource()
+                    }
 
-        var mountedVolumes: [(volumeID: String, mountURL: URL)] = []
-        for vol in volumes {
-            if let url = try? BookmarkResolver.resolveAndAccess(vol.bookmarkData) {
-                mountedVolumes.append((vol.volumeID, url))
+                    progress.phase = .updatingCatalog
+                    await editor.removeImage(sha256: sha256, albumName: album.name,
+                                             year: album.year, month: album.month, day: album.day)
+
+                    // Only `primaryAlbum`'s copy was deleted — catalog entry and files — so
+                    // an image filed under other albums has to survive here, along with the
+                    // sha-keyed thumbnail those albums render from. Deleting the record
+                    // outright meant the next hydration re-created it from the catalog
+                    // entries that are still there, thumbnail-less and with no storage
+                    // locations: the "deleted" near-duplicate came back looking broken.
+                    let recordDeleted = image.removeFromAlbum(album, context: modelContext)
+                    try? modelContext.save()
+                    return (result, sha256, recordDeleted)
+                }
+            } catch {
+                progress.errors = [error is CancellationError
+                    ? "Cancelled while waiting for other catalog work — nothing was deleted."
+                    : error.localizedDescription]
+                progress.phase = .refused
+                pendingDelete = nil
+                return
             }
-        }
-
-        Task {
-            let service = DeletionService()
-            let result = await service.deleteImageFiles(
-                images: [input],
-                mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
-                b2Credentials: b2Credentials,
-                progress: progress,
-                entireAlbum: false
-            )
-
-            for (_, url) in mountedVolumes {
-                url.stopAccessingSecurityScopedResource()
+            guard let outcome else {
+                progress.errors = [albumID == nil
+                    ? "The photo is not filed in any album, so there is no album copy to delete."
+                    : "The photo is no longer in the album the scan showed, so nothing was deleted. Scan again to see where it is now."]
+                progress.phase = .refused
+                pendingDelete = nil
+                return
             }
 
-            await MainActor.run { progress.phase = .updatingCatalog }
-            await syncCoordinator.removeImageFromCatalog(sha256: sha256, albumName: albumName, year: year, month: month, day: day)
-
-            // Only `primaryAlbum`'s copy was deleted — catalog entry and files — so
-            // an image filed under other albums has to survive here, along with the
-            // sha-keyed thumbnail those albums render from. Deleting the record
-            // outright meant the next hydration re-created it from the catalog
-            // entries that are still there, thumbnail-less and with no storage
-            // locations: the "deleted" near-duplicate came back looking broken.
-            let recordDeleted = image.removeFromAlbum(album, context: modelContext)
-            try? modelContext.save()
-
-            if recordDeleted {
-                await thumbnailService.removeThumbnails(for: sha256)
+            if outcome.recordDeleted {
+                await thumbnailService.removeThumbnails(for: outcome.sha256)
             }
 
             if let idx = groups.firstIndex(where: { $0.id == groupID }) {
-                groups[idx].members.removeAll { $0.sha256 == sha256 }
+                groups[idx].members.removeAll { $0.sha256 == outcome.sha256 }
                 if groups[idx].members.count < 2 {
                     groups.remove(at: idx)
                 }
             }
 
-            await MainActor.run {
-                progress.phase = .complete
-                progress.errors = result.errors
-            }
-
+            progress.phase = .complete
+            progress.errors = outcome.result.errors
             pendingDelete = nil
 
-            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
+            // In its own task: a Cancel that arrived as the delete started must
+            // not drop distributing what was deleted.
+            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
+        progress.cancelWaiting = { deletion.cancel() }
     }
 
     private func clusteringItems(_ images: [ImageRecord]) -> [NearDuplicateClustering.Item] {
@@ -249,7 +276,8 @@ struct NearDuplicatesView: View {
                 filename: image.filename,
                 sizeBytes: image.sizeBytes,
                 albumName: image.primaryAlbum?.name ?? "Unknown",
-                hash: hash
+                hash: hash,
+                albumID: image.primaryAlbum?.persistentModelID
             )
         }
     }
@@ -266,6 +294,8 @@ nonisolated enum NearDuplicateClustering {
         let sizeBytes: Int64
         let albumName: String
         let hash: Data
+        /// The album named by `albumName`, so a delete acts on that copy.
+        var albumID: PersistentIdentifier? = nil
     }
 
     static func groups(from items: [Item], threshold: Int) -> [NearDuplicateGroup] {
@@ -303,7 +333,8 @@ nonisolated enum NearDuplicateClustering {
                     filename: anchor.filename,
                     sizeBytes: anchor.sizeBytes,
                     albumName: anchor.albumName,
-                    distanceToFirst: 0
+                    distanceToFirst: 0,
+                    albumID: anchor.albumID
                 )
             ]
 
@@ -323,7 +354,8 @@ nonisolated enum NearDuplicateClustering {
                         filename: candidate.filename,
                         sizeBytes: candidate.sizeBytes,
                         albumName: candidate.albumName,
-                        distanceToFirst: distance(i, j)
+                        distanceToFirst: distance(i, j),
+                        albumID: candidate.albumID
                     ))
                     memberIndices.append(j)
                     grouped.insert(candidate.sha256)
@@ -354,6 +386,7 @@ nonisolated struct NearDuplicateGroup: Identifiable, Sendable {
         let sizeBytes: Int64
         let albumName: String
         let distanceToFirst: Int
+        var albumID: PersistentIdentifier? = nil
     }
 }
 

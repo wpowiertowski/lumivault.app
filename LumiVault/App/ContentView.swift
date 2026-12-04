@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var showingPhotosImport = false
     @State private var showingNearDuplicates = false
     @State private var showingIntegrityAlert = false
+    @State private var showingCatalogPausedAlert = false
     @State private var showingRepairNotice = false
     @State private var showingVolumes = false
     /// Recovery from an unopenable store is automatic but not invisible: the
@@ -95,15 +96,34 @@ struct ContentView: View {
             .onChange(of: selectedAlbum) {
                 selectedImage = nil
             }
-            .onChange(of: syncCoordinator.catalogIntegrity) {
-                switch syncCoordinator.catalogIntegrity {
+            // `initial: true`: launch starts in App.init and can report before this
+            // window exists (or before a later window opens after a Settings-only
+            // launch). Taking the notice means only one window shows it.
+            .onChange(of: syncCoordinator.pendingCatalogNotice, initial: true) {
+                switch syncCoordinator.takeCatalogNotice() {
                 case .corrupt:
                     showingIntegrityAlert = true
                 case .repaired:
                     showingRepairNotice = true
-                default:
+                case .unavailable:
+                    showingCatalogPausedAlert = true
+                case nil:
                     break
                 }
+            }
+            .alert("Catalog Changes Paused", isPresented: $showingCatalogPausedAlert) {
+                Button("Restore from Backup...") {
+                    openSettings()
+                }
+                Button("Not Now", role: .cancel) { }
+            } message: {
+                Text("""
+                    catalog.json could not be read: it is damaged beyond repair, or \
+                    missing from where it should be (for example on a disk that is not \
+                    connected). To protect it, LumiVault will not import, delete, sync \
+                    or heal until you reconnect it and relaunch, or restore the catalog \
+                    from an external volume, B2 or iCloud.
+                    """)
             }
             .alert("Catalog Integrity Warning", isPresented: $showingIntegrityAlert) {
                 Button("Restore from Backup...") {
@@ -317,6 +337,8 @@ private struct ImportPromptView: View {
     @Environment(SyncCoordinator.self) private var syncCoordinator
     @AppStorage("b2Enabled") private var b2Enabled = false
     @State private var isRestoring = false
+    /// The restore is waiting for an import (or sync) to release the catalog.
+    @State private var restoreWaiting = false
     @State private var restoreError: String?
     @State private var restoreSuccess = false
 
@@ -378,11 +400,15 @@ private struct ImportPromptView: View {
                         Button("From B2") { restoreFromB2() }
                             .accessibilityIdentifier("welcome.restoreB2")
                     }
+                    if syncCoordinator.isICloudAvailable {
+                        Button("From iCloud") { performRestore(.iCloud) }
+                            .accessibilityIdentifier("welcome.restoreICloud")
+                    }
                 }
                 .disabled(isRestoring)
 
                 if isRestoring {
-                    ProgressView("Restoring...")
+                    ProgressView(restoreWaiting ? "Waiting for other catalog work to finish..." : "Restoring...")
                         .font(Constants.Design.monoCaption)
                 }
 
@@ -440,11 +466,12 @@ private struct ImportPromptView: View {
 
         Task {
             do {
-                _ = try await syncCoordinator.restoreCatalog(from: source)
+                _ = try await syncCoordinator.restoreCatalog(from: source, onWait: { restoreWaiting = true })
                 restoreSuccess = true
             } catch {
                 restoreError = error.localizedDescription
             }
+            restoreWaiting = false
             isRestoring = false
         }
     }

@@ -184,91 +184,103 @@ struct SidebarView: View {
         self.deletionProgress = progress
         showingDeletionProgress = true
 
-        // Snapshot image data before deletion
-        let imageInputs = album.images.map { image in
-            DeletionService.ImageDeletionInput(
-                sha256: image.sha256,
-                filename: image.filename,
-                par2Filename: image.par2Filename,
-                b2FileId: image.b2FileId,
-                storageLocations: image.storageLocations,
-                albumPath: "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
-            )
-        }
+        let deletion = Task {
+            // One catalog session from the first file deleted to the records removed.
+            // It waits for any import, resync, sync or restore in progress (the sheet
+            // says so) and refuses, before anything is deleted, while catalog changes
+            // are paused. The album's images are read inside it: a resync that held
+            // the session may have added photos, and files captured before the wait
+            // would leave those orphaned on every volume and B2.
+            let outcome: (result: DeletionService.DeletionResult, deletedSHAs: [String])?
+            do {
+                outcome = try await syncCoordinator.performCatalogEdit(onWait: {
+                    progress.phase = .waitingForCatalog
+                }) { editor in
+                    // Cancelled while waiting (the sheet's Cancel): nothing touched yet.
+                    try Task.checkCancellation()
+                    // Started: no more Cancel — from here the delete runs to the end.
+                    progress.cancelWaiting = nil
+                    progress.phase = .removingFromVolumes
+                    guard album.isLive else { return nil }
+                    let albumPath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
+                    let imageInputs = album.images.map { image in
+                        DeletionService.ImageDeletionInput(
+                            sha256: image.sha256,
+                            filename: image.filename,
+                            par2Filename: image.par2Filename,
+                            b2FileId: image.b2FileId,
+                            storageLocations: image.storageLocations,
+                            albumPath: albumPath
+                        )
+                    }
+                    let mountedVolumes = PhotoGridView.accessMountedVolumes(volumes)
+                    let result = await Task { await DeletionService().deleteImageFiles(
+                        images: imageInputs,
+                        mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
+                        b2Credentials: B2Credentials.load(),
+                        progress: progress
+                    ) }.value  // runs to completion once started
+                    for (_, url) in mountedVolumes {
+                        url.stopAccessingSecurityScopedResource()
+                    }
 
-        let albumName = album.name
-        let year = album.year
-        let month = album.month
-        let day = album.day
+                    progress.phase = .updatingCatalog
+                    await editor.removeAlbum(name: album.name, year: album.year, month: album.month, day: album.day)
 
-        // Load B2 credentials
-        let b2Credentials = B2Credentials.load()
-
-        // Resolve mounted volumes
-        var mountedVolumes: [(volumeID: String, mountURL: URL)] = []
-        for vol in volumes {
-            if let url = try? BookmarkResolver.resolveAndAccess(vol.bookmarkData) {
-                mountedVolumes.append((vol.volumeID, url))
-            }
-        }
-
-        Task {
-            let service = DeletionService()
-            let result = await service.deleteImageFiles(
-                images: imageInputs,
-                mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
-                b2Credentials: b2Credentials,
-                progress: progress
-            )
-
-            // Stop accessing volumes
-            for (_, url) in mountedVolumes {
-                url.stopAccessingSecurityScopedResource()
-            }
-
-            // Update catalog
-            await MainActor.run { progress.phase = .updatingCatalog }
-            await syncCoordinator.removeAlbumFromCatalog(name: albumName, year: year, month: month, day: day)
-
-            // Remove from SwiftData. The album/image relationship is many-to-many
-            // with a nullify rule, so deleting the album only drops memberships —
-            // it no longer cascades. An image filed in another album must survive
-            // that album's deletion; one this was the last album for is now an
-            // orphan with no way back into the UI, so delete it explicitly.
-            //
-            // Survivors also need the deleted album's traces pruned: its storage
-            // locations point at files that no longer exist, and its thumbnail is
-            // shared, keyed by sha256 — tearing that down for every image in the
-            // album left the surviving album showing a placeholder for a photo that
-            // is perfectly intact, and reconciliation reporting it missing.
-            if selectedAlbum?.persistentModelID == album.persistentModelID {
-                selectedAlbum = nil
-            }
-            var deletedSHAs: [String] = []
-            for image in album.images {
-                if image.removeFromAlbum(album, context: modelContext) {
-                    deletedSHAs.append(image.sha256)
+                    // Remove from SwiftData. The album/image relationship is many-to-many
+                    // with a nullify rule, so deleting the album only drops memberships —
+                    // it no longer cascades. An image filed in another album must survive
+                    // that album's deletion; one this was the last album for is now an
+                    // orphan with no way back into the UI, so delete it explicitly.
+                    //
+                    // Survivors also need the deleted album's traces pruned: its storage
+                    // locations point at files that no longer exist, and its thumbnail is
+                    // shared, keyed by sha256 — tearing that down for every image in the
+                    // album left the surviving album showing a placeholder for a photo that
+                    // is perfectly intact, and reconciliation reporting it missing.
+                    if selectedAlbum?.persistentModelID == album.persistentModelID {
+                        selectedAlbum = nil
+                    }
+                    var deletedSHAs: [String] = []
+                    for image in album.images {
+                        if image.removeFromAlbum(album, context: modelContext) {
+                            deletedSHAs.append(image.sha256)
+                        }
+                    }
+                    modelContext.delete(album)
+                    try? modelContext.save()
+                    return (result, deletedSHAs)
                 }
+            } catch {
+                progress.errors = [error is CancellationError
+                    ? "Cancelled while waiting for other catalog work — nothing was deleted."
+                    : error.localizedDescription]
+                progress.phase = .refused
+                albumToDelete = nil
+                return
             }
-            modelContext.delete(album)
-            try? modelContext.save()
+            guard let outcome else {
+                progress.errors = ["The album was already removed."]
+                progress.phase = .refused
+                albumToDelete = nil
+                return
+            }
 
             let thumbSvc = thumbnailService
-            for sha in deletedSHAs {
+            for sha in outcome.deletedSHAs {
                 await thumbSvc.removeThumbnails(for: sha)
             }
-
-            await MainActor.run {
-                progress.phase = .complete
-                progress.errors = result.errors
-            }
-
+            progress.phase = .complete
+            progress.errors = outcome.result.errors
             albumToDelete = nil
 
             // Distribute updated catalog in background (iCloud, volumes, B2).
-            // Skip reload — in-memory catalog was already updated by removeAlbumFromCatalog.
-            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
+            // Skip reload — in-memory catalog was already updated by the edit.
+            // In its own task: a Cancel that arrived as the delete started must
+            // not drop distributing what was deleted.
+            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
+        progress.cancelWaiting = { deletion.cancel() }
     }
 }
 

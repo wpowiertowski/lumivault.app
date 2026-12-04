@@ -9,10 +9,11 @@ actor CatalogService {
 
     // MARK: - Load / Save
 
+    /// Decodes on this actor's executor. `Catalog` is nonisolated, so there is no
+    /// reason to hop to the main actor — doing so blocked the UI for the whole
+    /// decode of a multi-MB catalog on launch, after every sync and on each import.
     func load(from url: URL) async throws {
-        catalog = try await MainActor.run {
-            try Catalog.load(from: url)
-        }
+        catalog = try Catalog.load(from: url)
     }
 
     /// Persist the catalog plus its .sha256/.par2 sidecars. Runs on this
@@ -23,6 +24,14 @@ actor CatalogService {
     /// push ping-pong that hung the UI on every iCloud round-trip.
     func save(to url: URL) async throws {
         try catalog.save(to: url)
+    }
+
+    /// Persist `newCatalog` and make it the in-memory catalog, as one step on this
+    /// actor — so the write is ordered with every other save through this service.
+    /// The in-memory catalog changes only if the save succeeds.
+    func replace(with newCatalog: Catalog, savingTo url: URL) throws {
+        try newCatalog.save(to: url)
+        catalog = newCatalog
     }
 
     func currentCatalog() -> Catalog {
