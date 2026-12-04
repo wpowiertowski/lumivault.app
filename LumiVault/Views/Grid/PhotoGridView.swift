@@ -168,7 +168,7 @@ private struct ImportButton: View {
     }
 }
 
-/// Memoizes the grid's date order. This body re-evaluates on every selection
+/// Memoizes the grid's order. This body re-evaluates on every selection
 /// click (it reads `selectedImage` to mark the selected tile), and each pass used
 /// to re-sort the whole album, reading `addedAt` through SwiftData O(n log n)
 /// times. The sort now reruns only when the album's members or their dates
@@ -177,7 +177,9 @@ private struct ImportButton: View {
 /// The key includes each member's `addedAt`, not just its identity: keyed on
 /// membership alone, a date changed by a later sync would leave the grid in the
 /// old order (and, since nothing in the body read `addedAt`, never re-render).
-/// Reading it here is O(n), still well under the sort it replaces.
+/// Reading it here is O(n), still well under the sort it replaces. The order's
+/// other keys, filename and sha256, are left out of it because neither changes
+/// once a record exists; anything that starts renaming records must add them.
 ///
 /// A plain class held in `@State`: it is a cache, not view state, so mutating it
 /// during `body` must not (and does not) trigger another update.
@@ -185,16 +187,25 @@ final class GridOrderCache {
     private var key: [PersistentIdentifier: Date] = [:]
     private var cached: [ImageRecord] = []
 
+    /// One record's sort keys, read from SwiftData once rather than on each of
+    /// the sort's O(n log n) comparisons.
+    struct SortKey {
+        let addedAt: Date
+        let filename: String
+        let sha256: String
+    }
+
     /// Date order. Photos imported together share an `addedAt` — every photo of an
     /// album hydrated from another Mac's catalog carries the album's — and `sorted`
     /// promises no stability, so a same-date run came out in the order SwiftData
     /// returned it and reshuffled whenever the album changed. Ties go by filename
     /// as Finder orders it (numbers by value, case ignored, so "Photo 2" precedes
     /// "Photo 10" and a "~sha8" collision rename sits by its original): a stable,
-    /// readable order, not a claim about capture order. sha256, which is unique,
-    /// settles names Finder calls equal. The extra fields are read only on a tie:
-    /// the sort is the SwiftData reads this cache exists to save.
-    static func gridOrder(_ a: ImageRecord, _ b: ImageRecord) -> Bool {
+    /// readable order, not a claim about capture order. Like Finder's, it follows
+    /// the Mac's language settings, so accented or non-Latin names can order
+    /// differently on Macs set up for different languages. sha256, which is
+    /// unique, settles names Finder calls equal.
+    static func gridOrder(_ a: SortKey, _ b: SortKey) -> Bool {
         if a.addedAt != b.addedAt { return a.addedAt < b.addedAt }
         switch a.filename.localizedStandardCompare(b.filename) {
         case .orderedAscending: return true
@@ -207,7 +218,10 @@ final class GridOrderCache {
         let current = Dictionary(images.map { ($0.persistentModelID, $0.addedAt) }, uniquingKeysWith: { first, _ in first })
         if current != key || cached.count != images.count {
             key = current
-            cached = images.sorted(by: Self.gridOrder)
+            cached = images
+                .map { (key: SortKey(addedAt: $0.addedAt, filename: $0.filename, sha256: $0.sha256), image: $0) }
+                .sorted { Self.gridOrder($0.key, $1.key) }
+                .map(\.image)
         }
         return cached
     }
