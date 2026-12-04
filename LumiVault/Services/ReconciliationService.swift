@@ -320,9 +320,11 @@ actor ReconciliationService {
     /// id missing from it — while its path is listed — may be a live older
     /// version, and re-uploading or relinking it would be needless. `exists`
     /// asks B2 (nil: could not tell). A finding is dropped only when B2 says the
-    /// recorded id exists — then the newest file at the path is reported untracked,
-    /// as before; could-not-tell keeps it, so a scan run while B2 is unreachable
-    /// does not come back clean. With no file at the path the finding stands.
+    /// recorded id exists; could-not-tell keeps it (a stale one downgraded to
+    /// missing, not relinked), so a scan run while B2 is unreachable does not
+    /// come back clean. Either way a stale finding's newest file at the path,
+    /// not relinked, is reported untracked. With no file at the path the
+    /// finding stands.
     nonisolated static func confirmingGone(
         _ discrepancies: [Discrepancy],
         snapshots: [ImageSnapshot],
