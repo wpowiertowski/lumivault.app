@@ -163,10 +163,13 @@ struct PhotosImportSheet: View {
             .padding()
         }
         .frame(width: 600, height: 500)
-        .task {
+        .task(id: syncCoordinator.isCatalogPaused) {
             // Both after the launch load: the counts come from the catalog, and the
             // tracked ids from the store, which launch hydration may still be
-            // rebuilding — read before it, archived albums show as new.
+            // rebuilding — read before it, archived albums show as new. Read again
+            // when a pause ends (a restore): read during it, the catalog was empty
+            // and every archived album showed as new.
+            guard !syncCoordinator.isCatalogPaused else { return }
             catalogAlbumCounts = await syncCoordinator.catalogAlbumCounts()
             globalTrackedIds = await allTrackedAssetIds()
             catalogCountsLoaded = true

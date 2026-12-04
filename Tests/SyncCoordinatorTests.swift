@@ -1163,6 +1163,29 @@ struct SyncCoordinatorTests {
         #expect(try Data(contentsOf: remoteURL) == newer, "a newer-format catalog was overwritten")
     }
 
+    /// Valid JSON that fails to decode is "newer" only when it says so (a format
+    /// version above this build's). Otherwise it is damaged — and the first push
+    /// replaces it, rather than every sync blaming a newer version that does not
+    /// exist while this Mac's changes never reach iCloud.
+    @Test(.timeLimit(.minutes(1)))
+    func validButBrokenICloudJSONIsTreatedAsDamaged() async throws {
+        #expect(SyncService.isNewerCatalogFormat(Data(#"{"version": 2}"#.utf8)))
+        #expect(!SyncService.isNewerCatalogFormat(Data(#"{"version": 1, "years": "oops"}"#.utf8)))
+        #expect(!SyncService.isNewerCatalogFormat(Data(#"{"years": {}}"#.utf8)))
+
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try Data(#"{"version": 1, "years": "oops"}"#.utf8).write(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(try albums(at: remoteURL) == ["Trip"])
+    }
+
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a
     /// download). The sync's local save must not recreate it at the old path.
     @Test(.timeLimit(.minutes(1)))
@@ -2035,6 +2058,23 @@ struct ICloudDownloadWaitTests {
         }
         #expect(try await SyncService.waitForICloudDownload(of: url, timeout: .seconds(20), pollInterval: .milliseconds(20)))
         try await download.value
+    }
+
+    /// The placeholder goes away without a file arriving: iCloud's copy was
+    /// deleted. That is "none", not a download to time out on.
+    @Test(.timeLimit(.minutes(1)))
+    func aPlaceholderThatDisappearsMeansNone() async throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        let placeholder = SyncService.iCloudPlaceholderURL(for: url)
+        try Data().write(to: placeholder)
+        let removal = Task {
+            try await Task.sleep(for: .milliseconds(100))
+            try FileManager.default.removeItem(at: placeholder)
+        }
+        #expect(try await SyncService.waitForICloudDownload(of: url, timeout: .seconds(20), pollInterval: .milliseconds(20)) == false)
+        try await removal.value
     }
 
     @Test func aDownloadThatNeverFinishesTimesOut() async throws {

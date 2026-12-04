@@ -139,12 +139,14 @@ actor SyncService {
     /// newer catalog with this Mac's. (Current iCloud Drive keeps an evicted file
     /// at its own name, and the coordinated read downloads it; a catalog whose
     /// metadata has not reached this Mac yet cannot be told from none at all.)
-    private func readSyncTarget() async throws -> Data? {
+    /// `downloadTimeout` bounds the wait for a legacy placeholder: short for a
+    /// sync, which holds the catalog session while it reads.
+    private func readSyncTarget(downloadTimeout: Duration = .seconds(15)) async throws -> Data? {
         if usesICloud {
             // A copy iCloud has evicted from this Mac is only a placeholder until it
             // downloads; reading straight after asking for it found no file.
             try? FileManager.default.startDownloadingUbiquitousItem(at: syncURL)
-            guard try await Self.waitForICloudDownload(of: syncURL) else { return nil }
+            guard try await Self.waitForICloudDownload(of: syncURL, timeout: downloadTimeout) else { return nil }
         }
 
         guard FileManager.default.fileExists(atPath: syncURL.path) else { return nil }
@@ -171,8 +173,20 @@ actor SyncService {
     /// catalog that is missing. Nil when iCloud holds none.
     func readICloudCatalog() async throws -> Catalog? {
         guard isICloudAvailable else { throw SyncError.iCloudUnavailable }
-        guard let data = try await readSyncTarget() else { return nil }
+        // A restore, asked for and waited on: worth a longer download.
+        guard let data = try await readSyncTarget(downloadTimeout: .seconds(60)) else { return nil }
         return try decodeCatalog(data)
+    }
+
+    /// The newest catalog `version` this build reads.
+    nonisolated static let newestReadableCatalogVersion = 1
+
+    /// Catalog JSON that says it is a newer format than this build reads — the
+    /// only evidence a catalog that fails to decode is not simply damaged.
+    nonisolated static func isNewerCatalogFormat(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = object["version"] as? Int else { return false }
+        return version > newestReadableCatalogVersion
     }
 
     /// The placeholder iCloud leaves in place of a file it has evicted locally.
@@ -196,6 +210,8 @@ actor SyncService {
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: pollInterval)
             if fm.fileExists(atPath: url.path) { return true }
+            // Neither: iCloud's copy was deleted meanwhile, not still coming.
+            if !fm.fileExists(atPath: placeholder.path) { return false }
         }
         throw SyncError.downloadTimedOut
     }
@@ -255,10 +271,10 @@ actor SyncService {
         let remote: Catalog
         do {
             remote = try decodeCatalog(remoteData)
-        } catch where (try? JSONSerialization.jsonObject(with: remoteData)) != nil {
-            // Valid JSON this build cannot decode: written by a newer version, not
-            // damaged. Callers must leave it alone (a damaged file still throws the
-            // decoding error, and the first push replaces it).
+        } catch where Self.isNewerCatalogFormat(remoteData) {
+            // Written by a newer version, not damaged. Callers must leave it alone
+            // (a damaged file still throws the decoding error, and the first push
+            // replaces it).
             throw SyncError.remoteCatalogUnsupported
         }
         let merged = await catalogService.merge(remote: remote)
