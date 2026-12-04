@@ -526,7 +526,15 @@ final class SyncCoordinator: @unchecked Sendable {
     /// over every backup.
     func saveCatalog(from service: CatalogService) async throws {
         refreshCatalogPaused()
-        if catalogIsMissing { throw CatalogGoneError(path: catalogURL.path) }
+        if catalogIsMissing {
+            // The edit this refuses stays in memory with nothing on disk to reload,
+            // so the shared catalog no longer matches catalog.json. Paused until a
+            // restore or relaunch, as the error says: a remount alone used to lift
+            // the pause, and the next save wrote the refused edit out.
+            isCatalogUnavailable = true
+            refreshCatalogPaused()
+            throw CatalogGoneError(path: catalogURL.path)
+        }
         if isCatalogUnavailable { throw CatalogUnavailableError() }
         try await service.save(to: catalogURL)
         // A first import creates catalog.json: from here its absence means it went away.
@@ -728,7 +736,13 @@ final class SyncCoordinator: @unchecked Sendable {
                 } catch {
                     syncStatus = .error
                     lastError = error.localizedDescription
-                    // The catalog may have gone missing mid-sync: pause changes.
+                    // Gone mid-sync: the merge is in memory and in iCloud, not on
+                    // disk or in the library. Paused until a restore or relaunch,
+                    // as for a refused save — a remount alone must not resume from
+                    // that copy.
+                    if case SyncService.SyncError.localCatalogGone = error {
+                        isCatalogUnavailable = true
+                    }
                     refreshCatalogPaused()
                 }
             }

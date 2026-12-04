@@ -744,6 +744,12 @@ struct SyncCoordinatorTests {
         }
         #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path), "the edit recreated the vanished catalog")
         #expect(coordinator.isCatalogPaused)
+
+        // The refused edit is still in memory, so the disk coming back (a remount)
+        // must not resume changes from that copy: paused until restore or relaunch.
+        try f.seedCatalogOnDisk()
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.isCatalogPaused, "a remount lifted the pause over a stale shared catalog")
     }
 
     /// The failure a delete flow reports once its files are gone.
@@ -937,6 +943,41 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.pushAfterLocalChange() }
 
         #expect(try albums(at: remoteURL) == ["Trip"])
+    }
+
+    /// A sync that loses the catalog mid-way has merged into memory (and iCloud)
+    /// what never reached disk or the library. The disk coming back must not
+    /// resume changes from that copy: paused until restore or relaunch.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncThatLosesTheCatalogStaysPausedAfterARemount() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let dir = f.root.appendingPathComponent("sync", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let remoteURL = dir.appendingPathComponent("remote-catalog.json")
+        let localURL = dir.appendingPathComponent("local-catalog.json")
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "FromOtherMac": "om00"]).save(to: remoteURL)
+        let service = SyncService(catalogService: f.catalogService, syncURL: remoteURL)
+        let coordinator = SyncCoordinator(
+            catalogService: f.catalogService, backupService: f.backupService,
+            settingsSyncService: SettingsSyncService(
+                syncURL: f.root.appendingPathComponent("settings.json"), defaultsSuiteName: f.suiteName
+            ),
+            catalogURL: localURL, defaults: f.defaults, syncService: service, catalogReady: false
+        )
+        coordinator.modelContainer = f.container
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        let remove = { [self] in try self.removeCatalogFiles(at: localURL) }
+        await service.setBeforeLocalSaveForTesting { @MainActor in try? remove() }
+
+        try await finishes { await coordinator.performSync() }
+        #expect(coordinator.syncStatus == .error)
+
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)   // the disk is back
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.isCatalogPaused, "a remount lifted the pause over a stale shared catalog")
     }
 
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a
@@ -1724,6 +1765,45 @@ func eventually(within seconds: Double = 20, _ condition: @MainActor () -> Bool)
     while !condition() {
         if ContinuousClock.now >= deadline { throw DeadlineExceeded(seconds: seconds) }
         try await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+// MARK: - Catalog sidecars
+
+@Suite
+struct CatalogSidecarFailureTests {
+    /// catalog.json is written before its checksum and PAR2 sidecars. A sidecar
+    /// failure after that must not report the catalog unsaved (callers kept
+    /// records for an edit that was on disk), and must not leave the previous
+    /// catalog's sidecars beside it: launch would call it corrupt, and PAR2 could
+    /// "repair" it back into the previous one. It loads as "no checksum yet".
+    @Test func aSidecarFailureStillSavesAndDropsStaleSidecars() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-sidecar-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("catalog.json")
+        let image = CatalogImage(filename: "a.heic", sha256: "aa11", sizeBytes: 1, par2Filename: "")
+        let before = Catalog(version: 1, lastUpdated: .now, years: [:])
+        try before.save(to: url)
+        #expect(FileManager.default.fileExists(atPath: Catalog.par2URL(for: url).path))
+
+        // A checksum path the save cannot write a file to.
+        let checksumURL = Catalog.checksumURL(for: url)
+        try FileManager.default.removeItem(at: checksumURL)
+        try FileManager.default.createDirectory(at: checksumURL, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: checksumURL.appendingPathComponent("blocker"), withIntermediateDirectories: false)
+
+        let after = Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(
+            days: ["28": CatalogDay(albums: ["Trip": CatalogAlbum(addedAt: .now, images: [image])])]
+        )])])
+        try after.save(to: url)
+
+        #expect(try Catalog.load(from: url).years.keys.sorted() == ["2026"])
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasPrefix("catalog.json.") && $0.hasSuffix(".par2") }
+        #expect(leftovers.isEmpty, "stale PAR2 sidecars left beside the new catalog: \(leftovers)")
+        #expect(Catalog.verifyIntegrity(at: url) == .checksumMissing)
     }
 }
 
