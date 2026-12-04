@@ -960,18 +960,35 @@ struct SyncCoordinatorTests {
         #expect(!relaunched.isCatalogPaused)
     }
 
-    /// "Empty" means what a rebuild means: no album holds a photo. Photos that
-    /// lost their albums (a failed migration) are invisible to a rebuild, so they
-    /// must not hide the way out a rebuild cannot give.
-    @Test func photosInNoAlbumLeaveTheLibraryEmptyForStartingFresh() throws {
+    /// Photos that lost their album memberships (the documented failed migration
+    /// drops every one, records intact) still say where they belong: their
+    /// stored copy's path, `year/month/day/album/file`. A rebuild files them
+    /// there, so they are not an "empty" library for a fresh start to delete —
+    /// their records may hold the only copy of an encryption nonce. Only a photo
+    /// in no album that points at no stored copy counts as nothing.
+    @Test func photosInNoAlbumAreRebuiltFromTheirStoredPathAndNeverCountAsEmpty() throws {
         let f = try Fixture()
         defer { f.cleanup() }
         let coordinator = f.makeCoordinator()
         let context = f.container.mainContext
-        context.insert(ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1))
+        let bare = ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1)
+        context.insert(bare)
         try context.save()
         #expect(coordinator.libraryIsEmpty)
-        #expect(SyncCoordinator.catalogFromLibrary(context).years.isEmpty)
+
+        let stored = ImageRecord(sha256: "st00", filename: "kept.heic", sizeBytes: 1)
+        stored.storageLocations = [StorageLocation(volumeID: "vol", relativePath: "2026/07/28/Trip/kept.heic")]
+        context.insert(stored)
+        try context.save()
+        #expect(!coordinator.libraryIsEmpty)
+        let trip = SyncCoordinator.catalogFromLibrary(context).years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]
+        #expect(trip?.images.map(\.sha256) == ["st00"])
+
+        // B2-only (no stored location to file it by): still not nothing.
+        stored.storageLocations = []
+        stored.b2FileId = "4_z_live"
+        try context.save()
+        #expect(!coordinator.libraryIsEmpty)
     }
 
     /// Leftover checksum files that cannot be removed keep the catalog "expected",
