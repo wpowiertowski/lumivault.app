@@ -1053,8 +1053,10 @@ final class SyncCoordinator: @unchecked Sendable {
     /// readable again, or on a disk that is not connected.
     ///
     /// `onWait` runs if launch or other catalog work holds the catalog, so the
-    /// caller can say why it has not finished.
-    func rebuildCatalogFromLibrary(onWait: (() -> Void)? = nil) async throws {
+    /// caller can say why it has not finished. Returns false when there was
+    /// nothing to rebuild: the catalog came back, or was restored, meanwhile.
+    @discardableResult
+    func rebuildCatalogFromLibrary(onWait: (() -> Void)? = nil) async throws -> Bool {
         if !isCatalogReady { onWait?() }
         await waitUntilCatalogReady()
         let rebuilt = try await withCatalogSession(onWait: onWait) {
@@ -1066,11 +1068,42 @@ final class SyncCoordinator: @unchecked Sendable {
                 throw CatalogReachableAgainError(path: catalogURL.path)
             }
             guard let context = modelContainer?.mainContext else { throw CatalogUnavailableError() }
-            try await adoptCatalog(Self.catalogFromLibrary(context))
+            var catalog = Self.catalogFromLibrary(context)
+            // An empty library (its store was reset, say) would rebuild the empty
+            // catalog this exists to avoid, and the next push would copy it over
+            // every backup.
+            if catalog.years.isEmpty { throw NothingToRebuildError() }
+            // A catalog that went missing mid-session is still loaded here, with its
+            // deletion markers; keep those for what the library no longer has, so a
+            // merge with another Mac's copy cannot bring back what this one deleted.
+            catalog.deletions = Self.tombstones(
+                await catalogService.currentCatalog().deletions ?? [], absentFrom: catalog
+            )
+            try await adoptCatalog(catalog)
             return true
         }
         // iCloud's copy merges in, bringing back what other Macs added.
         if rebuilt { resumeSyncAfterPause() }
+        return rebuilt
+    }
+
+    struct NothingToRebuildError: LocalizedError {
+        var errorDescription: String? {
+            "This Mac's library is empty, so a rebuilt catalog would hold nothing — and the next change would copy that over your backups. Restore the catalog from a backup instead."
+        }
+    }
+
+    /// The deletion markers in `tombstones` for items `catalog` does not hold; nil
+    /// when none are left. A marker for something the catalog still lists would
+    /// contradict it.
+    nonisolated static func tombstones(_ tombstones: [CatalogTombstone], absentFrom catalog: Catalog) -> [CatalogTombstone]? {
+        let kept = tombstones.filter { tombstone in
+            guard let album = catalog.years[tombstone.year]?.months[tombstone.month]?
+                .days[tombstone.day]?.albums[tombstone.album] else { return true }
+            guard let sha = tombstone.sha256 else { return false }
+            return !album.images.contains { $0.sha256 == sha }
+        }
+        return kept.isEmpty ? nil : kept
     }
 
     /// The catalog this Mac's library describes: every album and its images, as
