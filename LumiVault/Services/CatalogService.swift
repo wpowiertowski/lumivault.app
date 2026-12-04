@@ -116,15 +116,23 @@ actor CatalogService {
     /// Update the recorded B2 fileId for an image (matched by sha256) wherever it
     /// appears in the catalog tree. Used after the heal pass re-uploads a file that
     /// went missing from B2 and B2 assigns it a fresh fileId.
+    ///
+    /// Stamps the entry's `updatedAt`, so this version wins when a merge meets a
+    /// copy still holding the old fileId (another Mac's, or a backup's). Without
+    /// it the two were reconciled field by field and the old, dead fileId won
+    /// whenever it sorted higher. An unchanged fileId is left alone.
     func updateImageB2FileId(sha256: String, b2FileId: String) {
         var didChange = false
+        let now = Date.now
         for (year, var yearEntry) in catalog.years {
             for (month, var monthEntry) in yearEntry.months {
                 for (day, var dayEntry) in monthEntry.days {
                     for (albumName, var album) in dayEntry.albums {
                         var albumChanged = false
-                        for index in album.images.indices where album.images[index].sha256 == sha256 {
+                        for index in album.images.indices
+                        where album.images[index].sha256 == sha256 && album.images[index].b2FileId != b2FileId {
                             album.images[index].b2FileId = b2FileId
+                            album.images[index].updatedAt = now
                             albumChanged = true
                         }
                         if albumChanged {

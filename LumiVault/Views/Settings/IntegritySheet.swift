@@ -25,11 +25,14 @@ struct IntegritySheet: View {
     }
 
     /// Discrepancies the heal pass can act on: a file missing from a volume that
-    /// may still exist on a sibling volume or in B2.
+    /// may still exist on a sibling volume or in B2, or a stale B2 fileId whose
+    /// file B2 still holds under its current id.
     private var healableCount: Int {
         report?.discrepancies.filter {
-            if case .danglingLocation = $0.kind { return true }
-            return false
+            switch $0.kind {
+            case .danglingLocation, .staleB2FileId: return true
+            default: return false
+            }
         }.count ?? 0
     }
 
@@ -257,7 +260,7 @@ struct IntegritySheet: View {
 
         // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
         for heal in heals {
-            guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
+            guard let newFileId = heal.outcome.b2FileIdToRecord else { continue }
             if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
                 record.b2FileId = newFileId
             }

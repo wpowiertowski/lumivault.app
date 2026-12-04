@@ -246,17 +246,28 @@ actor ReconciliationService {
         }
 
         // Build set of all B2 file IDs referenced by snapshots
-        let referencedB2Ids = Set(snapshots.compactMap(\.b2FileId))
+        var referencedB2Ids = Set(snapshots.compactMap(\.b2FileId))
+        let b2FileIds = Set(b2Files.map(\.fileId))
 
         // Check: snapshots with b2FileId that B2 doesn't have
         for snapshot in snapshots {
             guard let b2Id = snapshot.b2FileId else { continue }
-            let b2HasById = b2Files.contains { $0.fileId == b2Id }
-            if !b2HasById {
+            if !b2FileIds.contains(b2Id) {
                 // Also check by path in case fileId changed
                 // B2 stores decoded file names, so use the raw unencoded path
                 let expectedPath = "\(snapshot.albumPath)/\(snapshot.filename)"
-                if b2ByName[expectedPath] == nil {
+                if let current = b2ByName[expectedPath] {
+                    // The file is there under another id: the recorded one is stale
+                    // (it used to pass as fine, leaving B2 loads failing on the dead
+                    // id and the live file listed as untracked). It is the photo's
+                    // file, not an orphan.
+                    referencedB2Ids.insert(current.fileId)
+                    discrepancies.append(Discrepancy(
+                        sha256: snapshot.sha256,
+                        filename: snapshot.filename,
+                        kind: .staleB2FileId(currentFileId: current.fileId)
+                    ))
+                } else {
                     discrepancies.append(Discrepancy(
                         sha256: snapshot.sha256,
                         filename: snapshot.filename,
@@ -441,7 +452,7 @@ actor ReconciliationService {
     ) async -> [HealResult] {
         let healable = discrepancies.filter {
             switch $0.kind {
-            case .danglingLocation, .danglingB2FileId: return true
+            case .danglingLocation, .danglingB2FileId, .staleB2FileId: return true
             default: return false
             }
         }
@@ -464,6 +475,9 @@ actor ReconciliationService {
                     results.append(await healVolume(volumeID: volumeID, snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
                 case .danglingB2FileId:
                     results.append(await healB2(snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
+                case .staleB2FileId(let currentFileId):
+                    // Already in B2: record the live id, upload nothing.
+                    results.append(HealResult(sha256: snapshot.sha256, filename: snapshot.filename, outcome: .relinkedB2(fileId: currentFileId)))
                 default:
                     break
                 }

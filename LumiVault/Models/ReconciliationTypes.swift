@@ -48,6 +48,10 @@ enum DiscrepancyKind: Sendable, Hashable {
     case danglingLocation(volumeID: String)            // DB says on volume, file missing
     case orphanOnVolume(volumeID: String, path: String) // File on volume, not in DB
     case danglingB2FileId                               // DB says in B2, not found
+    /// The recorded B2 fileId no longer exists, but B2 holds the file at its path
+    /// under `currentFileId` — a re-upload whose new id the catalog lost (e.g. a
+    /// merge kept a deleted object's id). Healed by recording `currentFileId`.
+    case staleB2FileId(currentFileId: String)
     case orphanInB2(fileId: String, fileName: String)   // In B2, not in DB
     case missingFromVolume(volumeID: String)            // On other volumes but not this one
     case hashMismatch(volumeID: String, expected: String, actual: String) // File exists but hash differs
@@ -145,7 +149,19 @@ struct HealResult: Sendable {
         case restoredToVolume(volumeID: String, source: Source)
         /// Re-uploaded to B2. `newFileId` must be written back to the catalog/record.
         case restoredToB2(newFileId: String, source: Source)
+        /// Already in B2 under a different fileId than recorded; nothing uploaded.
+        /// `fileId` must be written back to the catalog/record.
+        case relinkedB2(fileId: String)
         case failed(String)
+
+        /// The B2 fileId a heal produced, to write back to the catalog and record.
+        var b2FileIdToRecord: String? {
+            switch self {
+            case .restoredToB2(let newFileId, _): newFileId
+            case .relinkedB2(let fileId): fileId
+            case .restoredToVolume, .failed: nil
+            }
+        }
     }
 
     let outcome: Outcome

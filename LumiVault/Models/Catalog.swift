@@ -82,6 +82,12 @@ nonisolated struct CatalogImage: Codable, Sendable, Equatable {
     /// decode unchanged and older app versions ignore the unknown key.
     var mediaType: String?
     var durationSeconds: Double?
+    /// When this entry's B2 file or encryption fields last changed after it was
+    /// added (a heal re-uploading it, or relinking it to the file B2 holds).
+    /// Optional and omitted when nil, so older catalogs decode unchanged and older
+    /// app versions ignore it. With `addedAt` it dates the entry's version, which
+    /// is how a merge tells the current copy from a stale one.
+    var updatedAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case filename
@@ -96,6 +102,14 @@ nonisolated struct CatalogImage: Codable, Sendable, Equatable {
         case addedAt = "added_at"
         case mediaType = "media_type"
         case durationSeconds = "duration_seconds"
+        case updatedAt = "updated_at"
+    }
+
+    /// When this version of the entry was written: the later of when it was added
+    /// and when it last changed. Second precision, as catalog.json stores it, so
+    /// an in-memory copy and its round trip date the same version alike.
+    var versionDate: Date? {
+        [addedAt, updatedAt].compactMap { $0 }.max().map(Catalog.floorToSecond)
     }
 }
 
@@ -132,6 +146,7 @@ nonisolated extension Catalog {
                         album.images = album.images.map { image in
                             var image = image
                             image.addedAt = image.addedAt.map(Self.floorToSecond)
+                            image.updatedAt = image.updatedAt.map(Self.floorToSecond)
                             return image
                         }.sorted { $0.sha256 < $1.sha256 }
                         album.addedAt = Self.floorToSecond(album.addedAt)
@@ -228,7 +243,33 @@ nonisolated extension CatalogImage {
     /// heal on one Mac — never converge, and each sync re-pushes its own
     /// version: an endless cross-Mac write loop the byte-level echo check
     /// cannot break.
+    ///
+    /// When the two are different versions (`versionDate`s differ), the newer
+    /// one is taken whole. Picking field by field there mixed versions: after an
+    /// album was deleted and re-imported, a Mac still holding the old entries
+    /// merged them with the new ones and kept whichever `b2FileId` sorted higher
+    /// — often the deleted B2 object's, so the photo could not load from B2 —
+    /// and pushed that back to every other Mac. Only copies of one version (or
+    /// legacy entries with no dates) are reconciled field by field.
+    ///
+    /// One exception: a newer copy with no `b2FileId` takes the older copy's.
+    /// Two Macs can import the same photo independently, and the later import
+    /// lacking an id (B2 off there) must not undo the other's upload. A copy with
+    /// a different id (a re-import, a heal) still replaces it. The one cost — a
+    /// re-import with B2 off keeps the deleted object's id — shows up as a
+    /// missing B2 file in reconciliation, whose heal re-uploads and stamps it.
     func reconciled(with other: CatalogImage) -> CatalogImage {
+        if let mine = versionDate, let theirs = other.versionDate, mine != theirs {
+            var newer = mine > theirs ? self : other
+            let older = mine > theirs ? other : self
+            if newer.b2FileId == nil { newer.b2FileId = older.b2FileId }
+            // Each date keeps its latest value: `addedAt` is what lets a re-import
+            // outlive an older deletion tombstone, and the result stays dated as
+            // the newer version.
+            newer.addedAt = Self.latest(addedAt, other.addedAt)
+            newer.updatedAt = Self.latest(updatedAt, other.updatedAt)
+            return newer
+        }
         func pick(_ a: String, _ b: String) -> String { a >= b ? a : b }
         func pick(_ a: String?, _ b: String?) -> String? {
             switch (a, b) {
@@ -274,8 +315,13 @@ nonisolated extension CatalogImage {
             encryptedSizeBytes: pick(encryptedSizeBytes, other.encryptedSizeBytes),
             addedAt: pick(addedAt, other.addedAt),
             mediaType: pick(mediaType, other.mediaType),
-            durationSeconds: pick(durationSeconds, other.durationSeconds)
+            durationSeconds: pick(durationSeconds, other.durationSeconds),
+            updatedAt: pick(updatedAt, other.updatedAt)
         )
+    }
+
+    private static func latest(_ a: Date?, _ b: Date?) -> Date? {
+        [a, b].compactMap { $0 }.max()
     }
 }
 
