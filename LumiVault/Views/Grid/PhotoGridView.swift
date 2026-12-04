@@ -189,13 +189,18 @@ final class GridOrderCache {
     /// album hydrated from another Mac's catalog carries the album's — and `sorted`
     /// promises no stability, so a same-date run came out in the order SwiftData
     /// returned it and reshuffled whenever the album changed. Ties go by filename
-    /// (camera names follow capture order), then sha256, which is unique. The
-    /// extra fields are read only on a tie: the sort is the SwiftData reads this
-    /// cache exists to save.
+    /// as Finder orders it (numbers by value, case ignored, so "Photo 2" precedes
+    /// "Photo 10" and a "~sha8" collision rename sits by its original): a stable,
+    /// readable order, not a claim about capture order. sha256, which is unique,
+    /// settles names Finder calls equal. The extra fields are read only on a tie:
+    /// the sort is the SwiftData reads this cache exists to save.
     static func gridOrder(_ a: ImageRecord, _ b: ImageRecord) -> Bool {
         if a.addedAt != b.addedAt { return a.addedAt < b.addedAt }
-        if a.filename != b.filename { return a.filename < b.filename }
-        return a.sha256 < b.sha256
+        switch a.filename.localizedStandardCompare(b.filename) {
+        case .orderedAscending: return true
+        case .orderedDescending: return false
+        case .orderedSame: return a.sha256 < b.sha256
+        }
     }
 
     func ordered(_ images: [ImageRecord]) -> [ImageRecord] {

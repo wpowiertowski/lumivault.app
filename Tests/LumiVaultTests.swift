@@ -3877,7 +3877,7 @@ struct ViewDerivedStateTests {
     /// Photos imported together share an `addedAt` (and every photo of an album
     /// hydrated from another Mac shares the album's). Their order must not depend
     /// on the order SwiftData hands them over in, or a same-date run reshuffles
-    /// every time the album changes: ties go by filename — camera order — then sha.
+    /// every time the album changes: ties go by filename as Finder orders it, then sha.
     @Test func gridOrderBreaksDateTiesByFilenameThenSha() throws {
         let container = try makeContainer()
         let context = container.mainContext
@@ -3895,6 +3895,28 @@ struct ViewDerivedStateTests {
         let expected = ["c", "b", "d", "a"]   // IMG_0001, IMG_0002 (b < d), IMG_0003
         #expect(GridOrderCache().ordered(records).map(\.sha256) == expected)
         #expect(GridOrderCache().ordered(records.reversed()).map(\.sha256) == expected)
+    }
+
+    /// Filenames compare as Finder shows them: numbers by value, case ignored, and
+    /// the app's own "~sha8" collision renames next to their originals — plain
+    /// code-point order put "Photo 10" before "Photo 2", "IMG_0004.JPG" before
+    /// "img_0003.jpg", and "IMG_0001~…" after every IMG_ number.
+    @Test func gridOrderComparesFilenamesAsFinderDoes() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let album = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "20")
+        context.insert(album)
+        let names = ["Photo 10.jpg", "IMG_0004.JPG", "IMG_0002.heic", "Photo 2.jpg", "IMG_0001~ab12cd34.heic", "img_0003.jpg"]
+        let records = names.enumerated().map { index, name in
+            ImageRecord(sha256: "s\(index)", filename: name, sizeBytes: 1, addedAt: base, albums: [album])
+        }
+        records.forEach(context.insert)
+        try context.save()
+
+        #expect(GridOrderCache().ordered(records).map(\.filename) == [
+            "IMG_0001~ab12cd34.heic", "IMG_0002.heic", "img_0003.jpg", "IMG_0004.JPG", "Photo 2.jpg", "Photo 10.jpg",
+        ])
     }
 }
 
