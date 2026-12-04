@@ -198,20 +198,24 @@ struct B2SyncSheet: View {
                         credentials: credentials
                     )
 
-                    // Adopt what is already at the path only for an unencrypted
-                    // photo: an encrypted one there may be another import's bytes,
-                    // under another nonce than this record's, and would not
-                    // decrypt. Uploading it again replaces it with this record's.
+                    // Adopt what is already at the path only when it is plainly this
+                    // photo: unencrypted, and the same size. An encrypted one there
+                    // may be another import's bytes under another nonce than this
+                    // record's, and an unencrypted photo must not take another Mac's
+                    // ciphertext (16 bytes longer) as its own. Otherwise upload,
+                    // replacing it with this record's bytes.
+                    var adoptable: B2FileListing?
                     if alreadyExists && !image.isEncrypted {
-                        let listings = try await b2Service.listAllFiles(
+                        let size = image.sizeBytes
+                        adoptable = try await b2Service.listAllFiles(
                             bucketId: credentials.bucketId,
                             credentials: credentials,
                             prefix: remotePath
-                        )
-                        if let listing = listings.first(where: { $0.fileName == remotePath }) {
-                            image.b2FileId = listing.fileId
-                            recordedIds[image.sha256] = listing.fileId
-                        }
+                        ).first { $0.fileName == remotePath && $0.contentLength == size }
+                    }
+                    if let listing = adoptable {
+                        image.b2FileId = listing.fileId
+                        recordedIds[image.sha256] = listing.fileId
                         alreadyInB2Count += 1
                     } else {
                         let fileId = try await b2Service.uploadImage(

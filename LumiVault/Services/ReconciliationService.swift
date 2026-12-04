@@ -326,22 +326,45 @@ actor ReconciliationService {
         _ discrepancies: [Discrepancy],
         snapshots: [ImageSnapshot],
         b2Files: [B2FileListing],
-        exists: @Sendable (String) async -> Bool?
+        exists: @escaping @Sendable (String) async -> Bool?
     ) async -> [Discrepancy] {
         let snapshotBySHA = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
         let listedPaths = Set(b2Files.map(\.fileName))
-        var kept: [Discrepancy] = []
-        for discrepancy in discrepancies {
+        // Which findings need asking: those whose path is listed.
+        var toAsk: [(index: Int, id: String)] = []
+        for (index, discrepancy) in discrepancies.enumerated() {
             switch discrepancy.kind {
             case .danglingB2FileId, .staleB2FileId:
-                guard let snapshot = snapshotBySHA[discrepancy.sha256], let id = snapshot.b2FileId,
-                      listedPaths.contains("\(snapshot.albumPath)/\(snapshot.filename)") else {
-                    kept.append(discrepancy)
-                    continue
+                if let snapshot = snapshotBySHA[discrepancy.sha256], let id = snapshot.b2FileId,
+                   listedPaths.contains("\(snapshot.albumPath)/\(snapshot.filename)") {
+                    toAsk.append((index, id))
                 }
-                if await exists(id) == false { kept.append(discrepancy) }
-            default:
+            default: break
+            }
+        }
+        // A few at a time: after a large album is re-imported there can be
+        // thousands, and one at a time took minutes.
+        var answers: [Int: Bool?] = [:]
+        var next = 0
+        while next < toAsk.count {
+            let batch = toAsk[next..<min(next + 8, toAsk.count)]
+            next += batch.count
+            await withTaskGroup(of: (Int, Bool?).self) { group in
+                for item in batch { group.addTask { (item.index, await exists(item.id)) } }
+                for await (index, answer) in group { answers[index] = answer }
+            }
+        }
+        var kept: [Discrepancy] = []
+        for (index, discrepancy) in discrepancies.enumerated() {
+            guard let answer = answers[index] else { kept.append(discrepancy); continue }
+            if answer == false {
                 kept.append(discrepancy)
+            } else if case .staleB2FileId(let current) = discrepancy.kind {
+                // Not stale after all, but the newest file at the path is still in
+                // the catalog nowhere: report it as untracked, as before.
+                let path = snapshotBySHA[discrepancy.sha256].map { "\($0.albumPath)/\($0.filename)" } ?? ""
+                kept.append(Discrepancy(sha256: "", filename: path,
+                                        kind: .orphanInB2(fileId: current, fileName: path)))
             }
         }
         return kept

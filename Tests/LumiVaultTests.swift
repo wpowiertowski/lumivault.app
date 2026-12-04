@@ -1502,9 +1502,11 @@ struct ReconciliationDiffTests {
             Set(await ReconciliationService.confirmingGone(found, snapshots: [listedSnap, unlistedSnap], b2Files: [listing]) { _ in answer }
                 .map(\.sha256))
         }
-        #expect(await kept(true) == ["unlisted"])             // old version still exists
+        // Old version still exists, or could not tell: the finding goes, and the
+        // newest file at the path is reported untracked (sha256 ""), as before.
+        #expect(await kept(true) == ["unlisted", ""])
+        #expect(await kept(nil) == ["unlisted", ""])
         #expect(await kept(false) == ["listed", "unlisted"])  // confirmed gone
-        #expect(await kept(nil) == ["unlisted"])              // could not tell: as before
     }
 
     /// B2's listing shows only a name's latest version, so a file at the path

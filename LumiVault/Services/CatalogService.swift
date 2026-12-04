@@ -122,6 +122,13 @@ actor CatalogService {
     /// it the two were reconciled field by field and the old, dead fileId won
     /// whenever it sorted higher. An unchanged fileId is left alone.
     func updateImageB2FileId(sha256: String, b2FileId: String) {
+        updateImageB2FileIds([sha256: b2FileId])
+    }
+
+    /// `updateImageB2FileId` for many images in one pass over the catalog — B2 Sync
+    /// can record thousands, and a pass per image is quadratic.
+    func updateImageB2FileIds(_ fileIds: [String: String]) {
+        guard !fileIds.isEmpty else { return }
         var didChange = false
         let now = Date.now
         for (year, var yearEntry) in catalog.years {
@@ -129,8 +136,9 @@ actor CatalogService {
                 for (day, var dayEntry) in monthEntry.days {
                     for (albumName, var album) in dayEntry.albums {
                         var albumChanged = false
-                        for index in album.images.indices
-                        where album.images[index].sha256 == sha256 && album.images[index].b2FileId != b2FileId {
+                        for index in album.images.indices {
+                            guard let b2FileId = fileIds[album.images[index].sha256],
+                                  album.images[index].b2FileId != b2FileId else { continue }
                             album.images[index].b2FileId = b2FileId
                             album.images[index].updatedAt = now
                             albumChanged = true

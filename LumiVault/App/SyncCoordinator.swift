@@ -601,9 +601,7 @@ final class SyncCoordinator: @unchecked Sendable {
     /// `updateImageB2FileId` for many images (sha256 → fileId), saved once.
     func updateImageB2FileIds(_ fileIds: [String: String]) async {
         guard !fileIds.isEmpty else { return }
-        for (sha256, fileId) in fileIds {
-            await catalogService.updateImageB2FileId(sha256: sha256, b2FileId: fileId)
-        }
+        await catalogService.updateImageB2FileIds(fileIds)
         try? await catalogService.save(to: catalogURL)
     }
 

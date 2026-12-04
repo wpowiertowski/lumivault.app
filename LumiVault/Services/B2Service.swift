@@ -355,8 +355,12 @@ actor B2Service {
 
             let (data, response) = try await self.session.data(for: request)
             if let http = response as? HTTPURLResponse, http.statusCode == 404 || http.statusCode == 400 {
-                // Gone (or an id B2 does not recognise): not present.
-                return false
+                // Gone only when B2 says so; any other bad request is "could not
+                // tell" (thrown), never taken as a missing file to re-upload.
+                let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["code"] as? String
+                if http.statusCode == 404 || ["not_found", "file_not_present", "no_such_file"].contains(code ?? "") {
+                    return false
+                }
             }
             try Self.checkResponse(response, data: data)
             return true

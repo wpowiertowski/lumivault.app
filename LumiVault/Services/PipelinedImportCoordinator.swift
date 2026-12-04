@@ -1483,10 +1483,21 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     credentials: credentials
                 )
 
-                // Adopt what is already at the path only for an unencrypted photo:
-                // an encrypted one there may be another import's bytes under another
-                // nonce than this one's, and would not decrypt with this record.
-                if !alreadyExists || item.encryptionNonce != nil {
+                // Adopt what is already at the path only when it is plainly this
+                // file: unencrypted, and the size of the bytes about to be uploaded.
+                // An encrypted one there may be another import's bytes under another
+                // nonce, and an unencrypted photo must not take another Mac's
+                // ciphertext (16 bytes longer) as its own. Otherwise upload.
+                var adoptable: B2FileListing?
+                if alreadyExists, item.encryptionNonce == nil {
+                    let size = (try? FileManager.default.attributesOfItem(atPath: item.activeFileURL.path)[.size] as? NSNumber)?.int64Value
+                    adoptable = try await self.b2Service.listAllFiles(
+                        bucketId: credentials.bucketId,
+                        credentials: credentials,
+                        prefix: remotePath
+                    ).first { $0.fileName == remotePath && $0.contentLength == size }
+                }
+                if adoptable == nil {
                     let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in
                         Task { @MainActor in
                             if attempt == 0 {
@@ -1518,18 +1529,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         }
                         return false
                     }
-                    if needsBackfill {
-                        let listings = try await self.b2Service.listAllFiles(
-                            bucketId: credentials.bucketId,
-                            credentials: credentials,
-                            prefix: remotePath
-                        )
-                        if let listing = listings.first(where: { $0.fileName == remotePath }) {
-                            let fileId = listing.fileId
-                            await MainActor.run {
-                                if let record = recordsBySHA[sha] {
-                                    record.b2FileId = fileId
-                                }
+                    if needsBackfill, let fileId = adoptable?.fileId {
+                        await MainActor.run {
+                            if let record = recordsBySHA[sha] {
+                                record.b2FileId = fileId
                             }
                         }
                     }

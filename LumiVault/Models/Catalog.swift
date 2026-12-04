@@ -272,10 +272,13 @@ nonisolated extension CatalogImage {
     /// B2 off keeps the deleted object's id — shows up as a missing B2 file in
     /// reconciliation, whose heal re-uploads and stamps it.
     ///
-    /// Commutative, so two Macs converge; not strictly associative when three or
-    /// more copies differ in both id and encryption (independent imports with
-    /// encryption toggled between them), where the kept id can depend on the
-    /// order the Macs merged in. Each Mac still adopts the result, so they agree.
+    /// Commutative, so two Macs converge. Not strictly associative through the
+    /// borrowed-id exception: with three or more copies — e.g. an import whose
+    /// id later died, a heal of it, and a later independent import with no id —
+    /// the id the newest copy ends up with can depend on the order the Macs
+    /// merged in, and two Macs can hold the same version with different ids,
+    /// which then reconcile field by field (and may settle on a dead one, until
+    /// reconciliation's heal re-uploads or relinks it).
     func reconciled(with other: CatalogImage) -> CatalogImage {
         let mine = version, theirs = other.version
         if mine != theirs {
