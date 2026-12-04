@@ -933,11 +933,9 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.loadCatalogAtLaunch() }
         #expect(coordinator.isCatalogPaused)
         #expect(coordinator.libraryIsEmpty)
-        // What an "empty" library may still hold: a photo in no album (a failed
-        // migration) and an album with no photos. Neither may outlive the fresh
-        // start — an import would dedupe against the photo and take its fields.
+        // What an empty library may still hold: an album with no photos. It does
+        // not outlive the fresh start.
         let context = f.container.mainContext
-        context.insert(ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1))
         context.insert(AlbumRecord(name: "Emptied", year: "2026", month: "07", day: "28"))
         try context.save()
         // Left loaded by a catalog that went missing mid-session: not the new start.
@@ -961,40 +959,34 @@ struct SyncCoordinatorTests {
     }
 
     /// Photos that lost their album memberships (the documented failed migration
-    /// drops every one, records intact) still say where they belong: their
-    /// stored copy's path, `year/month/day/album/file`. A rebuild files them
-    /// there, so they are not an "empty" library for a fresh start to delete —
-    /// their records may hold the only copy of an encryption nonce. Only a photo
-    /// in no album that points at no stored copy counts as nothing.
-    @Test func photosInNoAlbumAreRebuiltFromTheirStoredPathAndNeverCountAsEmpty() throws {
+    /// drops every one, records intact) are never "nothing": any record may hold
+    /// the only copy of an encryption nonce, even one with no stored location or
+    /// B2 id (a store rebuilt from a catalog has no locations). A rebuild keeps
+    /// every one — under the album its stored path names, or else under a
+    /// recovery album dated by its import — and the library is empty only with
+    /// no records at all.
+    @Test func everyAlbumLessPhotoIsRebuiltAndNoneCountsAsEmpty() throws {
         let f = try Fixture()
         defer { f.cleanup() }
         let coordinator = f.makeCoordinator()
         let context = f.container.mainContext
-        let bare = ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1)
-        context.insert(bare)
-        try context.save()
         #expect(coordinator.libraryIsEmpty)
 
+        let bare = ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1)
+        bare.isEncrypted = true
+        bare.encryptionNonce = Data(repeating: 7, count: 12)
+        bare.addedAt = Date(timeIntervalSince1970: 1_785_196_800)   // 2026-07-28 UTC
         let stored = ImageRecord(sha256: "st00", filename: "kept.heic", sizeBytes: 1)
         stored.storageLocations = [StorageLocation(volumeID: "vol", relativePath: "2026/07/28/Trip/kept.heic")]
-        context.insert(stored)
+        context.insert(bare); context.insert(stored)
         try context.save()
         #expect(!coordinator.libraryIsEmpty)
-        let trip = SyncCoordinator.catalogFromLibrary(context).years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]
-        #expect(trip?.images.map(\.sha256) == ["st00"])
 
-        // B2-only (no stored location to file it by): still not nothing, and the
-        // rebuild keeps it — under a recovery album dated by its import — with its
-        // B2 id, rather than finding nothing and leaving no way out.
-        stored.storageLocations = []
-        stored.b2FileId = "4_z_live"
-        stored.addedAt = Date(timeIntervalSince1970: 1_785_196_800)   // 2026-07-28 UTC
-        try context.save()
-        #expect(!coordinator.libraryIsEmpty)
-        let recovered = SyncCoordinator.catalogFromLibrary(context)
-            .years["2026"]?.months["07"]?.days["28"]?.albums[SyncCoordinator.recoveredAlbumName]
-        #expect(recovered?.images.map(\.b2FileId) == ["4_z_live"])
+        let day = SyncCoordinator.catalogFromLibrary(context).years["2026"]?.months["07"]?.days["28"]
+        #expect(day?.albums["Trip"]?.images.map(\.sha256) == ["st00"])
+        let recovered = day?.albums[SyncCoordinator.recoveredAlbumName]?.images.first
+        #expect(recovered?.sha256 == "or00")
+        #expect(recovered?.encryptionNonce == Data(repeating: 7, count: 12).base64EncodedString())
     }
 
     /// Leftover checksum files that cannot be removed keep the catalog "expected",

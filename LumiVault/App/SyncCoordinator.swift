@@ -1119,20 +1119,16 @@ final class SyncCoordinator: @unchecked Sendable {
         }
     }
 
-    /// The library has nothing to rebuild a catalog from, and nothing a fresh
-    /// start could lose: no photo is in an album, and none points at a stored copy
-    /// — a stored location or a B2 file, whose encryption nonce may exist nowhere
-    /// else. (The rebuild files every such photo, so this matches it.) With a
-    /// missing catalog, starting fresh is offered instead. A library that cannot
-    /// be read counts as not empty: this is the only guard on starting fresh.
-    /// A count and the album-less records only — not a rebuild — so a view can
-    /// afford it.
+    /// The library holds no photo records at all: nothing to rebuild a catalog
+    /// from (the rebuild keeps every record), and nothing a fresh start could lose
+    /// — any record may hold the only copy of an encryption nonce. With a missing
+    /// catalog, starting fresh is offered instead. A library that cannot be read
+    /// counts as not empty: this is the only guard on starting fresh. A count, so
+    /// a view can afford it.
     var libraryIsEmpty: Bool {
         guard let context = modelContainer?.mainContext,
-              let filed = try? context.fetchCount(FetchDescriptor<ImageRecord>(predicate: #Predicate { !$0.albums.isEmpty })),
-              let unfiled = try? context.fetch(FetchDescriptor<ImageRecord>(predicate: #Predicate { $0.albums.isEmpty }))
-        else { return false }
-        return filed == 0 && !unfiled.contains(where: \.pointsAtStoredCopy)
+              let count = try? context.fetchCount(FetchDescriptor<ImageRecord>()) else { return false }
+        return count == 0
     }
 
     struct StartFreshIncompleteError: LocalizedError {
@@ -1179,10 +1175,9 @@ final class SyncCoordinator: @unchecked Sendable {
             // Whatever is still loaded (a catalog that went missing mid-session,
             // refused edits included) must not become the new catalog's content.
             await catalogService.clear()
-            // Nor what the library still holds outside any album, which "empty"
-            // discounted: an import dedupes against those records by sha256 and
-            // took their stale encryption, PAR2 and B2 fields into the new catalog.
-            discardRecordsOutsideAlbums()
+            // Albums left with no photos go; there are no photo records (that is
+            // what "empty" requires), so nothing stale is left to dedupe against.
+            discardEmptyAlbums()
             isCatalogUnavailable = false
             catalogFailedToDecode = false    // as in adoptCatalog
             catalogIntegrity = nil
@@ -1197,15 +1192,9 @@ final class SyncCoordinator: @unchecked Sendable {
         return started
     }
 
-    /// Delete what an empty library may still hold: photos in no album that point
-    /// at no stored copy, and albums with no photos. (`libraryIsEmpty` refuses a
-    /// fresh start while any record points at one.)
-    private func discardRecordsOutsideAlbums() {
+    /// Delete albums with no photos — all an empty library may still hold.
+    private func discardEmptyAlbums() {
         guard let context = modelContainer?.mainContext else { return }
-        for record in (try? context.fetch(FetchDescriptor<ImageRecord>())) ?? []
-        where record.albums.isEmpty && !record.pointsAtStoredCopy {
-            context.delete(record)
-        }
         for album in (try? context.fetch(FetchDescriptor<AlbumRecord>())) ?? [] where album.images.isEmpty {
             context.delete(album)
         }
@@ -1254,11 +1243,12 @@ final class SyncCoordinator: @unchecked Sendable {
             if let stored = storedAlbumSlot(of: record) {
                 add([record], to: Slot(year: stored.0, month: stored.1, day: stored.2, name: stored.3),
                     addedAt: record.addedAt)
-            } else if record.pointsAtStoredCopy {
-                // No path to file it by (a B2-only photo has no stored location):
-                // kept under a recovery album, dated by its import, so its B2 id and
-                // encryption fields stay in the catalog. Dropped, a B2-only library
-                // that lost its album links could neither rebuild nor start fresh.
+            } else {
+                // No path to file it by (a B2-only photo, or a store rebuilt from a
+                // catalog, has no stored location): kept under a recovery album,
+                // dated by its import, with its B2 id and encryption fields. Every
+                // such record: what it holds (a nonce) may exist nowhere else, and
+                // one left out was lost to the catalog the rebuild pushes everywhere.
                 let date = recoveryDateFormatter.string(from: record.addedAt).split(separator: "-").map(String.init)
                 add([record], to: Slot(year: date[0], month: date[1], day: date[2], name: recoveredAlbumName),
                     addedAt: record.addedAt)
@@ -1809,10 +1799,4 @@ final class SyncCoordinator: @unchecked Sendable {
 extension Notification.Name {
     /// Posted after the library (SwiftData) is rebuilt from a catalog.
     static let lumiVaultLibraryHydrated = Notification.Name("LumiVaultLibraryHydrated")
-}
-
-extension ImageRecord {
-    /// Has a stored copy somewhere — a location on a volume or a B2 file — and so
-    /// details (an encryption nonce) that may exist nowhere else.
-    var pointsAtStoredCopy: Bool { !storageLocations.isEmpty || b2FileId != nil }
 }
