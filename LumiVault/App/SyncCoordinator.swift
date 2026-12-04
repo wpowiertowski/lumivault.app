@@ -824,12 +824,16 @@ final class SyncCoordinator: @unchecked Sendable {
                             refreshCatalogPaused()
                             throw CatalogUnavailableError()
                         } catch {
-                            // The merge already changed the shared catalog but its
-                            // local save failed: don't distribute a copy that is not
-                            // on disk; the next save writes it. Otherwise iCloud was
-                            // unreachable (a plain push fails too) and the next push
-                            // tries the merge again.
+                            // The merge already changed the shared catalog, then
+                            // writing it to iCloud or disk failed: drop it for what is
+                            // on disk (as performSync does — kept, the next edit saved
+                            // it while the library never got it) and distribute
+                            // nothing. Otherwise iCloud was unreachable (a plain push
+                            // fails too) and the next push tries the merge again.
                             if await catalogService.currentCatalog() != beforeMerge {
+                                if FileManager.default.fileExists(atPath: catalogURL.path) {
+                                    try? await catalogService.load(from: catalogURL)
+                                }
                                 throw error
                             }
                         }
@@ -838,8 +842,16 @@ final class SyncCoordinator: @unchecked Sendable {
                 pushGeneration += 1
                 return (await catalogService.currentCatalog(), pushGeneration)
             }
+        } catch is CancellationError {
+            return  // cancelled while waiting
         } catch {
-            return  // cancelled while waiting, or the catalog went missing meanwhile
+            // The catalog went missing, or the first push's merge could not be
+            // written: nothing reached iCloud, the volumes or B2. Say so — the edit
+            // that asked for this push has already reported success.
+            lastError = error is CatalogUnavailableError
+                ? Self.catalogUnavailableMessage
+                : "The catalog was not distributed: \(error.localizedDescription)"
+            return
         }
         let catalog = snapshot
         if let hook = beforeDistributionForTesting { await hook(generation) }
