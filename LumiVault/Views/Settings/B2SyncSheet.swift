@@ -163,9 +163,7 @@ struct B2SyncSheet: View {
                 }
             }
 
-            // Per album (its path → sha256 → fileId): the upload went to the primary
-            // album's path, and only that album's entry gets the id.
-            var recordedIds: [String: [String: String]] = [:]
+            var recordedIds: [String: String] = [:]
             for image in pending {
                 guard let album = image.primaryAlbum else {
                     skippedCount += 1
@@ -217,7 +215,7 @@ struct B2SyncSheet: View {
                     }
                     if let listing = adoptable {
                         image.b2FileId = listing.fileId
-                        recordedIds["\(album.year)/\(album.month)/\(album.day)/\(album.name)", default: [:]][image.sha256] = listing.fileId
+                        recordedIds[image.sha256] = listing.fileId
                         alreadyInB2Count += 1
                     } else {
                         let fileId = try await b2Service.uploadImage(
@@ -227,7 +225,7 @@ struct B2SyncSheet: View {
                             credentials: credentials
                         )
                         image.b2FileId = fileId
-                        recordedIds["\(album.year)/\(album.month)/\(album.day)/\(album.name)", default: [:]][image.sha256] = fileId
+                        recordedIds[image.sha256] = fileId
                         uploadedCount += 1
                     }
                 } catch {

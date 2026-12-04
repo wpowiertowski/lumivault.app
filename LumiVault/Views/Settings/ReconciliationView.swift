@@ -323,15 +323,13 @@ struct ReconciliationView: View {
     /// shared catalog.json so a subsequent scan doesn't re-flag them as dangling.
     private func applyB2WriteBacks(_ heals: [HealResult]) async {
         // One catalog save: a large re-import can relink thousands.
-        var fileIds: [String: [String: String]] = [:]
+        var fileIds: [String: String] = [:]
         for heal in heals {
-            guard let newFileId = heal.outcome.b2FileIdToRecord,
-                  let record = images.first(where: { $0.sha256 == heal.sha256 }) else { continue }
-            record.b2FileId = newFileId
-            // The heal worked on the primary album's copy (its B2 path); only that
-            // album's entry gets the id.
-            guard let album = record.primaryAlbum else { continue }
-            fileIds["\(album.year)/\(album.month)/\(album.day)/\(album.name)", default: [:]][heal.sha256] = newFileId
+            guard let newFileId = heal.outcome.b2FileIdToRecord else { continue }
+            if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
+                record.b2FileId = newFileId
+            }
+            fileIds[heal.sha256] = newFileId
         }
         try? modelContext.save()
         try? await syncCoordinator.updateImageB2FileIds(fileIds)

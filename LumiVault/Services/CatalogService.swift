@@ -128,12 +128,10 @@ actor CatalogService {
     /// `updateImageB2FileId` for many images in one pass over the catalog — B2 Sync
     /// can record thousands, and a pass per image is quadratic.
     ///
-    /// `albumPath` (`year/month/day/album`) limits it to that album's entries. Each
-    /// album's copy of a photo is its own B2 object, under that album's path, so
-    /// an id uploaded for one album must not be written over another's — stamped,
-    /// it beat that album's correct id on every Mac, and deleting the first album
-    /// then left the other pointing at a deleted object.
-    func updateImageB2FileIds(_ fileIds: [String: String], inAlbum albumPath: String? = nil) {
+    /// Every album entry of the photo gets the id, as a heal always did: the
+    /// library keeps one B2 id per photo and hydration copies it from whichever
+    /// entry it reads last, so entries left disagreeing undid the write.
+    func updateImageB2FileIds(_ fileIds: [String: String]) {
         guard !fileIds.isEmpty else { return }
         var didChange = false
         let now = Date.now
@@ -141,7 +139,6 @@ actor CatalogService {
             for (month, var monthEntry) in yearEntry.months {
                 for (day, var dayEntry) in monthEntry.days {
                     for (albumName, var album) in dayEntry.albums {
-                        if let albumPath, albumPath != "\(year)/\(month)/\(day)/\(albumName)" { continue }
                         var albumChanged = false
                         for index in album.images.indices {
                             guard let b2FileId = fileIds[album.images[index].sha256],

@@ -278,7 +278,7 @@ struct SyncCoordinatorTests {
 
         let coordinator = f.makeCoordinator()
         try await f.catalogService.load(from: f.catalogURL)
-        try await coordinator.updateImageB2FileIds(["2026/07/28/Trip": ["aa11": "4_zabc123"]])
+        try await coordinator.updateImageB2FileIds(["aa11": "4_zabc123"])
 
         let image = try Catalog.load(from: f.catalogURL)
             .years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first

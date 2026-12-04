@@ -593,14 +593,11 @@ final class SyncCoordinator: @unchecked Sendable {
 
     /// Update an image's B2 fileId in the catalog and save. Used after the integrity
     /// heal pass re-uploads a file that had gone missing from B2.
-    /// Record B2 fileIds, per album (album path `year/month/day/album` → sha256 →
-    /// fileId): each album's copy of a photo is its own B2 object. Saved once;
-    /// throws when the save fails, so a caller does not report the ids recorded.
-    func updateImageB2FileIds(_ byAlbum: [String: [String: String]]) async throws {
-        guard byAlbum.values.contains(where: { !$0.isEmpty }) else { return }
-        for (albumPath, fileIds) in byAlbum {
-            await catalogService.updateImageB2FileIds(fileIds, inAlbum: albumPath)
-        }
+    /// Record B2 fileIds (sha256 → fileId), stamped, saved once. Throws when the
+    /// save fails, so a caller does not report the ids recorded.
+    func updateImageB2FileIds(_ fileIds: [String: String]) async throws {
+        guard !fileIds.isEmpty else { return }
+        await catalogService.updateImageB2FileIds(fileIds)
         try await catalogService.save(to: catalogURL)
     }
 

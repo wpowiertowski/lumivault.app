@@ -431,43 +431,6 @@ struct PipelineOrchestrationTests {
         #expect(day?.albums["Trip"]?.images.isEmpty ?? true, "Trip kept its catalog entry")
     }
 
-    /// A photo already in the album keeps its catalog entry on re-import
-    /// (`addImage` leaves it as it is), so a B2 id its record gained — set during
-    /// the import, or since — must still reach catalog.json, stamped. Left on the
-    /// record alone, the next hydration from the catalog put the old id back.
-    @Test func aReimportRecordsTheRecordsB2IdInTheCatalog() async throws {
-        let h = try PipelineHarness()
-        defer { h.cleanup() }
-        let urls = try h.makeImages(count: 1)
-        let coordinator = h.makeCoordinator()
-        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
-                                          modelContext: h.context, progress: h.progress)
-        let record = try #require(try h.records().first)
-        #expect(record.b2FileId == nil)
-        record.b2FileId = "4_z_live"
-        try h.context.save()
-
-        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
-                                          modelContext: h.context, progress: h.progress)
-
-        let entry = await h.catalogService.currentCatalog()
-            .years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first
-        #expect(entry?.b2FileId == "4_z_live")
-        #expect(entry?.updatedAt != nil)
-
-        // Into another album too: only that album's entry gets the id the record
-        // carries then — each album's copy is its own B2 object.
-        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
-                                          modelContext: h.context, progress: h.progress)
-        record.b2FileId = "4_z_beach"
-        try h.context.save()
-        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
-                                          modelContext: h.context, progress: h.progress)
-        let day = await h.catalogService.currentCatalog().years["2026"]?.months["07"]?.days["28"]
-        #expect(day?.albums["Beach"]?.images.first?.b2FileId == "4_z_beach")
-        #expect(day?.albums["Trip"]?.images.first?.b2FileId == "4_z_live", "another album's id was overwritten")
-    }
-
     @Test func deletingTheOnlyAlbumAnImageBelongsToRemovesTheImage() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }

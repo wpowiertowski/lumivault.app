@@ -82,8 +82,8 @@ nonisolated struct CatalogImage: Codable, Sendable, Equatable {
     /// decode unchanged and older app versions ignore the unknown key.
     var mediaType: String?
     var durationSeconds: Double?
-    /// When this entry's B2 file or encryption fields last changed after it was
-    /// added (a heal re-uploading it, or relinking it to the file B2 holds).
+    /// When this entry's B2 file id last changed after it was added (a heal
+    /// re-uploading it or relinking it to the file B2 holds, or B2 Sync).
     /// Optional and omitted when nil, so older catalogs decode unchanged and older
     /// app versions ignore it. With `addedAt` it dates the entry's version, which
     /// is how a merge tells the current copy from a stale one.

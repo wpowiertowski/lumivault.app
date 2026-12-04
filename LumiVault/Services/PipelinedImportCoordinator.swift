@@ -506,11 +506,6 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
             var encryptedSizes: [String: Int64] = [:]
             var catalogItemCount = 0
-            // B2 ids the records carry, recorded in the catalog in one pass after the
-            // loop: `addImage` keeps an existing entry as it is, so an id this import
-            // set for a photo already in the album stayed on the record alone, and
-            // the next hydration from catalog.json put the old one back.
-            var b2FileIds: [String: String] = [:]
 
             progress.phase = .cataloging
             progress.activeStages.insert(.cataloging)
@@ -565,7 +560,6 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         month: settings.month,
                         day: settings.day
                     )
-                    if let b2FileId = record.b2FileId { b2FileIds[record.sha256] = b2FileId }
 
                     if isNewToAlbum {
                         catalogItemCount += 1
@@ -604,12 +598,6 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     )
                 }
             }
-
-            // Only changed ids, stamped — and only this album's entries: each album's
-            // copy of a photo is its own B2 object.
-            await catalogService.updateImageB2FileIds(
-                b2FileIds, inAlbum: "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)"
-            )
 
             do {
                 try modelContext.save()

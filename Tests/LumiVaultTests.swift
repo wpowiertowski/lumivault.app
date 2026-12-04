@@ -302,16 +302,16 @@ struct CatalogServiceMergeTests {
         let image = tripImages(merged)["aa"]
         #expect(image?.b2FileId == "4_z_aaa_live")
         #expect(image?.updatedAt != nil)
-        // Scoped to one album: each album's copy of a photo is its own B2 object,
-        // so another album's entry keeps its id.
+        // Every album entry of the photo gets it: the library keeps one id per
+        // photo, and entries left disagreeing were undone by the next hydration.
         await service.addImage(original, toAlbum: "Beach", year: "2026", month: "07", day: "29")
-        await service.updateImageB2FileIds(["aa": "4_z_beach"], inAlbum: "2026/07/29/Beach")
-        let scoped = await service.currentCatalog()
-        #expect(scoped.years["2026"]?.months["07"]?.days["29"]?.albums["Beach"]?.images.first?.b2FileId == "4_z_beach")
-        #expect(tripImages(scoped)["aa"]?.b2FileId == "4_z_aaa_live")
+        await service.updateImageB2FileIds(["aa": "4_z_new"])
+        let all = await service.currentCatalog()
+        #expect(all.years["2026"]?.months["07"]?.days["29"]?.albums["Beach"]?.images.first?.b2FileId == "4_z_new")
+        #expect(tripImages(all)["aa"]?.b2FileId == "4_z_new")
         // Re-recording the same id is no change, and no new stamp.
-        let stamp = image?.updatedAt
-        await service.updateImageB2FileId(sha256: "aa", b2FileId: "4_z_aaa_live")
+        let stamp = tripImages(all)["aa"]?.updatedAt
+        await service.updateImageB2FileId(sha256: "aa", b2FileId: "4_z_new")
         #expect(tripImages(await service.currentCatalog())["aa"]?.updatedAt == stamp)
     }
 
@@ -1491,9 +1491,10 @@ struct ReconciliationDiffTests {
     }
 
     /// The name listing shows only each name's latest version, so a recorded id
-    /// missing from it may be a live older version. A finding stands only when B2
-    /// confirms the id gone; unconfirmed, a listed path counts as fine (as it
-    /// always did); with nothing at the path, the finding stands.
+    /// missing from it may be a live older version. A finding is dropped only when
+    /// B2 says the recorded id exists (then the newest file at the path is reported
+    /// untracked); confirmed gone, or could not tell, it stands — a scan must not
+    /// come back clean because B2 did not answer.
     @Test func b2FindingsNeedTheRecordedIdConfirmedGone() async {
         let spec = TestFixtures.files[0]
         let listedSnap = ImageSnapshot(sha256: "listed", filename: spec.name, par2Filename: "", b2FileId: "old-version",
