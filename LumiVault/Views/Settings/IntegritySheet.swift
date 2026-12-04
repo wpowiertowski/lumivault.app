@@ -22,7 +22,7 @@ struct IntegritySheet: View {
     /// user had dismissed. Once healing starts it runs to the end.
     @State private var healTask: Task<Void, Never>?
     /// Set when a heal is refused because catalog changes are paused.
-    @State private var healPausedMessage: String?
+    @State private var healErrorMessage: String?
 
     private let reconciliationService = ReconciliationService()
 
@@ -85,13 +85,13 @@ struct IntegritySheet: View {
         }
         .task { await runVerification() }
         .onDisappear { healTask?.cancel() }
-        .alert("Catalog Changes Paused", isPresented: Binding(
-            get: { healPausedMessage != nil },
-            set: { if !$0 { healPausedMessage = nil } }
+        .alert("Catalog Not Updated", isPresented: Binding(
+            get: { healErrorMessage != nil },
+            set: { if !$0 { healErrorMessage = nil } }
         )) {
             Button("OK", role: .cancel) { }
         } message: {
-            Text(healPausedMessage ?? "")
+            Text(healErrorMessage ?? "")
         }
     }
 
@@ -270,8 +270,9 @@ struct IntegritySheet: View {
         // new fileId: waits for any import, sync or restore, and refuses — before
         // anything is uploaded — while catalog changes are paused.
         let heals: [HealResult]
+        let catalogError: String?
         do {
-            heals = try await syncCoordinator.performCatalogEdit(onWait: {
+            (heals, catalogError) = try await syncCoordinator.performCatalogEdit(onWait: {
                 progress.phase = .waitingForCatalog
             }) { editor in
                 // Cancelled while waiting (the sheet closed): nothing touched yet.
@@ -295,15 +296,19 @@ struct IntegritySheet: View {
                 }.value
 
                 // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
+                var fileIds: [String: String] = [:]
                 for heal in heals {
                     guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
                     if let record = images.first(where: { $0.isLive && $0.sha256 == heal.sha256 }) {
                         record.b2FileId = newFileId
                     }
-                    await editor.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
+                    fileIds[heal.sha256] = newFileId
                 }
                 try? modelContext.save()
-                return heals
+                let catalogError = await SyncCoordinator.catalogNotUpdated(after: "Files were re-uploaded to B2") {
+                    try await editor.updateImageB2FileIds(fileIds)
+                }
+                return (heals, catalogError)
             }
         } catch {
             for vs in volumeSnapshots {
@@ -311,14 +316,17 @@ struct IntegritySheet: View {
             }
             progress.phase = .complete
             if !(error is CancellationError) {
-                healPausedMessage = error.localizedDescription
+                healErrorMessage = error.localizedDescription
             }
             return
         }
 
         // New B2 fileIds are in the local catalog now; send it on (iCloud, volumes,
-        // B2), outside the session the heal held.
-        if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
+        // B2), outside the session the heal held — unless the catalog save failed,
+        // when the copies sent would disagree with the one on disk.
+        if let catalogError {
+            healErrorMessage = catalogError
+        } else if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
             await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
 

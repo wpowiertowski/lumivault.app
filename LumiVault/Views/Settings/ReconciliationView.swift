@@ -17,7 +17,7 @@ struct ReconciliationView: View {
     @State private var repairCorrupted = false
     @State private var healMissing = false
     /// Set when healing is skipped because catalog changes are paused.
-    @State private var healPausedMessage: String?
+    @State private var healErrorMessage: String?
     @State private var showingB2SyncSheet = false
     @State private var showingVolumeSyncSheet = false
     @State private var selectedVolume: VolumeRecord?
@@ -101,13 +101,13 @@ struct ReconciliationView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
-        .alert("Catalog Changes Paused", isPresented: Binding(
-            get: { healPausedMessage != nil },
-            set: { if !$0 { healPausedMessage = nil } }
+        .alert("Catalog Not Updated", isPresented: Binding(
+            get: { healErrorMessage != nil },
+            set: { if !$0 { healErrorMessage = nil } }
         )) {
             Button("OK", role: .cancel) { }
         } message: {
-            Text(healPausedMessage ?? "")
+            Text(healErrorMessage ?? "")
         }
         .sheet(isPresented: $showingB2SyncSheet) {
             if let credentials = loadB2Credentials() {
@@ -305,8 +305,9 @@ struct ReconciliationView: View {
             // (or be refused by) the catalog session.
             if shouldHeal, result.discrepancies.contains(where: ReconciliationService.isHealable) {
                 var heals: [HealResult] = []
+                var catalogError: String?
                 do {
-                    heals = try await syncCoordinator.performCatalogEdit(onWait: {
+                    (heals, catalogError) = try await syncCoordinator.performCatalogEdit(onWait: {
                         progress.phase = .waitingForCatalog
                     }) { editor in
                         // Re-read inside the session: the scan dates from before the
@@ -321,17 +322,20 @@ struct ReconciliationView: View {
                             b2Credentials: b2Creds,
                             progress: progress
                         )
-                        await applyB2WriteBacks(heals, editor: editor)
-                        return heals
+                        let catalogError = await applyB2WriteBacks(heals, editor: editor)
+                        return (heals, catalogError)
                     }
                 } catch {
                     progress.phase = .complete
-                    healPausedMessage = "Missing replicas were not healed. " + error.localizedDescription
+                    healErrorMessage = "Missing replicas were not healed. " + error.localizedDescription
                 }
                 self.healResults = heals
                 // New B2 fileIds are in the local catalog now; send it on (iCloud,
-                // volumes, B2), outside the session the heal held.
-                if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
+                // volumes, B2), outside the session the heal held — unless the catalog
+                // save failed, when the copies sent would disagree with the one on disk.
+                if let catalogError {
+                    healErrorMessage = catalogError
+                } else if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
                     await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
                 }
 
@@ -358,15 +362,20 @@ struct ReconciliationView: View {
 
     /// Persist new B2 fileIds produced by the heal pass to both SwiftData and the
     /// shared catalog.json so a subsequent scan doesn't re-flag them as dangling.
-    private func applyB2WriteBacks(_ heals: [HealResult], editor: SyncCoordinator.CatalogEditor) async {
+    /// Returns why catalog.json was not updated, if it was not.
+    private func applyB2WriteBacks(_ heals: [HealResult], editor: SyncCoordinator.CatalogEditor) async -> String? {
+        var fileIds: [String: String] = [:]
         for heal in heals {
             guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
             if let record = images.first(where: { $0.isLive && $0.sha256 == heal.sha256 }) {
                 record.b2FileId = newFileId
             }
-            await editor.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
+            fileIds[heal.sha256] = newFileId
         }
         try? modelContext.save()
+        return await SyncCoordinator.catalogNotUpdated(after: "Files were re-uploaded to B2") {
+            try await editor.updateImageB2FileIds(fileIds)
+        }
     }
 
     /// Rebuild image snapshots from the current SwiftData state (post write-back)

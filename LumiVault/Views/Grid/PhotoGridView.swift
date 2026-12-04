@@ -88,7 +88,7 @@ struct PhotoGridView: View {
             // so) and refuses, before anything is deleted, while catalog changes are
             // paused. Everything it acts on is read inside it: while it waited, the
             // photo may have been removed or the album changed.
-            let outcome: (result: DeletionService.DeletionResult, sha256: String, recordDeleted: Bool)?
+            let outcome: (result: DeletionService.DeletionResult, sha256: String, recordDeleted: Bool, catalogError: String?)?
             do {
                 outcome = try await syncCoordinator.performCatalogEdit(onWait: {
                     progress.phase = .waitingForCatalog
@@ -123,8 +123,12 @@ struct PhotoGridView: View {
                     }
 
                     progress.phase = .updatingCatalog
-                    await editor.removeImage(sha256: sha256, albumName: album.name,
-                                             year: album.year, month: album.month, day: album.day)
+                    // The files are gone whatever happens here, so a failed catalog
+                    // save is reported, not thrown, and the records still go.
+                    let catalogError = await SyncCoordinator.catalogNotUpdated {
+                        try await editor.removeImage(sha256: sha256, albumName: album.name,
+                                                     year: album.year, month: album.month, day: album.day)
+                    }
 
                     // Remove from SwiftData. Only this album's copy was deleted — its
                     // catalog entry and its files — so an image also filed elsewhere has
@@ -134,7 +138,7 @@ struct PhotoGridView: View {
                     }
                     let recordDeleted = image.removeFromAlbum(album, context: modelContext)
                     try? modelContext.save()
-                    return (result, sha256, recordDeleted)
+                    return (result, sha256, recordDeleted, catalogError)
                 }
             } catch {
                 progress.errors = [error is CancellationError
@@ -155,8 +159,10 @@ struct PhotoGridView: View {
                 await thumbnailService.removeThumbnails(for: outcome.sha256)
             }
             progress.phase = .complete
-            progress.errors = outcome.result.errors
+            progress.errors = outcome.result.errors + [outcome.catalogError].compactMap { $0 }
             imageToDelete = nil
+            // Not distributed: it would disagree with the catalog on disk.
+            if outcome.catalogError != nil { return }
 
             // Distribute updated catalog in background (iCloud, volumes, B2).
             // Skip reload — in-memory catalog was already updated by the edit.

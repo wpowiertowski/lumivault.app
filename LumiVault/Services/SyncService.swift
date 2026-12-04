@@ -159,8 +159,40 @@ actor SyncService {
     /// catalog that is missing. Nil when iCloud holds none.
     func readICloudCatalog() async throws -> Catalog? {
         guard isICloudAvailable else { throw SyncError.iCloudUnavailable }
+        if usesICloud {
+            // A copy iCloud has evicted from this Mac is only a placeholder until it
+            // downloads, and reading straight after asking for it found no file:
+            // restore reported "no catalog" for one that was there.
+            try? FileManager.default.startDownloadingUbiquitousItem(at: syncURL)
+            guard try await Self.waitForICloudDownload(of: syncURL) else { return nil }
+        }
         guard let data = try readSyncTarget() else { return nil }
         return try decodeCatalog(data)
+    }
+
+    /// The placeholder iCloud leaves in place of a file it has evicted locally.
+    nonisolated static func iCloudPlaceholderURL(for url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+    }
+
+    /// Wait until `url` is downloaded. True once it exists; false at once when
+    /// neither it nor its iCloud placeholder exists (iCloud holds no such file).
+    /// Throws `SyncError.downloadTimedOut` if the placeholder never resolves.
+    nonisolated static func waitForICloudDownload(
+        of url: URL,
+        timeout: Duration = .seconds(60),
+        pollInterval: Duration = .milliseconds(250)
+    ) async throws -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) { return true }
+        let placeholder = iCloudPlaceholderURL(for: url)
+        guard fm.fileExists(atPath: placeholder.path) else { return false }
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: pollInterval)
+            if fm.fileExists(atPath: url.path) { return true }
+        }
+        throw SyncError.downloadTimedOut
     }
 
     func pullFromICloud() async throws -> Catalog? {
@@ -252,10 +284,12 @@ actor SyncService {
 
     enum SyncError: Error, LocalizedError {
         case iCloudUnavailable
+        case downloadTimedOut
 
         var errorDescription: String? {
             switch self {
             case .iCloudUnavailable: "iCloud is not available. Sign in to iCloud in System Settings."
+            case .downloadTimedOut: "iCloud has not finished downloading the catalog yet. Check your connection and try again."
             }
         }
     }

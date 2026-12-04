@@ -363,7 +363,7 @@ final class SyncCoordinator: @unchecked Sendable {
     var catalogIsMissing: Bool {
         let fm = FileManager.default
         if fm.fileExists(atPath: catalogURL.path) {
-            catalogFileSeen = true
+            markCatalogSeen()
             return false
         }
         // Once this session has seen catalog.json, its absence is a catalog that
@@ -373,6 +373,10 @@ final class SyncCoordinator: @unchecked Sendable {
         return catalogFileSeen
             || fm.fileExists(atPath: Catalog.checksumURL(for: catalogURL).path)
             || catalogDiskIsNotConnected
+    }
+
+    private func markCatalogSeen() {
+        catalogFileSeen = true
     }
 
     /// The catalog lives on an external disk (under `/Volumes/<name>/`) whose mount
@@ -423,6 +427,16 @@ final class SyncCoordinator: @unchecked Sendable {
         }
     }
 
+    /// catalog.json went away during a catalog session (its folder moved or
+    /// deleted, or its disk ejected). The save is refused rather than recreating
+    /// the catalog at the old path holding only what this session knew.
+    struct CatalogGoneError: LocalizedError {
+        let path: String
+        var errorDescription: String? {
+            "catalog.json is no longer at \(path) — its folder was moved or deleted, or its disk was ejected — so it was not recreated there. Catalog changes are paused: reconnect it and relaunch, or restore the catalog from a backup in Settings."
+        }
+    }
+
     struct CatalogDiskNotConnectedError: LocalizedError {
         let path: String
         var errorDescription: String? {
@@ -432,27 +446,68 @@ final class SyncCoordinator: @unchecked Sendable {
 
     /// The coordinator's catalog edits, for use inside `performCatalogEdit` only:
     /// they assume the caller already holds the catalog session.
+    ///
+    /// Each edit saves catalog.json and throws if that save fails or is refused
+    /// (`CatalogGoneError`). By then the caller has usually changed files, so it
+    /// has to report that the catalog was not updated — and skip the push, which
+    /// would distribute a catalog that disagrees with the one on disk.
     struct CatalogEditor {
         fileprivate let coordinator: SyncCoordinator
 
-        func removeAlbum(name: String, year: String, month: String, day: String) async {
+        func removeAlbum(name: String, year: String, month: String, day: String) async throws {
             await coordinator.catalogService.removeAlbum(name: name, year: year, month: month, day: day)
-            await coordinator.saveSharedCatalog()
+            try await coordinator.saveSharedCatalog()
         }
 
-        func removeImage(sha256: String, albumName: String, year: String, month: String, day: String) async {
+        func removeImage(sha256: String, albumName: String, year: String, month: String, day: String) async throws {
             await coordinator.catalogService.removeImage(sha256: sha256, fromAlbum: albumName, year: year, month: month, day: day)
-            await coordinator.saveSharedCatalog()
+            try await coordinator.saveSharedCatalog()
         }
 
-        func updateImageB2FileId(sha256: String, b2FileId: String) async {
-            await coordinator.catalogService.updateImageB2FileId(sha256: sha256, b2FileId: b2FileId)
-            await coordinator.saveSharedCatalog()
+        func updateImageB2FileId(sha256: String, b2FileId: String) async throws {
+            try await updateImageB2FileIds([sha256: b2FileId])
+        }
+
+        /// Record many new B2 fileIds (sha256 → fileId) with one save.
+        func updateImageB2FileIds(_ fileIds: [String: String]) async throws {
+            guard !fileIds.isEmpty else { return }
+            await coordinator.catalogService.updateImageB2FileIds(fileIds)
+            try await coordinator.saveSharedCatalog()
         }
     }
 
-    fileprivate func saveSharedCatalog() async {
-        try? await catalogService.save(to: catalogURL)
+    /// Run a catalog edit after files have already changed, and describe its
+    /// failure instead of throwing: the caller cannot undo the file changes, so it
+    /// finishes its own bookkeeping and reports this. Nil when the edit saved.
+    static func catalogNotUpdated(
+        after done: String = "The files were deleted",
+        _ edit: () async throws -> Void
+    ) async -> String? {
+        do {
+            try await edit()
+            return nil
+        } catch {
+            return "\(done), but catalog.json was not updated. \(error.localizedDescription)"
+        }
+    }
+
+    fileprivate func saveSharedCatalog() async throws {
+        try await saveCatalog(from: catalogService)
+    }
+
+    /// Save `service`'s catalog to catalog.json, for a caller holding the catalog
+    /// session (an edit, or an import through `PipelinedImportCoordinator`).
+    /// Refuses with `CatalogGoneError` when catalog.json has gone missing since
+    /// the session checked it: the save would create its folder again and leave a
+    /// catalog holding only this session's view, which the next push then copied
+    /// over every backup.
+    func saveCatalog(from service: CatalogService) async throws {
+        refreshCatalogPaused()
+        if catalogIsMissing { throw CatalogGoneError(path: catalogURL.path) }
+        if isCatalogUnavailable { throw CatalogUnavailableError() }
+        try await service.save(to: catalogURL)
+        // A first import creates catalog.json: from here its absence means it went away.
+        markCatalogSeen()
     }
 
     /// Run a destructive flow — a delete or a heal — as one catalog session, from
@@ -760,12 +815,11 @@ final class SyncCoordinator: @unchecked Sendable {
         // write is ordered with every other save of catalog.json and its .sha256 /
         // .par2 sidecars. Writing it from a separate task could interleave with a
         // concurrent save and leave the catalog and its checksum mismatched.
-        let wasPaused = isCatalogUnavailable || catalogIsMissing
-
+        //
         // Inside a catalog session, so a restore neither lands mid-import (and gets
         // overwritten by the import's save) nor mid-sync. `onWait` lets the restore
         // UI say why it has not finished while an import holds the catalog.
-        try await withCatalogSession(onWait: onWait) {
+        let wasPaused = try await withCatalogSession(onWait: onWait) {
             // Re-check once the session is ours — the disk may have gone while
             // this waited.
             if catalogDiskIsNotConnected {
@@ -783,6 +837,9 @@ final class SyncCoordinator: @unchecked Sendable {
                 }.value
                 if readable { throw CatalogReachableAgainError(path: url.path) }
             }
+            // Read once the session is ours: an import or delete that held it may
+            // have found the catalog gone and paused changes while this waited.
+            let wasPaused = isCatalogUnavailable || catalogIsMissing
             try await catalogService.replace(with: catalog, savingTo: catalogURL)
             isCatalogUnavailable = false
             refreshCatalogPaused()
@@ -798,6 +855,7 @@ final class SyncCoordinator: @unchecked Sendable {
             // preserved when a record already exists and is rediscovered by sync/verify
             // flows otherwise.
             hydrateSwiftData(from: catalog)
+            return wasPaused
         }
 
         // Leaving the paused state: syncs were refused the whole time (the launch
@@ -1153,7 +1211,9 @@ final class SyncCoordinator: @unchecked Sendable {
     }
 
     struct NoICloudCatalogError: LocalizedError {
-        var errorDescription: String? { "iCloud has no LumiVault catalog to restore from." }
+        var errorDescription: String? {
+            "iCloud has no LumiVault catalog to restore from. If this Mac was only just signed in to iCloud, it may not have received it yet — try again in a minute."
+        }
     }
 
     // MARK: - Catalog Queries
