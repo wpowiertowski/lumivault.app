@@ -1113,6 +1113,12 @@ final class SyncCoordinator: @unchecked Sendable {
         }
     }
 
+    struct LoadedCatalogNotEmptyError: LocalizedError {
+        var errorDescription: String? {
+            "catalog.json is missing, but the catalog LumiVault still has loaded lists photos this Mac's library does not. Starting fresh would lose them — restore the catalog from a backup instead."
+        }
+    }
+
     struct LibraryNotEmptyError: LocalizedError {
         var errorDescription: String? {
             "This Mac's library still holds photos. Rebuild the catalog from it instead of starting fresh."
@@ -1161,7 +1167,7 @@ final class SyncCoordinator: @unchecked Sendable {
             // Nor while the catalog still loaded (one that went missing mid-session)
             // lists photos the library lacks: the fresh start clears it, and with
             // it the only copy of their entries — encryption nonces included.
-            guard await catalogService.currentCatalog().years.isEmpty else { throw LibraryNotEmptyError() }
+            guard await catalogService.currentCatalog().years.isEmpty else { throw LoadedCatalogNotEmptyError() }
             // The leftover sidecars first, and nothing else touched unless they go:
             // a checksum file that stays keeps the catalog "expected", and a half
             // reset (marker, loaded catalog and pause latch gone) let a catalog.json
