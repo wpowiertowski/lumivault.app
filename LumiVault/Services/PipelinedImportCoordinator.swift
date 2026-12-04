@@ -1574,7 +1574,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 let counted = adoptable != nil || mayUpload
                 await MainActor.run {
                     if counted { progress.filesUploaded += 1 }
-                    progress.currentFile = progress.filesUploaded
+                    // Every item advances the bar, uploaded or not.
+                    progress.currentFile += 1
                     progress.currentFilename = fname
                 }
             } catch {
