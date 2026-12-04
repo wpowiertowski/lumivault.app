@@ -257,7 +257,7 @@ struct IntegritySheet: View {
     /// Opt-in: restore files flagged missing from a volume by copying them back
     /// from a healthy sibling volume or from B2, then re-verify.
     private func runHeal() async {
-        guard let report else { return }
+        guard let report, report.discrepancies.contains(where: ReconciliationService.isHealable) else { return }
         isHealing = true
         defer { isHealing = false }
 
@@ -314,6 +314,12 @@ struct IntegritySheet: View {
                 healPausedMessage = error.localizedDescription
             }
             return
+        }
+
+        // New B2 fileIds are in the local catalog now; send it on (iCloud, volumes,
+        // B2), outside the session the heal held.
+        if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
+            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
 
         // Re-verify so the report reflects the restored state.

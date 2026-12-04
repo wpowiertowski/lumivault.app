@@ -184,7 +184,9 @@ final class SyncCoordinator: @unchecked Sendable {
         }
 
         // A disk holding the catalog can come or go at any time; keep the paused
-        // state current for views that show it.
+        // state current for views that show it. This tracks a catalog that went
+        // missing after launch. A pause launch itself set stays until a restore or
+        // a relaunch (the alert says so): the catalog was never loaded.
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             volumeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -614,9 +616,14 @@ final class SyncCoordinator: @unchecked Sendable {
                     lastError = Self.catalogUnavailableMessage
                     return
                 }
-                guard defaults.bool(forKey: "iCloudSyncEnabled"),
-                      let service = syncService,
-                      await service.isICloudAvailable else { return }
+                // Turned off while waiting: nothing to do, nothing to report.
+                guard defaults.bool(forKey: "iCloudSyncEnabled"), let service = syncService else { return }
+                // Unavailable (signed out, say) is an error the user has to see.
+                guard await service.isICloudAvailable else {
+                    syncStatus = .error
+                    lastError = SyncService.SyncError.iCloudUnavailable.localizedDescription
+                    return
+                }
                 isSyncing = true
                 syncRequestedDuringRun = false
                 defer { isSyncing = false }
@@ -726,7 +733,7 @@ final class SyncCoordinator: @unchecked Sendable {
     ///
     /// Allowed while the catalog is unavailable — restoring is how the user gets
     /// out of that state.
-    func restoreCatalog(from source: RestoreSource) async throws -> Catalog {
+    func restoreCatalog(from source: RestoreSource, onWait: (() -> Void)? = nil) async throws -> Catalog {
         await waitUntilCatalogReady()
         // Writing the restored catalog while its disk is unplugged would create the
         // folder at the mount path on the boot volume and clear the pause, leaving
@@ -742,6 +749,11 @@ final class SyncCoordinator: @unchecked Sendable {
             catalog = try await backupService.restoreFromB2(credentials: credentials)
         case .file(let url):
             catalog = try await backupService.restoreFromFile(url: url)
+        case .iCloud:
+            guard let service = syncService, let remote = try await service.readICloudCatalog() else {
+                throw NoICloudCatalogError()
+            }
+            catalog = remote
         }
 
         // Save and adopt the restored catalog through the catalog actor, so this
@@ -751,8 +763,9 @@ final class SyncCoordinator: @unchecked Sendable {
         let wasPaused = isCatalogUnavailable || catalogIsMissing
 
         // Inside a catalog session, so a restore neither lands mid-import (and gets
-        // overwritten by the import's save) nor mid-sync.
-        try await withCatalogSession {
+        // overwritten by the import's save) nor mid-sync. `onWait` lets the restore
+        // UI say why it has not finished while an import holds the catalog.
+        try await withCatalogSession(onWait: onWait) {
             // Re-check once the session is ours — the disk may have gone while
             // this waited.
             if catalogDiskIsNotConnected {
@@ -1133,6 +1146,14 @@ final class SyncCoordinator: @unchecked Sendable {
         case volume(URL)
         case b2(B2Credentials)
         case file(URL)
+        /// iCloud's synced copy. The way back for an iCloud-only user whose local
+        /// catalog went missing: syncing is refused while it is missing (with no
+        /// local catalog, a sync to an empty iCloud would seed it with nothing).
+        case iCloud
+    }
+
+    struct NoICloudCatalogError: LocalizedError {
+        var errorDescription: String? { "iCloud has no LumiVault catalog to restore from." }
     }
 
     // MARK: - Catalog Queries

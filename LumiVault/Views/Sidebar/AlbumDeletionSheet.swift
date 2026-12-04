@@ -22,6 +22,7 @@ struct AlbumDeletionSheet: View {
                 }
 
                 Button("Done") { dismiss() }
+                    .font(Constants.Design.monoBody)
                     .keyboardShortcut(.defaultAction)
             } else if progress.phase == .complete {
                 Image(systemName: progress.errors.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -64,6 +65,7 @@ struct AlbumDeletionSheet: View {
                 // deletion starts, the user can back out.
                 if progress.phase == .waitingForCatalog {
                     Button("Cancel") { progress.cancelWaiting?() }
+                        .font(Constants.Design.monoBody)
                         .keyboardShortcut(.cancelAction)
                 }
             }

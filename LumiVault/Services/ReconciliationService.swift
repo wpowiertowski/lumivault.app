@@ -432,6 +432,15 @@ actor ReconciliationService {
     /// `.danglingB2FileId` (missing from B2). This is pure file I/O + B2; the only
     /// catalog mutation needed — a new B2 fileId after re-upload — is handed back to
     /// the caller via `.restoredToB2(newFileId:)` for an on-MainActor write-back.
+    /// Discrepancies `healReplicas` acts on: a replica that should exist and does
+    /// not. Callers check for any before taking the catalog session for a heal.
+    nonisolated static func isHealable(_ discrepancy: Discrepancy) -> Bool {
+        switch discrepancy.kind {
+        case .danglingLocation, .danglingB2FileId: return true
+        default: return false
+        }
+    }
+
     func healReplicas(
         discrepancies: [Discrepancy],
         snapshots: [ImageSnapshot],
@@ -439,12 +448,7 @@ actor ReconciliationService {
         b2Credentials: B2Credentials?,
         progress: ReconciliationProgress
     ) async -> [HealResult] {
-        let healable = discrepancies.filter {
-            switch $0.kind {
-            case .danglingLocation, .danglingB2FileId: return true
-            default: return false
-            }
-        }
+        let healable = discrepancies.filter(Self.isHealable)
         guard !healable.isEmpty else { return [] }
 
         await MainActor.run {

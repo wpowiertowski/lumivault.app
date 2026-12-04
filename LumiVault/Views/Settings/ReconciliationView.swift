@@ -301,7 +301,9 @@ struct ReconciliationView: View {
             // waiting behind an import after the uploads. With catalog changes
             // paused it is refused before anything is uploaded; the scan still
             // runs and reports.
-            if shouldHeal {
+            // Only when there is something to heal: a clean scan must not wait for
+            // (or be refused by) the catalog session.
+            if shouldHeal, result.discrepancies.contains(where: ReconciliationService.isHealable) {
                 var heals: [HealResult] = []
                 do {
                     heals = try await syncCoordinator.performCatalogEdit(onWait: {
@@ -327,6 +329,11 @@ struct ReconciliationView: View {
                     healPausedMessage = "Missing replicas were not healed. " + error.localizedDescription
                 }
                 self.healResults = heals
+                // New B2 fileIds are in the local catalog now; send it on (iCloud,
+                // volumes, B2), outside the session the heal held.
+                if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
+                    await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
+                }
 
                 if heals.contains(where: { if case .failed = $0.outcome { return false } else { return true } }) {
                     result = await reconciliationService.reconcile(

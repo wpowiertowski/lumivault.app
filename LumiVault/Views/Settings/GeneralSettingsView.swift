@@ -6,6 +6,8 @@ struct GeneralSettingsView: View {
     @AppStorage("thumbnailCacheLimit") private var thumbnailCacheLimit = 2.0 // GB
     @AppStorage("b2Enabled") private var b2Enabled = false
     @State private var isRestoring = false
+    /// The restore is waiting for an import (or sync) to release the catalog.
+    @State private var restoreWaiting = false
     @State private var restoreResult: RestoreResult?
 
     var body: some View {
@@ -54,6 +56,10 @@ struct GeneralSettingsView: View {
                         Button("From B2") { restoreFromB2() }
                             .accessibilityIdentifier("general.restoreB2")
                     }
+                    if syncCoordinator.isICloudAvailable {
+                        Button("From iCloud") { performRestore(.iCloud) }
+                            .accessibilityIdentifier("general.restoreICloud")
+                    }
                 }
                 .disabled(isRestoring)
 
@@ -61,7 +67,7 @@ struct GeneralSettingsView: View {
                     HStack {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Restoring...")
+                        Text(restoreWaiting ? "Waiting for other catalog work to finish..." : "Restoring...")
                             .font(Constants.Design.monoCaption)
                     }
                 }
@@ -76,7 +82,7 @@ struct GeneralSettingsView: View {
                     }
                 }
 
-                Text("Restore replaces your current catalog with a backup from an external volume, B2, or a local file.")
+                Text("Restore replaces your current catalog with a backup from an external volume, B2, iCloud, or a local file.")
                     .font(Constants.Design.monoCaption)
                     .foregroundStyle(.tertiary)
             }
@@ -155,11 +161,12 @@ struct GeneralSettingsView: View {
 
         Task {
             do {
-                _ = try await syncCoordinator.restoreCatalog(from: source)
+                _ = try await syncCoordinator.restoreCatalog(from: source, onWait: { restoreWaiting = true })
                 restoreResult = RestoreResult(success: true, message: "Catalog restored successfully")
             } catch {
                 restoreResult = RestoreResult(success: false, message: error.localizedDescription)
             }
+            restoreWaiting = false
             isRestoring = false
         }
     }

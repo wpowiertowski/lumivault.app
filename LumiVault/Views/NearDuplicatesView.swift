@@ -238,7 +238,9 @@ struct NearDuplicatesView: View {
                 return
             }
             guard let outcome else {
-                progress.errors = ["The photo is no longer in the album the scan showed, so nothing was deleted. Scan again to see where it is now."]
+                progress.errors = [albumID == nil
+                    ? "The photo is not filed in any album, so there is no album copy to delete."
+                    : "The photo is no longer in the album the scan showed, so nothing was deleted. Scan again to see where it is now."]
                 progress.phase = .refused
                 pendingDelete = nil
                 return

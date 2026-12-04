@@ -1157,6 +1157,71 @@ struct SyncCoordinatorTests {
         #expect(try albums(at: onVolume) == ["Trip"], "the older snapshot (with Old) reached the volume last")
     }
 
+    /// An iCloud-only user whose local catalog went missing: syncing is refused
+    /// while it is missing (an empty local catalog must not seed iCloud), so
+    /// restoring from iCloud's copy is the way back.
+    @Test(.timeLimit(.minutes(1)))
+    func restoringFromICloudRecoversAMissingCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try FileManager.default.removeItem(at: localURL)            // sidecars stay: "missing"
+        try catalog(albums: ["Trip": "aa11", "Y": "yy00"]).save(to: remoteURL)
+
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogUnavailable)
+
+        _ = try await finishes { try await coordinator.restoreCatalog(from: .iCloud) }
+        #expect(!coordinator.isCatalogUnavailable)
+        #expect(try albums(at: localURL) == ["Trip", "Y"])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func restoringFromAnEmptyICloudFailsClearly() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let (coordinator, _, _) = try makeSyncingCoordinator(f)
+        await #expect(throws: SyncCoordinator.NoICloudCatalogError.self) {
+            _ = try await finishes { try await coordinator.restoreCatalog(from: .iCloud) }
+        }
+    }
+
+    /// A restore behind an import says it is waiting, like the other flows.
+    @Test(.timeLimit(.minutes(1)))
+    func aRestoreWaitingBehindAnImportReportsIt() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        let backup = try writeBackup(f)
+
+        let holder = holdSession(coordinator)
+        for await _ in holder.started { break }
+        let waited = CompletionFlag()
+        let restore = Task { @MainActor in
+            try await coordinator.restoreCatalog(from: .file(backup), onWait: { waited.value = true })
+        }
+        try await eventually { waited.value }
+        holder.release.yield()
+        try await finishes { try await holder.task.value }
+        _ = try await finishes { try await restore.value }
+        #expect(try albumsOnDisk(f) == ["Restored": ["cc33"]])
+    }
+
+    /// The heal views skip the catalog session entirely when nothing is healable.
+    @Test func onlyMissingReplicasAreHealable() {
+        func d(_ kind: DiscrepancyKind) -> Discrepancy { Discrepancy(sha256: "s", filename: "f", kind: kind) }
+        #expect(ReconciliationService.isHealable(d(.danglingLocation(volumeID: "v"))))
+        #expect(ReconciliationService.isHealable(d(.danglingB2FileId)))
+        #expect(!ReconciliationService.isHealable(d(.orphanOnVolume(volumeID: "v", path: "p"))))
+        #expect(!ReconciliationService.isHealable(d(.orphanInB2(fileId: "i", fileName: "n"))))
+        #expect(!ReconciliationService.isHealable(d(.missingFromVolume(volumeID: "v"))))
+        #expect(!ReconciliationService.isHealable(d(.hashMismatch(volumeID: "v", expected: "a", actual: "b"))))
+    }
+
     /// Waiting for another session is cancellable, like waiting for launch.
     @Test(.timeLimit(.minutes(1)))
     func anImportCancelledWhileWaitingForAnotherSessionStops() async throws {

@@ -122,7 +122,7 @@ struct ContentView: View {
                     missing from where it should be (for example on a disk that is not \
                     connected). To protect it, LumiVault will not import, delete, sync \
                     or heal until you reconnect it and relaunch, or restore the catalog \
-                    from an external volume or B2 backup.
+                    from an external volume, B2 or iCloud.
                     """)
             }
             .alert("Catalog Integrity Warning", isPresented: $showingIntegrityAlert) {
@@ -337,6 +337,8 @@ private struct ImportPromptView: View {
     @Environment(SyncCoordinator.self) private var syncCoordinator
     @AppStorage("b2Enabled") private var b2Enabled = false
     @State private var isRestoring = false
+    /// The restore is waiting for an import (or sync) to release the catalog.
+    @State private var restoreWaiting = false
     @State private var restoreError: String?
     @State private var restoreSuccess = false
 
@@ -398,11 +400,15 @@ private struct ImportPromptView: View {
                         Button("From B2") { restoreFromB2() }
                             .accessibilityIdentifier("welcome.restoreB2")
                     }
+                    if syncCoordinator.isICloudAvailable {
+                        Button("From iCloud") { performRestore(.iCloud) }
+                            .accessibilityIdentifier("welcome.restoreICloud")
+                    }
                 }
                 .disabled(isRestoring)
 
                 if isRestoring {
-                    ProgressView("Restoring...")
+                    ProgressView(restoreWaiting ? "Waiting for other catalog work to finish..." : "Restoring...")
                         .font(Constants.Design.monoCaption)
                 }
 
@@ -460,11 +466,12 @@ private struct ImportPromptView: View {
 
         Task {
             do {
-                _ = try await syncCoordinator.restoreCatalog(from: source)
+                _ = try await syncCoordinator.restoreCatalog(from: source, onWait: { restoreWaiting = true })
                 restoreSuccess = true
             } catch {
                 restoreError = error.localizedDescription
             }
+            restoreWaiting = false
             isRestoring = false
         }
     }
