@@ -206,3 +206,10 @@ final class ImageRecord {
         self.pixelHeight = pixelHeight
     }
 }
+
+extension PersistentModel {
+    /// Still in its context and not deleted. A flow that waited (for the catalog
+    /// session, say) re-checks this before touching a record it held on to:
+    /// reading a deleted model's attributes traps.
+    var isLive: Bool { modelContext != nil && !isDeleted }
+}

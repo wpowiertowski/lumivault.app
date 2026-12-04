@@ -11,12 +11,32 @@ final class AppActivationDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct LumiVaultApp: App {
-    let container = SwiftDataContainer.create()
+    let container: ModelContainer
     let encryptionService = EncryptionService()
     let thumbnailService = ThumbnailService()
     @NSApplicationDelegateAdaptor(AppActivationDelegate.self) private var appDelegate
-    @State private var syncCoordinator = SyncCoordinator()
+    @State private var syncCoordinator: SyncCoordinator
     @State private var photosMonitor = PhotosLibraryMonitor()
+
+    /// The model container and coordinator, made once for the process. SwiftUI
+    /// keeps the first `@State` value if it ever re-creates the App struct, so a
+    /// container or coordinator made per `init` would split the app: views on a
+    /// new container while the kept coordinator syncs and hydrates the old one.
+    /// Launch work starts here too, not in a window's `.task`: the catalog gate
+    /// opens only once it has run, and a launch that restores no main window
+    /// (only Settings, say) would otherwise leave Restore and Sync waiting.
+    private static let shared: (container: ModelContainer, coordinator: SyncCoordinator) = {
+        let container = SwiftDataContainer.create()
+        let coordinator = SyncCoordinator()
+        coordinator.modelContainer = container
+        Task { await coordinator.setup() }
+        return (container, coordinator)
+    }()
+
+    init() {
+        container = Self.shared.container
+        _syncCoordinator = State(initialValue: Self.shared.coordinator)
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -27,7 +47,7 @@ struct LumiVaultApp: App {
                 .environment(\.encryptionService, encryptionService)
                 .environment(\.thumbnailService, thumbnailService)
                 .task {
-                    syncCoordinator.modelContainer = container
+                    // Runs once however many windows open; later windows just wait.
                     await syncCoordinator.setup()
                     photosMonitor.start(modelContext: container.mainContext)
                 }

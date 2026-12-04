@@ -155,6 +155,14 @@ actor SyncService {
         return fileData
     }
 
+    /// iCloud's catalog as stored there, without merging — for restoring a local
+    /// catalog that is missing. Nil when iCloud holds none.
+    func readICloudCatalog() async throws -> Catalog? {
+        guard isICloudAvailable else { throw SyncError.iCloudUnavailable }
+        guard let data = try readSyncTarget() else { return nil }
+        return try decodeCatalog(data)
+    }
+
     func pullFromICloud() async throws -> Catalog? {
         guard isICloudAvailable else { throw SyncError.iCloudUnavailable }
 
