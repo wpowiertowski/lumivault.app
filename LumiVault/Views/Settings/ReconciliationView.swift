@@ -377,22 +377,26 @@ struct ReconciliationView: View {
         }
     }
 
-    /// Persist new B2 fileIds produced by the heal pass to both SwiftData and the
-    /// shared catalog.json so a subsequent scan doesn't re-flag them as dangling.
-    /// Returns why catalog.json was not updated, if it was not.
+    /// Persist new B2 fileIds produced by the heal pass to the shared catalog.json
+    /// and then, once it has them, to SwiftData — so the two never disagree and a
+    /// subsequent scan doesn't re-flag them as dangling. Returns why catalog.json
+    /// was not updated, if it was not.
     private func applyB2WriteBacks(_ heals: [HealResult], editor: SyncCoordinator.CatalogEditor) async -> String? {
         var fileIds: [String: String] = [:]
         for heal in heals {
             guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
-            if let record = images.first(where: { $0.isLive && $0.sha256 == heal.sha256 }) {
-                record.b2FileId = newFileId
-            }
             fileIds[heal.sha256] = newFileId
         }
-        try? modelContext.save()
-        return await SyncCoordinator.catalogNotUpdated(after: "Files were re-uploaded to B2") {
+        let catalogError = await SyncCoordinator.catalogNotUpdated(after: "Files were re-uploaded to B2") {
             try await editor.updateImageB2FileIds(fileIds)
         }
+        if catalogError == nil {
+            for record in images where record.isLive {
+                if let newFileId = fileIds[record.sha256] { record.b2FileId = newFileId }
+            }
+            try? modelContext.save()
+        }
+        return catalogError
     }
 
     /// Rebuild image snapshots from the current SwiftData state (post write-back)

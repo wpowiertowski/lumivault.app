@@ -271,9 +271,6 @@ struct ImportSheet: View {
                 saveCatalog: { [syncCoordinator] in try await syncCoordinator.saveCatalog(from: $0) }
             )
 
-            // Set once the import itself starts; a cancel before then imported
-            // nothing, and pushing would re-send the whole catalog for no change.
-            var importStarted = false
             do {
                 // One catalog session: waits for launch and for any sync, restore
                 // or other import, loads catalog.json (refusing to start from an
@@ -283,7 +280,6 @@ struct ImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
-                    importStarted = true
                     try await coordinator.importFiles(
                         urls: urls,
                         settings: importSettings,
@@ -296,13 +292,10 @@ struct ImportSheet: View {
                 // what was already imported.
                 await Task { await syncCoordinator.pushAfterLocalChange() }.value
             } catch is CancellationError {
+                // Thrown only when nothing was archived (a cancel after some files
+                // returns normally and pushes above), so there is nothing to push.
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")
-                // What was archived before the cancel is in catalog.json; distribute
-                // it (in its own task — this one is cancelled).
-                if importStarted {
-                    await Task { await syncCoordinator.pushAfterLocalChange() }.value
-                }
             } catch {
                 progress.phase = .failed
                 progress.errors.append("Import failed: \(error.localizedDescription)")

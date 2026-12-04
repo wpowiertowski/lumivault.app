@@ -980,6 +980,72 @@ struct SyncCoordinatorTests {
         #expect(coordinator.isCatalogPaused, "a remount lifted the pause over a stale shared catalog")
     }
 
+    /// A coordinator whose first push merges through `service`, with a volume to
+    /// distribute to, and iCloud's copy holding an album this Mac lacks.
+    private func makeFirstPushCoordinator(_ f: Fixture) throws -> (SyncCoordinator, SyncService, localURL: URL, onVolume: URL) {
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        try f.registerVolume()
+        let dir = f.root.appendingPathComponent("sync", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let remoteURL = dir.appendingPathComponent("remote-catalog.json")
+        let localURL = dir.appendingPathComponent("local-catalog.json")
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "FromOtherMac": "om00"]).save(to: remoteURL)
+        let service = SyncService(catalogService: f.catalogService, syncURL: remoteURL)
+        let coordinator = SyncCoordinator(
+            catalogService: f.catalogService, backupService: f.backupService,
+            settingsSyncService: SettingsSyncService(
+                syncURL: f.root.appendingPathComponent("settings.json"), defaultsSuiteName: f.suiteName
+            ),
+            catalogURL: localURL, defaults: f.defaults, syncService: service, catalogReady: false
+        )
+        coordinator.modelContainer = f.container
+        return (coordinator, service, localURL, f.volumeURL.appendingPathComponent("catalog.json"))
+    }
+
+    /// The catalog vanishes during the merge a launch's first push runs. The merge
+    /// is in memory only: nothing may be distributed (it would send the unsaved
+    /// copy to every volume and B2), and changes stay paused past a remount.
+    @Test(.timeLimit(.minutes(1)))
+    func aFirstPushThatLosesTheCatalogDistributesNothingAndStaysPaused() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let (coordinator, service, localURL, onVolume) = try makeFirstPushCoordinator(f)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        let remove = { [self] in try self.removeCatalogFiles(at: localURL) }
+        await service.setBeforeLocalSaveForTesting { @MainActor in try? remove() }
+
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(!FileManager.default.fileExists(atPath: onVolume.path), "the unsaved merge reached a volume")
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)   // the disk is back
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.isCatalogPaused)
+    }
+
+    /// The first push's merge changed the shared catalog but could not save it.
+    /// That copy is not on disk, so it is not distributed this time.
+    @Test(.timeLimit(.minutes(1)))
+    func aFirstPushWhoseMergeCannotBeSavedDistributesNothing() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let (coordinator, _, localURL, onVolume) = try makeFirstPushCoordinator(f)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        let dir = localURL.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(!FileManager.default.fileExists(atPath: onVolume.path), "a merge that is not on disk reached a volume")
+
+        // Control: with the save working again, the next push merges, saves and
+        // distributes — so the volume staying empty above was the refusal.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        try await finishes { await coordinator.pushAfterLocalChange() }
+        #expect(try albums(at: onVolume) == ["Trip", "FromOtherMac"])
+    }
+
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a
     /// download). The sync's local save must not recreate it at the old path.
     @Test(.timeLimit(.minutes(1)))
@@ -1348,6 +1414,7 @@ struct SyncCoordinatorTests {
 
         #expect(!FileManager.default.fileExists(atPath: localURL.path), "the sync recreated the vanished catalog")
         #expect(coordinator.syncStatus == .error)
+        #expect(coordinator.isCatalogPaused, "views offering changes were not told")
     }
 
     /// Paused because catalog.json was missing at launch; then its disk comes
