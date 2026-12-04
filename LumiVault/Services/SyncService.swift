@@ -132,46 +132,43 @@ actor SyncService {
 
     // MARK: - Pull (sync target → local)
 
-    private func readSyncTarget() throws -> Data? {
+    /// iCloud's catalog bytes; nil only when iCloud holds no catalog. Every caller
+    /// treats nil as "seed iCloud with the local catalog", so anything else —
+    /// a copy still downloading, a file that exists but cannot be read — must not
+    /// come back as nil: that overwrote iCloud's newer catalog with this Mac's.
+    private func readSyncTarget() async throws -> Data? {
         if usesICloud {
-            // Trigger download if file is in iCloud but not local
+            // A copy iCloud has evicted from this Mac is only a placeholder until it
+            // downloads; reading straight after asking for it found no file.
             try? FileManager.default.startDownloadingUbiquitousItem(at: syncURL)
+            guard try await Self.waitForICloudDownload(of: syncURL) else { return nil }
         }
 
         guard FileManager.default.fileExists(atPath: syncURL.path) else { return nil }
 
-        var fileData: Data?
-
         if usesICloud {
             let coordinator = NSFileCoordinator()
             var coordinatorError: NSError?
+            var result: Result<Data, Error>?
 
             coordinator.coordinate(readingItemAt: syncURL, options: [], error: &coordinatorError) { coordinatedURL in
-                fileData = try? Data(contentsOf: coordinatedURL)
+                result = Result { try Data(contentsOf: coordinatedURL) }
             }
 
             if let error = coordinatorError {
                 throw error
             }
+            return try result?.get()
         } else {
-            fileData = try? Data(contentsOf: syncURL)
+            return try Data(contentsOf: syncURL)
         }
-
-        return fileData
     }
 
     /// iCloud's catalog as stored there, without merging — for restoring a local
     /// catalog that is missing. Nil when iCloud holds none.
     func readICloudCatalog() async throws -> Catalog? {
         guard isICloudAvailable else { throw SyncError.iCloudUnavailable }
-        if usesICloud {
-            // A copy iCloud has evicted from this Mac is only a placeholder until it
-            // downloads, and reading straight after asking for it found no file:
-            // restore reported "no catalog" for one that was there.
-            try? FileManager.default.startDownloadingUbiquitousItem(at: syncURL)
-            guard try await Self.waitForICloudDownload(of: syncURL) else { return nil }
-        }
-        guard let data = try readSyncTarget() else { return nil }
+        guard let data = try await readSyncTarget() else { return nil }
         return try decodeCatalog(data)
     }
 
@@ -203,7 +200,7 @@ actor SyncService {
     func pullFromICloud() async throws -> Catalog? {
         guard isICloudAvailable else { throw SyncError.iCloudUnavailable }
 
-        guard let data = try readSyncTarget() else { return nil }
+        guard let data = try await readSyncTarget() else { return nil }
         let remote = try decodeCatalog(data)
         return await catalogService.merge(remote: remote)
     }
@@ -232,7 +229,7 @@ actor SyncService {
         // take a while, and a catalog that went missing meanwhile (its folder
         // deleted, its disk ejected) must not be recreated by this sync's save.
         let localExisted = FileManager.default.fileExists(atPath: localCatalogURL.path)
-        let remoteData = try readSyncTarget()
+        let remoteData = try await readSyncTarget()
 
         guard let remoteData else {
             // No remote file yet — seed the sync target with the local catalog.

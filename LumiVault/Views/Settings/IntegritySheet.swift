@@ -319,7 +319,7 @@ struct IntegritySheet: View {
             }
             progress.phase = .complete
             if !(error is CancellationError) {
-                healErrorMessage = error.localizedDescription
+                healErrorMessage = "Missing replicas were not healed. " + error.localizedDescription
             }
             return
         }

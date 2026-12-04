@@ -716,6 +716,7 @@ final class SyncCoordinator: @unchecked Sendable {
                 defer { isSyncing = false }
                 syncStatus = .syncing
                 lastError = nil
+                let beforeMerge = await catalogService.currentCatalog()
                 do {
                     let hasRemoteChanges = try await service.sync()
                     mergedICloudThisLaunch = true
@@ -743,6 +744,14 @@ final class SyncCoordinator: @unchecked Sendable {
                     // that copy.
                     if case SyncService.SyncError.localCatalogGone = error {
                         isCatalogUnavailable = true
+                    } else if await catalogService.currentCatalog() != beforeMerge,
+                              FileManager.default.fileExists(atPath: catalogURL.path) {
+                        // The merge changed the shared catalog, then writing it to
+                        // iCloud or disk failed: drop it for what is on disk. Kept, the
+                        // next edit saved it while the library never got it — and the
+                        // next sync, seeing nothing new, never hydrated it. The next
+                        // sync merges again.
+                        try? await catalogService.load(from: catalogURL)
                     }
                     refreshCatalogPaused()
                 }

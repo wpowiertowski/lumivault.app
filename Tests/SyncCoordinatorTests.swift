@@ -1046,6 +1046,53 @@ struct SyncCoordinatorTests {
         #expect(try albums(at: onVolume) == ["Trip", "FromOtherMac"])
     }
 
+    /// iCloud's catalog exists but cannot be read. The read used to return nil —
+    /// "iCloud has no catalog" — and the sync then seeded iCloud with this Mac's
+    /// catalog, overwriting the newer one there. It must fail instead.
+    @Test(.timeLimit(.minutes(1)))
+    func anUnreadableICloudCatalogIsNotOverwritten() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let dir = f.root.appendingPathComponent("sync", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let remoteURL = dir.appendingPathComponent("remote-catalog.json")
+        try catalog(albums: ["Trip": "aa11", "FromOtherMac": "om00"]).save(to: remoteURL)
+        let remoteBefore = try Data(contentsOf: remoteURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: remoteURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: remoteURL.path) }
+        let service = SyncService(catalogService: f.catalogService, syncURL: remoteURL)
+
+        await #expect(throws: (any Error).self) { _ = try await service.sync() }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: remoteURL.path)
+        #expect(try Data(contentsOf: remoteURL) == remoteBefore, "iCloud's catalog was overwritten")
+    }
+
+    /// A sync's merge changes the shared catalog before it writes iCloud and disk.
+    /// When those writes fail, the merge must not stay in memory: kept, the next
+    /// edit saved it while the library never got it, and the next sync (seeing
+    /// nothing new) never hydrated it.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncWhoseMergeCannotBeWrittenDropsItFromMemory() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "FromOtherMac": "om00"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        let dir = localURL.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+
+        try await finishes { await coordinator.performSync() }
+
+        #expect(coordinator.syncStatus == .error)
+        let shared = await f.catalogService.currentCatalog()
+        #expect(shared.years["2026"]?.months["07"]?.days["28"]?.albums["FromOtherMac"] == nil,
+                "an unwritten merge stayed in the shared catalog")
+    }
+
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a
     /// download). The sync's local save must not recreate it at the old path.
     @Test(.timeLimit(.minutes(1)))
