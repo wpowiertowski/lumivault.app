@@ -131,10 +131,11 @@ struct B2SyncSheet: View {
     private var completeView: some View {
         VStack(spacing: 12) {
             Spacer()
-            Image(systemName: "checkmark.circle")
+            // Not a success when the uploads could not be recorded in catalog.json.
+            Image(systemName: catalogError == nil ? "checkmark.circle" : "exclamationmark.triangle")
                 .font(.system(size: 32))
-                .foregroundStyle(.green)
-            Text("Sync Complete")
+                .foregroundStyle(catalogError == nil ? .green : .orange)
+            Text(catalogError == nil ? "Sync Complete" : "Uploaded, Not Recorded")
                 .font(Constants.Design.monoHeadline)
             HStack(spacing: 20) {
                 B2SyncStat(label: "Uploaded", value: uploadedCount)

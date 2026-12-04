@@ -1134,9 +1134,10 @@ final class SyncCoordinator: @unchecked Sendable {
     /// unless the library is empty (rebuild instead), and in the cases rebuild is.
     /// Returns false when the catalog came back, or was restored, meanwhile.
     @discardableResult
-    func startFreshWithoutCatalog() async throws -> Bool {
+    func startFreshWithoutCatalog(onWait: (() -> Void)? = nil) async throws -> Bool {
+        if !isCatalogReady { onWait?() }
         await waitUntilCatalogReady()
-        let started = try await withCatalogSession {
+        let started = try await withCatalogSession(onWait: onWait) {
             refreshCatalogPaused()
             guard isCatalogPaused else { return false }  // restored meanwhile
             if catalogDiskIsNotConnected { throw CatalogDiskNotConnectedError(path: catalogURL.path) }
@@ -1145,17 +1146,25 @@ final class SyncCoordinator: @unchecked Sendable {
                 throw CatalogReturnedError(path: catalogURL.path)
             }
             guard libraryIsEmpty else { throw LibraryNotEmptyError() }
-            defaults.removeObject(forKey: Self.catalogSeenAtPathKey)
-            catalogFileSeen = false
+            // The leftover sidecars first, and nothing else touched unless they go:
+            // a checksum file that stays keeps the catalog "expected", and a half
+            // reset (marker, loaded catalog and pause latch gone) let a catalog.json
+            // that came back be overwritten by the next sync from an empty start.
             Catalog.removeSidecars(of: catalogURL)
+            if FileManager.default.fileExists(atPath: Catalog.checksumURL(for: catalogURL).path) {
+                throw StartFreshIncompleteError(folder: catalogURL.deletingLastPathComponent().path)
+            }
+            // Only this catalog's marker: a test process runs against a temporary
+            // library in the real defaults domain, whose marker it must not clear.
+            if defaults.string(forKey: Self.catalogSeenAtPathKey) == catalogURL.path {
+                defaults.removeObject(forKey: Self.catalogSeenAtPathKey)
+            }
+            catalogFileSeen = false
             // Whatever is still loaded (a catalog that went missing mid-session,
             // refused edits included) must not become the new catalog's content.
             await catalogService.clear()
             isCatalogUnavailable = false
             refreshCatalogPaused()
-            if isCatalogPaused {
-                throw StartFreshIncompleteError(folder: catalogURL.deletingLastPathComponent().path)
-            }
             pendingCatalogNotice = nil
             if lastError == Self.catalogUnavailableMessage { lastError = nil }
             return true
