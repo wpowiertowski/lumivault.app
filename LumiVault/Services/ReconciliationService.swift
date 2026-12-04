@@ -43,7 +43,12 @@ actor ReconciliationService {
                     credentials: credentials
                 )
                 scannedB2Files = b2Files.count
-                let b2Results = Self.diffB2(snapshots: snapshots, b2Files: b2Files)
+                let b2Results = await Self.confirmingGone(
+                    Self.diffB2(snapshots: snapshots, b2Files: b2Files),
+                    snapshots: snapshots, b2Files: b2Files
+                ) { [b2Service] fileId in
+                    try? await b2Service.fileIdExists(fileId: fileId, credentials: credentials)
+                }
                 discrepancies.append(contentsOf: b2Results)
                 await MainActor.run { progress.discrepanciesFound = discrepancies.count }
             } catch {
@@ -308,6 +313,38 @@ actor ReconciliationService {
         }
 
         return discrepancies
+    }
+
+    /// Drop B2 findings whose recorded id still exists. `diffB2` works from the
+    /// name listing, which shows only each name's latest version, so a recorded
+    /// id missing from it — while its path is listed — may be a live older
+    /// version, and re-uploading or relinking it would be needless. `exists`
+    /// asks B2 (nil: could not tell). Unconfirmed ids whose path is listed are
+    /// dropped, as such a path always counted as fine; with no file at the path
+    /// the finding stands, as before.
+    nonisolated static func confirmingGone(
+        _ discrepancies: [Discrepancy],
+        snapshots: [ImageSnapshot],
+        b2Files: [B2FileListing],
+        exists: @Sendable (String) async -> Bool?
+    ) async -> [Discrepancy] {
+        let snapshotBySHA = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        let listedPaths = Set(b2Files.map(\.fileName))
+        var kept: [Discrepancy] = []
+        for discrepancy in discrepancies {
+            switch discrepancy.kind {
+            case .danglingB2FileId, .staleB2FileId:
+                guard let snapshot = snapshotBySHA[discrepancy.sha256], let id = snapshot.b2FileId,
+                      listedPaths.contains("\(snapshot.albumPath)/\(snapshot.filename)") else {
+                    kept.append(discrepancy)
+                    continue
+                }
+                if await exists(id) == false { kept.append(discrepancy) }
+            default:
+                kept.append(discrepancy)
+            }
+        }
+        return kept
     }
 
     // MARK: - Repair

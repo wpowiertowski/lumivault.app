@@ -1483,7 +1483,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     credentials: credentials
                 )
 
-                if !alreadyExists {
+                // Adopt what is already at the path only for an unencrypted photo:
+                // an encrypted one there may be another import's bytes under another
+                // nonce than this one's, and would not decrypt with this record.
+                if !alreadyExists || item.encryptionNonce != nil {
                     let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in
                         Task { @MainActor in
                             if attempt == 0 {

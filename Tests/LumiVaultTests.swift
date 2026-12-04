@@ -367,6 +367,16 @@ struct CatalogServiceMergeTests {
         let winner = staleHealed.reconciled(with: reimport)
         #expect(winner.b2FileId == "id-a" && winner.encryptionNonce == "nonce-new")
         #expect(reimport.reconciled(with: staleHealed) == winner)
+
+        // Merge order does not matter across three versions: the newer copy keeps
+        // its own dates, so the version picked is a plain maximum. (It took the
+        // older copy's later updatedAt, and two Macs merging these in different
+        // orders ended on equal versions with different ids.)
+        var a = legacyA; a.addedAt = t0; a.updatedAt = t0.addingTimeInterval(500); a.b2FileId = "X"
+        var b = legacyA; b.addedAt = t0.addingTimeInterval(300); b.b2FileId = "R"
+        var c = legacyA; c.addedAt = t0.addingTimeInterval(300); c.updatedAt = t0.addingTimeInterval(450); c.b2FileId = "R2"
+        #expect(a.reconciled(with: b).reconciled(with: c) == a.reconciled(with: b.reconciled(with: c)))
+        #expect(a.reconciled(with: b).reconciled(with: c).b2FileId == "R2")
     }
 
     /// `updated_at` is optional: omitted when nil (a catalog with no heals keeps
@@ -1471,6 +1481,30 @@ struct ReconciliationDiffTests {
         if case .relinkedB2 = heals.first?.outcome {} else {
             Issue.record("Expected .relinkedB2, got \(String(describing: heals.first?.outcome))")
         }
+    }
+
+    /// The name listing shows only each name's latest version, so a recorded id
+    /// missing from it may be a live older version. A finding stands only when B2
+    /// confirms the id gone; unconfirmed, a listed path counts as fine (as it
+    /// always did); with nothing at the path, the finding stands.
+    @Test func b2FindingsNeedTheRecordedIdConfirmedGone() async {
+        let spec = TestFixtures.files[0]
+        let listedSnap = ImageSnapshot(sha256: "listed", filename: spec.name, par2Filename: "", b2FileId: "old-version",
+                                       storageLocations: [], albumPath: spec.albumPath, sizeBytes: Int64(spec.size))
+        let unlistedSnap = ImageSnapshot(sha256: "unlisted", filename: "other.heic", par2Filename: "", b2FileId: "gone",
+                                         storageLocations: [], albumPath: spec.albumPath)
+        let listing = B2FileListing(fileId: "latest", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))
+        let found = ReconciliationService.diffB2(snapshots: [listedSnap, unlistedSnap], b2Files: [listing])
+            .filter { $0.sha256 != "" }
+        #expect(found.count == 2)
+
+        func kept(_ answer: Bool?) async -> Set<String> {
+            Set(await ReconciliationService.confirmingGone(found, snapshots: [listedSnap, unlistedSnap], b2Files: [listing]) { _ in answer }
+                .map(\.sha256))
+        }
+        #expect(await kept(true) == ["unlisted"])             // old version still exists
+        #expect(await kept(false) == ["listed", "unlisted"])  // confirmed gone
+        #expect(await kept(nil) == ["unlisted"])              // could not tell: as before
     }
 
     /// B2's listing shows only a name's latest version, so a file at the path

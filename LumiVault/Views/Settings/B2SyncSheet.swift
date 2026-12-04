@@ -163,6 +163,7 @@ struct B2SyncSheet: View {
                 }
             }
 
+            var recordedIds: [String: String] = [:]
             for image in pending {
                 guard let album = image.primaryAlbum else {
                     skippedCount += 1
@@ -209,6 +210,7 @@ struct B2SyncSheet: View {
                         )
                         if let listing = listings.first(where: { $0.fileName == remotePath }) {
                             image.b2FileId = listing.fileId
+                            recordedIds[image.sha256] = listing.fileId
                         }
                         alreadyInB2Count += 1
                     } else {
@@ -219,6 +221,7 @@ struct B2SyncSheet: View {
                             credentials: credentials
                         )
                         image.b2FileId = fileId
+                        recordedIds[image.sha256] = fileId
                         uploadedCount += 1
                     }
                 } catch {
@@ -230,6 +233,10 @@ struct B2SyncSheet: View {
             }
 
             try? modelContext.save()
+            // In catalog.json too (stamped), with one save: set on the records
+            // alone, the next hydration from the catalog erased them, and every
+            // B2 Sync uploaded those photos again.
+            await syncCoordinator.updateImageB2FileIds(recordedIds)
             await syncCoordinator.pushAfterLocalChange()
             phase = .complete
         }

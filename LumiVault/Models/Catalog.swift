@@ -283,11 +283,10 @@ nonisolated extension CatalogImage {
             var newer = selfIsNewer ? self : other
             let older = selfIsNewer ? other : self
             if newer.b2FileId == nil, newer.encryptsLike(older) { newer.b2FileId = older.b2FileId }
-            // Each date keeps its latest value: `addedAt` is what lets a re-import
-            // outlive an older deletion tombstone, and the result stays dated as
-            // the newer version.
-            newer.addedAt = Self.latest(addedAt, other.addedAt)
-            newer.updatedAt = Self.latest(updatedAt, other.updatedAt)
+            // The newer copy keeps its own dates: it is that version. Taking the
+            // older copy's later `updatedAt` dated it as a change it never had,
+            // so three Macs merging in different orders could disagree and a dead
+            // id win. (Its `addedAt` is already the latest, as versions order by it.)
             return newer
         }
         func pick(_ a: String, _ b: String) -> String { a >= b ? a : b }
@@ -348,9 +347,6 @@ nonisolated extension CatalogImage {
             && encryptionNonce == other.encryptionNonce
     }
 
-    private static func latest(_ a: Date?, _ b: Date?) -> Date? {
-        [a, b].compactMap { $0 }.max()
-    }
 }
 
 // MARK: - Encoder/Decoder Helpers

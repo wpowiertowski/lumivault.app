@@ -598,6 +598,15 @@ final class SyncCoordinator: @unchecked Sendable {
         try? await catalogService.save(to: catalogURL)
     }
 
+    /// `updateImageB2FileId` for many images (sha256 → fileId), saved once.
+    func updateImageB2FileIds(_ fileIds: [String: String]) async {
+        guard !fileIds.isEmpty else { return }
+        for (sha256, fileId) in fileIds {
+            await catalogService.updateImageB2FileId(sha256: sha256, b2FileId: fileId)
+        }
+        try? await catalogService.save(to: catalogURL)
+    }
+
     /// Sync the settings document (import defaults, B2/encryption config, volume
     /// identities). Safe to call often — pushes only when the document content changed.
     /// Views call this after mutating state that lives outside UserDefaults (volumes).

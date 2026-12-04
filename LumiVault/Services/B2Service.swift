@@ -336,6 +336,33 @@ actor B2Service {
         }
     }
 
+    /// Whether a file version with this id exists (b2_get_file_info). The name
+    /// listing shows only each name's latest version, so an id missing from it
+    /// may still be a live older version.
+    func fileIdExists(fileId: String, credentials: B2Credentials) async throws -> Bool {
+        try await withRetry(credentials: credentials) {
+            if self.authorization == nil {
+                try await self.authorize(credentials: credentials)
+            }
+            guard let auth = self.authorization else { throw B2Error.notAuthorized }
+
+            let url = URL(string: "\(auth.apiURL)/b2api/v2/b2_get_file_info")!
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue(auth.authorizationToken, forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["fileId": fileId])
+
+            let (data, response) = try await self.session.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode == 404 || http.statusCode == 400 {
+                // Gone (or an id B2 does not recognise): not present.
+                return false
+            }
+            try Self.checkResponse(response, data: data)
+            return true
+        }
+    }
+
     // MARK: - List All Files
 
     func listAllFiles(
