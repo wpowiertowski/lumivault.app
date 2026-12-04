@@ -302,6 +302,13 @@ struct CatalogServiceMergeTests {
         let image = tripImages(merged)["aa"]
         #expect(image?.b2FileId == "4_z_aaa_live")
         #expect(image?.updatedAt != nil)
+        // Scoped to one album: each album's copy of a photo is its own B2 object,
+        // so another album's entry keeps its id.
+        await service.addImage(original, toAlbum: "Beach", year: "2026", month: "07", day: "29")
+        await service.updateImageB2FileIds(["aa": "4_z_beach"], inAlbum: "2026/07/29/Beach")
+        let scoped = await service.currentCatalog()
+        #expect(scoped.years["2026"]?.months["07"]?.days["29"]?.albums["Beach"]?.images.first?.b2FileId == "4_z_beach")
+        #expect(tripImages(scoped)["aa"]?.b2FileId == "4_z_aaa_live")
         // Re-recording the same id is no change, and no new stamp.
         let stamp = image?.updatedAt
         await service.updateImageB2FileId(sha256: "aa", b2FileId: "4_z_aaa_live")
@@ -1502,11 +1509,13 @@ struct ReconciliationDiffTests {
             Set(await ReconciliationService.confirmingGone(found, snapshots: [listedSnap, unlistedSnap], b2Files: [listing]) { _ in answer }
                 .map(\.sha256))
         }
-        // Old version still exists, or could not tell: the finding goes, and the
-        // newest file at the path is reported untracked (sha256 ""), as before.
+        // Old version still exists: the finding goes, and the newest file at the
+        // path is reported untracked (sha256 ""), as before.
         #expect(await kept(true) == ["unlisted", ""])
-        #expect(await kept(nil) == ["unlisted", ""])
-        #expect(await kept(false) == ["listed", "unlisted"])  // confirmed gone
+        // Confirmed gone, or could not tell (B2 unreachable): the finding stays —
+        // a repair scan must not come back clean because B2 did not answer.
+        #expect(await kept(false) == ["listed", "unlisted"])
+        #expect(await kept(nil) == ["listed", "unlisted"])
     }
 
     /// B2's listing shows only a name's latest version, so a file at the path

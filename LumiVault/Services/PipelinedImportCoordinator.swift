@@ -605,7 +605,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 }
             }
 
-            await catalogService.updateImageB2FileIds(b2FileIds)   // only changed ids, stamped
+            // Only changed ids, stamped — and only this album's entries: each album's
+            // copy of a photo is its own B2 object.
+            await catalogService.updateImageB2FileIds(
+                b2FileIds, inAlbum: "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)"
+            )
 
             do {
                 try modelContext.save()
@@ -1578,8 +1582,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 }
 
                 let fname = snap.filename
+                // Nothing uploaded or adopted (an archived encrypted photo): not counted.
+                let counted = adoptable != nil || mayUpload
                 await MainActor.run {
-                    progress.filesUploaded += 1
+                    if counted { progress.filesUploaded += 1 }
                     progress.currentFile = progress.filesUploaded
                     progress.currentFilename = fname
                 }

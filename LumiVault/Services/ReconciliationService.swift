@@ -319,9 +319,10 @@ actor ReconciliationService {
     /// name listing, which shows only each name's latest version, so a recorded
     /// id missing from it — while its path is listed — may be a live older
     /// version, and re-uploading or relinking it would be needless. `exists`
-    /// asks B2 (nil: could not tell). Unconfirmed ids whose path is listed are
-    /// dropped, as such a path always counted as fine; with no file at the path
-    /// the finding stands, as before.
+    /// asks B2 (nil: could not tell). A finding is dropped only when B2 says the
+    /// recorded id exists — then the newest file at the path is reported untracked,
+    /// as before; could-not-tell keeps it, so a scan run while B2 is unreachable
+    /// does not come back clean. With no file at the path the finding stands.
     nonisolated static func confirmingGone(
         _ discrepancies: [Discrepancy],
         snapshots: [ImageSnapshot],
@@ -357,7 +358,10 @@ actor ReconciliationService {
         var kept: [Discrepancy] = []
         for (index, discrepancy) in discrepancies.enumerated() {
             guard let answer = answers[index] else { kept.append(discrepancy); continue }
-            if answer == false {
+            // Kept unless B2 says the recorded id exists: "could not tell" (B2 not
+            // reachable) used to drop it silently, and a repair scan came back
+            // clean while the photo still would not load.
+            if answer != true {
                 kept.append(discrepancy)
             } else if case .staleB2FileId(let current) = discrepancy.kind {
                 // Not stale after all, but the newest file at the path is still in
