@@ -198,6 +198,9 @@ struct B2SyncSheet: View {
                     processedImages += 1
                     continue
                 }
+                // Read before the network calls below: a sync can delete the
+                // record while they run, and reading it then traps.
+                let sha256 = image.sha256
 
                 let remotePath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)/\(image.filename)"
 
@@ -240,7 +243,7 @@ struct B2SyncSheet: View {
                         let fileId = try await b2Service.uploadImage(
                             fileURL: source,
                             remotePath: remotePath,
-                            sha256: image.sha256,
+                            sha256: sha256,
                             credentials: credentials
                         )
                         fileIds.append((image, fileId))

@@ -10,6 +10,8 @@ struct GeneralSettingsView: View {
     @State private var restoreWaiting = false
     @State private var restoreResult: RestoreResult?
     @State private var showingRebuildConfirmation = false
+    /// What the progress label says while a restore or rebuild runs.
+    @State private var restoreActivity = "Restoring..."
 
     var body: some View {
         Form {
@@ -35,7 +37,9 @@ struct GeneralSettingsView: View {
                     }
                     Text(catalogExists
                         ? "Your catalog and its recovery files live here."
-                        : "Empty for now — the catalog is created on your first import.")
+                        : syncCoordinator.isCatalogPaused
+                            ? "catalog.json is missing — restore it or rebuild it below."
+                            : "Empty for now — the catalog is created on your first import.")
                         .font(Constants.Design.monoCaption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -76,7 +80,7 @@ struct GeneralSettingsView: View {
                     HStack {
                         ProgressView()
                             .controlSize(.small)
-                        Text(restoreWaiting ? "Waiting for other catalog work to finish..." : "Restoring...")
+                        Text(restoreWaiting ? "Waiting for other catalog work to finish..." : restoreActivity)
                             .font(Constants.Design.monoCaption)
                     }
                 }
@@ -181,6 +185,7 @@ struct GeneralSettingsView: View {
 
     private func performRestore(_ source: SyncCoordinator.RestoreSource) {
         isRestoring = true
+        restoreActivity = "Restoring..."
         restoreResult = nil
 
         Task {
@@ -197,11 +202,14 @@ struct GeneralSettingsView: View {
 
     private func rebuildCatalog() {
         isRestoring = true
+        restoreActivity = "Rebuilding..."
         restoreResult = nil
         Task {
             do {
-                try await syncCoordinator.rebuildCatalogFromLibrary(onWait: { restoreWaiting = true })
-                restoreResult = RestoreResult(success: true, message: "Catalog rebuilt from this Mac's library")
+                let rebuilt = try await syncCoordinator.rebuildCatalogFromLibrary(onWait: { restoreWaiting = true })
+                restoreResult = RestoreResult(success: true, message: rebuilt
+                    ? "Catalog rebuilt from this Mac's library"
+                    : "catalog.json is back, so there was nothing to rebuild")
             } catch {
                 restoreResult = RestoreResult(success: false, message: error.localizedDescription)
             }

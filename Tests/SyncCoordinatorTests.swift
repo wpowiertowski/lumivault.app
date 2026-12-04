@@ -871,12 +871,82 @@ struct SyncCoordinatorTests {
         try await finishes { await relaunched.loadCatalogAtLaunch() }
         #expect(relaunched.canRebuildCatalog)
 
-        try await finishes { try await relaunched.rebuildCatalogFromLibrary() }
+        _ = try await finishes { try await relaunched.rebuildCatalogFromLibrary() }
 
         #expect(!relaunched.isCatalogPaused)
         #expect(!relaunched.canRebuildCatalog)
         #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
         #expect(try f.container.mainContext.fetchCount(FetchDescriptor<ImageRecord>()) == 1)
+    }
+
+    /// An empty library — its store reset at the same time catalog.json went
+    /// missing — would rebuild an empty catalog, which the next push copies over
+    /// every backup. Refused; nothing is written.
+    @Test(.timeLimit(.minutes(1)))
+    func anEmptyLibraryIsNotRebuiltIntoAnEmptyCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)  // seen before, now gone
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.canRebuildCatalog)
+
+        await #expect(throws: SyncCoordinator.NothingToRebuildError.self) {
+            _ = try await finishes { try await coordinator.rebuildCatalogFromLibrary() }
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+        #expect(coordinator.isCatalogPaused)
+    }
+
+    /// A catalog that went missing mid-session is still loaded, deletion markers
+    /// and all. The rebuild keeps the markers for what the library no longer
+    /// holds, so a merge with another Mac's copy cannot bring back what this Mac
+    /// deleted. A rebuild that finds the catalog back reports it did nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func aRebuildKeepsDeletionMarkersForWhatTheLibraryNoLongerHolds() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try catalog(albums: ["Trip": "aa11", "Old": "oo00"]).save(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }   // hydrates both albums
+
+        // Delete Old: the catalog records a marker, the library drops the records.
+        try await coordinator.performCatalogEdit {
+            try await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
+        }
+        let context = f.container.mainContext
+        for album in try context.fetch(FetchDescriptor<AlbumRecord>()) where album.name == "Old" {
+            for image in album.images { context.delete(image) }
+            context.delete(album)
+        }
+        try context.save()
+
+        try removeCatalogFiles(at: f.catalogURL)       // gone mid-session
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.canRebuildCatalog)
+        #expect(try await finishes { try await coordinator.rebuildCatalogFromLibrary() })
+
+        let rebuilt = try Catalog.load(from: f.catalogURL)
+        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
+        #expect(rebuilt.deletions?.map(\.album) == ["Old"])
+
+        // Already back: nothing to rebuild.
+        #expect(try await finishes { try await coordinator.rebuildCatalogFromLibrary() } == false)
+    }
+
+    /// Only markers for items the catalog does not hold survive: one for an item
+    /// it lists would contradict it.
+    @Test func onlyDeletionMarkersForAbsentItemsAreKept() {
+        let catalog = catalog(albums: ["Trip": "aa11"])
+        let marker = { (album: String, sha: String?) in
+            CatalogTombstone(year: "2026", month: "07", day: "28", album: album, sha256: sha, deletedAt: .now)
+        }
+        let kept = SyncCoordinator.tombstones(
+            [marker("Trip", nil), marker("Trip", "aa11"), marker("Trip", "zz99"), marker("Gone", nil)],
+            absentFrom: catalog
+        )
+        #expect(kept?.map { "\($0.album)/\($0.sha256 ?? "*")" } == ["Trip/zz99", "Gone/*"])
+        #expect(SyncCoordinator.tombstones([marker("Trip", nil)], absentFrom: catalog) == nil)
     }
 
     /// A catalog rebuilt from the library is the catalog hydration read it from:
@@ -926,7 +996,7 @@ struct SyncCoordinatorTests {
         #expect(!coordinator.canRebuildCatalog)
 
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
-            try await finishes { try await coordinator.rebuildCatalogFromLibrary() }
+            _ = try await finishes { try await coordinator.rebuildCatalogFromLibrary() }
         }
         #expect(try Data(contentsOf: f.catalogURL) == untouched)
         #expect(coordinator.isCatalogPaused)
