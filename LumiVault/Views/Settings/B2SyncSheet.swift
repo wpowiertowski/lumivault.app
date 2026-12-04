@@ -20,8 +20,10 @@ struct B2SyncSheet: View {
     @State private var catalogError: String?
     /// Waiting for an import, sync or restore to finish before recording the IDs.
     @State private var waitingForCatalog = false
-    /// The running sync. Cancel stops it after the file in flight; what was
-    /// already uploaded is still recorded.
+    /// The running sync. Cancel stops it, cutting off the upload in flight (B2
+    /// keeps nothing partial, and a later run finds whatever did finish); what was
+    /// already uploaded is still recorded. The sheet closes on Cancel, so a failure
+    /// to record those IDs is not shown — the next run records them.
     @State private var syncTask: Task<Void, Never>?
 
     var body: some View {
@@ -283,7 +285,7 @@ struct B2SyncSheet: View {
                 waitingForCatalog = false
                 let live = fileIds.filter { $0.image.isLive }
                 let bySHA = Dictionary(live.map { ($0.image.sha256, $0.fileId) }, uniquingKeysWith: { _, last in last })
-                let error = await SyncCoordinator.catalogNotUpdated(after: "Files were uploaded to B2") {
+                let error = await SyncCoordinator.catalogNotUpdated(after: "The files are in B2") {
                     try await editor.updateImageB2FileIds(bySHA)
                 }
                 // The records only once catalog.json has the IDs: ahead of it, they
@@ -297,7 +299,7 @@ struct B2SyncSheet: View {
             }
         } catch {
             // Paused while the uploads ran: the files are in B2, unrecorded.
-            catalogError = "Files were uploaded to B2, but catalog.json was not updated. \(error.localizedDescription)"
+            catalogError = "The files are in B2, but catalog.json was not updated. \(error.localizedDescription)"
         }
         waitingForCatalog = false
         // Not distributed when the save failed: it would disagree with the catalog on disk.

@@ -933,9 +933,15 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.loadCatalogAtLaunch() }
         #expect(coordinator.isCatalogPaused)
         #expect(coordinator.libraryIsEmpty)
+        // Left loaded by a catalog that went missing mid-session: not the new start.
+        await f.catalogService.addImage(
+            CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
+            toAlbum: "Old", year: "2026", month: "07", day: "28"
+        )
 
         #expect(try await finishes { try await coordinator.startFreshWithoutCatalog() })
 
+        #expect(await f.catalogService.currentCatalog().years.isEmpty, "the old catalog would be saved as the new one")
         #expect(!coordinator.isCatalogPaused)
         #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == nil)
         #expect(!FileManager.default.fileExists(atPath: Catalog.checksumURL(for: f.catalogURL).path))
@@ -943,6 +949,60 @@ struct SyncCoordinatorTests {
         let relaunched = f.makeCoordinator(catalogReady: false, catalogService: CatalogService())
         try await finishes { await relaunched.loadCatalogAtLaunch() }
         #expect(!relaunched.isCatalogPaused)
+    }
+
+    /// "Empty" means what a rebuild means: no album holds a photo. Photos that
+    /// lost their albums (a failed migration) are invisible to a rebuild, so they
+    /// must not hide the way out a rebuild cannot give.
+    @Test func photosInNoAlbumLeaveTheLibraryEmptyForStartingFresh() throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let coordinator = f.makeCoordinator()
+        let context = f.container.mainContext
+        context.insert(ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1))
+        try context.save()
+        #expect(coordinator.libraryIsEmpty)
+        #expect(SyncCoordinator.catalogFromLibrary(context).years.isEmpty)
+    }
+
+    /// Leftover checksum files that cannot be removed keep the catalog "expected",
+    /// and so changes paused. Starting fresh says so rather than report success.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshReportsSidecarsItCannotRemove() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)
+        try Data("stale".utf8).write(to: Catalog.checksumURL(for: f.catalogURL))
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: f.root.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.root.path) }
+
+        await #expect(throws: SyncCoordinator.StartFreshIncompleteError.self) {
+            try await finishes { try await coordinator.startFreshWithoutCatalog() }
+        }
+        #expect(coordinator.isCatalogPaused)
+    }
+
+    /// Paused over a stale shared catalog (a refused save), with catalog.json back
+    /// after a remount: rebuilding is not offered — it would only be refused.
+    @Test(.timeLimit(.minutes(1)))
+    func aRebuildIsNotOfferedOnceCatalogJsonIsBack() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        _ = try? await coordinator.performCatalogEdit { editor in
+            try self.removeCatalogFiles(at: f.catalogURL)
+            try await editor.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
+        }
+        #expect(coordinator.canRebuildCatalog)
+
+        try f.seedCatalogOnDisk()
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.isCatalogPaused)
+        #expect(!coordinator.canRebuildCatalog)
     }
 
     /// Starting fresh would throw away what the library still lists: refused

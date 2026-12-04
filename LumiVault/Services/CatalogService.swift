@@ -38,6 +38,12 @@ actor CatalogService {
         catalog
     }
 
+    /// Forget the in-memory catalog without saving anything — for starting over
+    /// where no catalog.json exists.
+    func clear() {
+        catalog = Catalog(version: 1, lastUpdated: .now, years: [:])
+    }
+
     // MARK: - Album Operations
 
     func addImage(_ image: CatalogImage, toAlbum name: String, year: String, month: String, day: String) {
