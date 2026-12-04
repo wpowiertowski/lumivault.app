@@ -614,11 +614,13 @@ struct SyncCoordinatorTests {
 
     // MARK: - Restore out of the paused state
 
-    /// While paused, syncs and pushes were refused (the launch sync left an
-    /// error status). A restore that ends the paused state catches iCloud,
-    /// volumes and B2 up instead of leaving their old copies in place.
+    /// While paused, syncs were refused (the launch sync left an error status).
+    /// A restore that ends the paused state clears that and catches iCloud up —
+    /// a merge, so nothing is lost there. It must NOT copy the restored catalog
+    /// over the volume and B2 backups: the restore may be older than them, and
+    /// they are the user's other ways back.
     @Test(.timeLimit(.minutes(1)))
-    func restoringOutOfThePausedStateResyncsAndRedistributes() async throws {
+    func restoringOutOfThePausedStateCatchesUpICloudButKeepsBackups() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.registerVolume()
@@ -626,6 +628,10 @@ struct SyncCoordinatorTests {
         let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
         try Data("{ not a catalog".utf8).write(to: localURL)
         try catalog(albums: ["Y": "yy00"]).save(to: remoteURL)
+        // A newer backup on the volume than the one about to be restored.
+        let onVolume = f.volumeURL.appendingPathComponent("catalog.json")
+        try catalog(albums: ["Newer": "nw00"]).save(to: onVolume)
+        let volumeBefore = try Data(contentsOf: onVolume)
 
         try await finishes { await coordinator.loadCatalogAtLaunch() }
         #expect(coordinator.isCatalogUnavailable)
@@ -634,12 +640,71 @@ struct SyncCoordinatorTests {
 
         let backup = try writeBackup(f)
         _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
-
         #expect(!coordinator.isCatalogUnavailable)
-        #expect(coordinator.syncStatus == .synced)
-        #expect(try albums(at: remoteURL).contains("Restored"), "iCloud was not caught up")
-        let onVolume = f.volumeURL.appendingPathComponent("catalog.json")
-        #expect(try albums(at: onVolume).contains("Restored"), "volumes were not caught up")
+        #expect(coordinator.syncStatus != .error)
+
+        // iCloud catches up in the background, merging rather than overwriting.
+        try await eventually { coordinator.syncStatus == .synced }
+        #expect(try albums(at: remoteURL) == ["Restored", "Y"])
+        #expect(try albums(at: localURL) == ["Restored", "Y"])
+        // The volume's newer backup is untouched.
+        #expect(try Data(contentsOf: onVolume) == volumeBefore)
+    }
+
+    // MARK: - Sync requests
+
+    /// A sync requested while one is running — after it has already pulled — is
+    /// not dropped: one more run follows and picks up what changed meanwhile.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncRequestedDuringARunningSyncRunsOnceMoreAfterIt() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        var hookRuns = 0
+        coordinator.afterSyncPassForTesting = { @MainActor in
+            hookRuns += 1
+            guard hookRuns == 1 else { return }
+            // Another Mac pushes album Z after this sync pulled; its metadata
+            // callback asks for a sync while this one is still running.
+            try? catalog(albums: ["Trip": "aa11", "Z": "zz00"]).save(to: remoteURL)
+            await coordinator.performSync()
+        }
+        try await finishes { await coordinator.performSync() }
+
+        #expect(hookRuns == 2, "the request made during the run did not get its own run")
+        #expect(try albums(at: localURL) == ["Trip", "Z"])
+    }
+
+    /// `onWait` lets a sheet say it is waiting — only when it actually is.
+    @Test(.timeLimit(.minutes(1)))
+    func importsReportWaitingOnlyWhenAnotherSessionHoldsTheCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        let freeWait = CompletionFlag()
+        try await finishes {
+            try await coordinator.performCatalogImport(into: CatalogService(), onWait: { freeWait.value = true }) {}
+        }
+        #expect(!freeWait.value, "reported waiting with the catalog free")
+
+        let holder = startPausedImport(coordinator)
+        for await _ in holder.loaded { break }
+        let busyWait = CompletionFlag()
+        let second = Task { @MainActor in
+            try await coordinator.performCatalogImport(into: CatalogService(), onWait: { busyWait.value = true }) {}
+        }
+        try await eventually { busyWait.value }
+        holder.proceed.yield()
+        try await finishes { try await holder.task.value }
+        try await finishes { try await second.value }
     }
 
     // MARK: - Catalog sessions
@@ -730,7 +795,7 @@ struct SyncCoordinatorTests {
         for await _ in paused.loaded { break }
 
         let sync = Task { @MainActor in await coordinator.performSync() }
-        try await Task.sleep(for: .milliseconds(300))   // ample time for an unblocked sync to finish
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         paused.proceed.yield()
         try await finishes { try await paused.task.value }
         try await finishes { await sync.value }
@@ -752,7 +817,7 @@ struct SyncCoordinatorTests {
         let paused = startPausedImport(coordinator)
         for await _ in paused.loaded { break }
         let restore = Task { @MainActor in try await coordinator.restoreCatalog(from: .file(backup)) }
-        try await Task.sleep(for: .milliseconds(300))
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         paused.proceed.yield()
         try await finishes { try await paused.task.value }
         _ = try await finishes { try await restore.value }
@@ -776,7 +841,7 @@ struct SyncCoordinatorTests {
         let delete = Task { @MainActor in
             await coordinator.removeAlbumFromCatalog(name: "Old", year: "2026", month: "07", day: "28")
         }
-        try await Task.sleep(for: .milliseconds(300))
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         paused.proceed.yield()
         try await finishes { try await paused.task.value }
         try await finishes { await delete.value }
@@ -802,7 +867,7 @@ struct SyncCoordinatorTests {
             await coordinator.pushAfterLocalChange(reloadFromDisk: true)
             finished.value = true
         }
-        try await Task.sleep(for: .milliseconds(300))
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         #expect(!finished.value, "the push reloaded the catalog while another session held it")
 
         holder.proceed.yield()
@@ -830,7 +895,7 @@ struct SyncCoordinatorTests {
         let holder = startPausedImport(coordinator)
         for await _ in holder.loaded { break }
         let sync = Task { @MainActor in await coordinator.performSync() }
-        try await Task.sleep(for: .milliseconds(200))
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         #expect(coordinator.syncStatus != .syncing, "showed syncing while only waiting for the session")
 
         f.defaults.set(false, forKey: "iCloudSyncEnabled")   // the user turns sync off
@@ -862,7 +927,7 @@ struct SyncCoordinatorTests {
                 await editor.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
             }
         }
-        try await Task.sleep(for: .milliseconds(300))
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         #expect(!bodyStarted.value, "the edit began deleting while an import held the catalog")
 
         holder.proceed.yield()
@@ -891,7 +956,7 @@ struct SyncCoordinatorTests {
         #expect(!bodyRan.value)
     }
 
-    /// Waiting for another session is cancellable, like waiting for launch.    /// Waiting for another session is cancellable, like waiting for launch.
+    /// Waiting for another session is cancellable, like waiting for launch.
     @Test(.timeLimit(.minutes(1)))
     func anImportCancelledWhileWaitingForAnotherSessionStops() async throws {
         let f = try Fixture()
@@ -906,7 +971,7 @@ struct SyncCoordinatorTests {
         let waiter = Task { @MainActor in
             try await coordinator.performCatalogImport(into: CatalogService()) {}
         }
-        try await Task.sleep(for: .milliseconds(50))
+        try await eventually { coordinator.catalogSessionQueueLength >= 1 }   // queued behind the import
         waiter.cancel()
         await #expect(throws: CancellationError.self) { try await finishes { try await waiter.value } }
 
@@ -1140,7 +1205,7 @@ struct SyncCoordinatorTests {
 
 struct DeadlineExceeded: Error, CustomStringConvertible {
     let seconds: Double
-    var description: String { "did not finish within \(seconds)s — the catalog gate never opened" }
+    var description: String { "timed out after \(seconds)s — a wait that should have ended (gate, session, queued operation) never did" }
 }
 
 /// Run `operation`, throwing `DeadlineExceeded` if it has not finished in time.
@@ -1170,5 +1235,17 @@ func finishes<T: Sendable>(
             try? await Task.sleep(for: .seconds(seconds))
             slot.withLock { $0.take() }?.resume(throwing: DeadlineExceeded(seconds: seconds))
         }
+    }
+}
+
+/// Poll `condition` until it holds, throwing `DeadlineExceeded` if it does not
+/// within `seconds`. Tests wait on an observable fact (an operation queued for
+/// the catalog session) with this, instead of sleeping and hoping it got there.
+@MainActor
+func eventually(within seconds: Double = 20, _ condition: @MainActor () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(seconds)
+    while !condition() {
+        if ContinuousClock.now >= deadline { throw DeadlineExceeded(seconds: seconds) }
+        try await Task.sleep(for: .milliseconds(5))
     }
 }

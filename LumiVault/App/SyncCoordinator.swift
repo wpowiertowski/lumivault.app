@@ -21,6 +21,12 @@ final class SyncCoordinator: @unchecked Sendable {
     /// A sync is waiting for the catalog session. Later requests coalesce into it
     /// instead of queuing a run each (an import can hold the session for hours).
     @ObservationIgnored private var syncQueued = false
+    /// A sync was requested while one was running, after it had already pulled.
+    /// One more run follows, so a change pushed by another Mac meanwhile is not
+    /// left waiting for an unrelated trigger.
+    @ObservationIgnored private var syncRequestedDuringRun = false
+    /// Test seam: awaited after a sync's pull/merge/save, while it is still running.
+    @ObservationIgnored var afterSyncPassForTesting: (() async -> Void)?
     /// Where external disks mount. Injectable so tests can model an unmounted disk.
     private let volumesRoot: URL
     private var settingsPushDebounce: Task<Void, Never>?
@@ -397,9 +403,16 @@ final class SyncCoordinator: @unchecked Sendable {
     /// — a quit in between left catalog entries for files that were gone.
     /// Never call `pushAfterLocalChange` or another session-taking method from
     /// `body`: the session is not re-entrant.
-    func performCatalogEdit<T>(_ body: (CatalogEditor) async throws -> T) async throws -> T {
+    ///
+    /// `onWait` runs if another session holds the catalog, so the caller can show
+    /// that it is waiting. `body` should read the records it acts on itself —
+    /// whatever it captured before may have changed or gone while it waited.
+    func performCatalogEdit<T>(
+        onWait: (() -> Void)? = nil,
+        _ body: (CatalogEditor) async throws -> T
+    ) async throws -> T {
         await waitUntilCatalogReady()
-        return try await withCatalogSession {
+        return try await withCatalogSession(onWait: onWait) {
             if isCatalogUnavailable || catalogIsMissing { throw CatalogUnavailableError() }
             return try await body(CatalogEditor(coordinator: self))
         }
@@ -422,12 +435,16 @@ final class SyncCoordinator: @unchecked Sendable {
     /// then reload the shared catalog from disk before letting the next session
     /// in — so a sync or delete that follows starts from what the import saved,
     /// even when the import was cancelled part-way or skipped its push.
+    ///
+    /// `onWait` runs if another session holds the catalog, so the sheet can say it
+    /// is waiting rather than look stalled; the body starts once it is over.
     func performCatalogImport(
         into service: CatalogService,
+        onWait: (() -> Void)? = nil,
         _ body: () async throws -> Void
     ) async throws {
         try await waitUntilCatalogReadyOrCancelled()
-        try await withCatalogSession {
+        try await withCatalogSession(onWait: onWait) {
             // Refresh on every exit, before the session is released: a cancelled
             // or failed import may still have saved what it archived so far.
             do {
@@ -462,17 +479,22 @@ final class SyncCoordinator: @unchecked Sendable {
     }
 
     /// Run `body` holding the catalog session. Waiting for it is cancellable.
-    func withCatalogSession<T>(_ body: () async throws -> T) async throws -> T {
-        try await acquireCatalogSession()
+    func withCatalogSession<T>(onWait: (() -> Void)? = nil, _ body: () async throws -> T) async throws -> T {
+        try await acquireCatalogSession(onWait: onWait)
         defer { releaseCatalogSession() }
         return try await body()
     }
 
-    private func acquireCatalogSession() async throws {
+    /// How many operations are waiting for the catalog session. For tests, which
+    /// wait on this instead of sleeping and hoping the operation got there.
+    var catalogSessionQueueLength: Int { sessionQueue.count }
+
+    private func acquireCatalogSession(onWait: (() -> Void)? = nil) async throws {
         if !sessionHeld {
             sessionHeld = true
             return
         }
+        onWait?()
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -508,9 +530,15 @@ final class SyncCoordinator: @unchecked Sendable {
             return
         }
         guard syncService != nil else { return }
-        // One running, at most one waiting: requests that arrive while a sync runs
-        // or waits coalesce into it rather than queuing a run each behind an import.
-        guard !isSyncing, !syncQueued else { return }
+        // At most one waiting: a request that arrives while one waits for the
+        // session joins it (that run has not pulled yet). One that arrives while a
+        // sync is running is remembered and gets one more run afterwards — the
+        // running one has already pulled and would miss what changed since.
+        if syncQueued { return }
+        if isSyncing {
+            syncRequestedDuringRun = true
+            return
+        }
         syncQueued = true
 
         var synced = false
@@ -526,11 +554,13 @@ final class SyncCoordinator: @unchecked Sendable {
                       let service = syncService,
                       await service.isICloudAvailable else { return }
                 isSyncing = true
+                syncRequestedDuringRun = false
                 defer { isSyncing = false }
                 syncStatus = .syncing
                 lastError = nil
                 do {
                     let hasRemoteChanges = try await service.sync()
+                    if let hook = afterSyncPassForTesting { await hook() }
                     if hasRemoteChanges {
                         // Rebuild SwiftData from the merged catalog so @Query-backed views reflect
                         // albums/images that arrived from other Macs. Without this, a second Mac
@@ -553,6 +583,10 @@ final class SyncCoordinator: @unchecked Sendable {
             await syncSettings()
             syncStatus = .synced
             lastSyncedAt = .now
+        }
+        if syncRequestedDuringRun {
+            syncRequestedDuringRun = false
+            await performSync()
         }
     }
 
@@ -653,17 +687,19 @@ final class SyncCoordinator: @unchecked Sendable {
             hydrateSwiftData(from: catalog)
         }
 
-        // Leaving the paused state: syncs and pushes were refused the whole time
-        // (the launch sync left `syncStatus` at .error), so iCloud, volumes and B2
-        // still hold their old copies. Catch them up now — after the session above
-        // is released, since both take it or read the catalog it guards.
+        // Leaving the paused state: syncs were refused the whole time (the launch
+        // sync left `syncStatus` at .error). Catch iCloud up — a sync merges, so it
+        // loses nothing and picks up whatever is newer there. Volume and B2 copies
+        // are deliberately NOT overwritten: the restore may be older than some of
+        // them (restoring last month's B2 copy would erase yesterday's on a
+        // volume), and they are the user's other ways back. They update with the
+        // next local change. The sync runs in its own task, after the session
+        // above is released, so the restore returns without waiting on iCloud.
         if wasPaused {
+            if syncStatus == .error { syncStatus = .idle }
             if defaults.bool(forKey: "iCloudSyncEnabled"), syncService != nil {
-                await performSync()
-            } else if syncStatus == .error {
-                syncStatus = .idle
+                Task { await self.performSync() }
             }
-            await pushAfterLocalChange(reloadFromDisk: false)
         }
         return catalog
     }

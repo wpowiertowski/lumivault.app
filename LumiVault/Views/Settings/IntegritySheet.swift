@@ -170,7 +170,9 @@ struct IntegritySheet: View {
     private var completeFooter: some View {
         HStack(spacing: 12) {
             if healableCount > 0 {
-                Button(isHealing ? "Restoring..." : "Restore Missing Replicas") {
+                Button(isHealing
+                       ? (progress.phase == .waitingForCatalog ? "Waiting for other catalog work..." : "Restoring...")
+                       : "Restore Missing Replicas") {
                     Task { await runHeal() }
                 }
                 .font(Constants.Design.monoCaption)
@@ -262,7 +264,9 @@ struct IntegritySheet: View {
         // anything is uploaded — while catalog changes are paused.
         let heals: [HealResult]
         do {
-            heals = try await syncCoordinator.performCatalogEdit { editor in
+            heals = try await syncCoordinator.performCatalogEdit(onWait: {
+                progress.phase = .waitingForCatalog
+            }) { editor in
                 let heals = await reconciliationService.healReplicas(
                     discrepancies: report.discrepancies,
                     snapshots: snapshots,

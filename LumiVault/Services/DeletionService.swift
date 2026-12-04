@@ -17,6 +17,8 @@ final class DeletionProgress: @unchecked Sendable {
 enum DeletionPhase: String, Sendable {
     case idle = "Idle"
     case waitingForCatalog = "Waiting for other catalog work to finish"
+    /// Nothing was deleted (catalog changes paused, or the item had already gone).
+    case refused = "Not deleted"
     case removingFromVolumes = "Removing from volumes"
     case removingFromB2 = "Removing from B2"
     case updatingCatalog = "Updating catalog"

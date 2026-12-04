@@ -304,7 +304,9 @@ struct ReconciliationView: View {
             if shouldHeal {
                 var heals: [HealResult] = []
                 do {
-                    heals = try await syncCoordinator.performCatalogEdit { editor in
+                    heals = try await syncCoordinator.performCatalogEdit(onWait: {
+                        progress.phase = .waitingForCatalog
+                    }) { editor in
                         let heals = await reconciliationService.healReplicas(
                             discrepancies: result.discrepancies,
                             snapshots: snapshots,

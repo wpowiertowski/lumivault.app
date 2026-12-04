@@ -281,7 +281,10 @@ struct AlbumResyncSheet: View {
                 // or import, loads catalog.json (refusing to start from an empty
                 // catalog when one exists), and holds off the others until this
                 // resync has saved.
-                try await syncCoordinator.performCatalogImport(into: catalogService) {
+                try await syncCoordinator.performCatalogImport(into: catalogService, onWait: {
+                    progress.waitingForCatalog = true
+                }) {
+                    progress.waitingForCatalog = false
                     try await coordinator.resyncAlbum(
                         albumRecord: resolvedAlbum,
                         delta: appliedDelta,

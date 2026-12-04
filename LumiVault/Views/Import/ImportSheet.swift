@@ -274,7 +274,10 @@ struct ImportSheet: View {
                 // or other import, loads catalog.json (refusing to start from an
                 // empty catalog when one exists), and holds off the others until
                 // this import has saved.
-                try await syncCoordinator.performCatalogImport(into: catalogService) {
+                try await syncCoordinator.performCatalogImport(into: catalogService, onWait: {
+                    progress.waitingForCatalog = true
+                }) {
+                    progress.waitingForCatalog = false
                     try await coordinator.importFiles(
                         urls: urls,
                         settings: importSettings,

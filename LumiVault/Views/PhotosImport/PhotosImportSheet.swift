@@ -663,11 +663,16 @@ struct PhotosImportSheet: View {
             // One catalog session: waits for launch and for any sync, restore or
             // other import, loads catalog.json so new images are appended to it
             // (refusing to start from an empty catalog when one exists), and holds
-            // off the others until this import has saved and pushed.
+            // off the others until this import has saved. The push runs after the
+            // session is released — it takes the session itself, and calling it
+            // inside would deadlock.
             // Pushed after the session ends — the push takes the session itself.
             var shouldPush = false
             do {
-                try await syncCoordinator.performCatalogImport(into: catalogService) {
+                try await syncCoordinator.performCatalogImport(into: catalogService, onWait: {
+                    progress.waitingForCatalog = true
+                }) {
+                    progress.waitingForCatalog = false
                     if selectedAlbumIds.count > 1 {
                         // Multi-album import — use the user-confirmed values from pendingImports.
                         totalImportAlbums = pendingImports.count
@@ -741,7 +746,10 @@ struct PhotosImportSheet: View {
                     : "Import failed: \(error.localizedDescription)")
             }
             if shouldPush {
-                await syncCoordinator.pushAfterLocalChange()
+                // In its own task: on a cancelled import this task is cancelled too,
+                // and the push would give up waiting for the session — leaving
+                // volumes and B2 without what the import did archive.
+                await Task { await syncCoordinator.pushAfterLocalChange() }.value
             }
 
             isImporting = false

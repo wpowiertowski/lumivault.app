@@ -158,8 +158,7 @@ struct NearDuplicatesView: View {
 
     private func deleteImage() {
         guard let pending = pendingDelete,
-              let image = allImages.first(where: { $0.sha256 == pending.sha256 }),
-              let album = image.primaryAlbum else {
+              let image = allImages.first(where: { $0.sha256 == pending.sha256 }) else {
             pendingDelete = nil
             return
         }
@@ -167,94 +166,80 @@ struct NearDuplicatesView: View {
         let progress = DeletionProgress()
         self.deletionProgress = progress
         showingDeletionProgress = true
-
-        let input = DeletionService.ImageDeletionInput(
-            sha256: image.sha256,
-            filename: image.filename,
-            par2Filename: image.par2Filename,
-            b2FileId: image.b2FileId,
-            storageLocations: image.storageLocations,
-            albumPath: "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
-        )
-
-        let albumName = album.name
-        let year = album.year
-        let month = album.month
-        let day = album.day
-        let sha256 = image.sha256
         let groupID = pending.groupID
 
-        let b2Credentials = B2Credentials.load()
-
-        var mountedVolumes: [(volumeID: String, mountURL: URL)] = []
-        for vol in volumes {
-            if let url = try? BookmarkResolver.resolveAndAccess(vol.bookmarkData) {
-                mountedVolumes.append((vol.volumeID, url))
-            }
-        }
-
         Task {
-            // One catalog session from the first file deleted to the catalog
-            // update. It waits for any import, sync or restore in progress — the
-            // sheet says so meanwhile — and refuses, before anything is deleted,
-            // while catalog changes are paused. Taking it only for the catalog step
-            // let the files go and then left the catalog waiting behind an import.
-            progress.phase = .waitingForCatalog
-            let result: DeletionService.DeletionResult
+            // One catalog session from the first file deleted to the records removed;
+            // waits (the sheet says so) and refuses, before anything is deleted, while
+            // catalog changes are paused. The album and inputs are read inside it:
+            // while it waited the photo may have been removed or refiled.
+            let outcome: (result: DeletionService.DeletionResult, sha256: String, recordDeleted: Bool)?
             do {
-                result = try await syncCoordinator.performCatalogEdit { editor in
-                    let service = DeletionService()
-                    let result = await service.deleteImageFiles(
+                outcome = try await syncCoordinator.performCatalogEdit(onWait: {
+                    progress.phase = .waitingForCatalog
+                }) { editor in
+                    guard image.isLive, let album = image.primaryAlbum else { return nil }
+                    let sha256 = image.sha256
+                    let input = DeletionService.ImageDeletionInput(
+                        sha256: sha256,
+                        filename: image.filename,
+                        par2Filename: image.par2Filename,
+                        b2FileId: image.b2FileId,
+                        storageLocations: image.storageLocations,
+                        albumPath: "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
+                    )
+                    let mountedVolumes = PhotoGridView.accessMountedVolumes(volumes)
+                    let result = await DeletionService().deleteImageFiles(
                         images: [input],
                         mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
-                        b2Credentials: b2Credentials,
+                        b2Credentials: B2Credentials.load(),
                         progress: progress,
                         entireAlbum: false
                     )
-
                     for (_, url) in mountedVolumes {
                         url.stopAccessingSecurityScopedResource()
                     }
 
                     progress.phase = .updatingCatalog
-                    await editor.removeImage(sha256: sha256, albumName: albumName, year: year, month: month, day: day)
-                    return result
+                    await editor.removeImage(sha256: sha256, albumName: album.name,
+                                             year: album.year, month: album.month, day: album.day)
+
+                    // Only `primaryAlbum`'s copy was deleted — catalog entry and files — so
+                    // an image filed under other albums has to survive here, along with the
+                    // sha-keyed thumbnail those albums render from. Deleting the record
+                    // outright meant the next hydration re-created it from the catalog
+                    // entries that are still there, thumbnail-less and with no storage
+                    // locations: the "deleted" near-duplicate came back looking broken.
+                    let recordDeleted = image.removeFromAlbum(album, context: modelContext)
+                    try? modelContext.save()
+                    return (result, sha256, recordDeleted)
                 }
             } catch {
-                for (_, url) in mountedVolumes {
-                    url.stopAccessingSecurityScopedResource()
-                }
                 progress.errors = [error.localizedDescription]
-                progress.phase = .complete
+                progress.phase = .refused
+                pendingDelete = nil
+                return
+            }
+            guard let outcome else {
+                progress.errors = ["The photo was already removed."]
+                progress.phase = .refused
                 pendingDelete = nil
                 return
             }
 
-            // Only `primaryAlbum`'s copy was deleted — catalog entry and files — so
-            // an image filed under other albums has to survive here, along with the
-            // sha-keyed thumbnail those albums render from. Deleting the record
-            // outright meant the next hydration re-created it from the catalog
-            // entries that are still there, thumbnail-less and with no storage
-            // locations: the "deleted" near-duplicate came back looking broken.
-            let recordDeleted = image.removeFromAlbum(album, context: modelContext)
-            try? modelContext.save()
-
-            if recordDeleted {
-                await thumbnailService.removeThumbnails(for: sha256)
+            if outcome.recordDeleted {
+                await thumbnailService.removeThumbnails(for: outcome.sha256)
             }
 
             if let idx = groups.firstIndex(where: { $0.id == groupID }) {
-                groups[idx].members.removeAll { $0.sha256 == sha256 }
+                groups[idx].members.removeAll { $0.sha256 == outcome.sha256 }
                 if groups[idx].members.count < 2 {
                     groups.remove(at: idx)
                 }
             }
 
-            await MainActor.run {
-                progress.phase = .complete
-                progress.errors = result.errors
-            }
-
+            progress.phase = .complete
+            progress.errors = outcome.result.errors
             pendingDelete = nil
 
             await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)

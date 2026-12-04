@@ -92,6 +92,7 @@ enum ReconciliationPhase: String, Sendable {
     case scanningB2 = "Scanning B2"
     case repairing = "Repairing corrupted files"
     case healing = "Restoring missing replicas"
+    case waitingForCatalog = "Waiting for other catalog work to finish"
     case resolving = "Resolving"
     case complete = "Complete"
 }
