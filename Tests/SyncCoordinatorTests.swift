@@ -752,6 +752,35 @@ struct SyncCoordinatorTests {
         #expect(await SyncCoordinator.catalogNotUpdated { } == nil)
         let message = await SyncCoordinator.catalogNotUpdated { throw DiskFull() }
         #expect(message == "The files were deleted, but catalog.json was not updated. The disk is full.")
+        let repeatable = await SyncCoordinator.catalogNotUpdated(then: "Try again.") { throw DiskFull() }
+        #expect(repeatable == "The files were deleted, but catalog.json was not updated. The disk is full. Try again.")
+    }
+
+    /// An edit whose save fails leaves the shared catalog as it is on disk. Left
+    /// holding the unsaved removal, it disagreed with catalog.json, and callers
+    /// that dropped the records saw the entry come back on the next reload. With
+    /// both left matching the file, the delete can simply be repeated.
+    @Test(.timeLimit(.minutes(1)))
+    func aFailedEditSaveLeavesTheSharedCatalogMatchingDisk() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        // A folder the save cannot write into (the atomic write needs a temp file there).
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: f.root.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.root.path) }
+        await #expect(throws: (any Error).self) {
+            try await coordinator.performCatalogEdit {
+                try await $0.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
+            }
+        }
+
+        let shared = await f.catalogService.currentCatalog()
+        #expect(shared.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"] != nil,
+                "the shared catalog kept a removal catalog.json does not have")
+        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
     }
 
     /// An import saves through `saveCatalog(from:)`. A first import creates
@@ -890,6 +919,24 @@ struct SyncCoordinatorTests {
 
         #expect(try albums(at: remoteURL) == ["Trip", "FromOtherMac"])
         #expect(try albums(at: localURL) == ["Trip", "FromOtherMac"])
+    }
+
+    /// iCloud's catalog cannot be decoded. A push that only merged would leave it
+    /// that way for good (nothing to merge, so nothing written); as a plain push
+    /// always did, the first push replaces it with this Mac's catalog.
+    @Test(.timeLimit(.minutes(1)))
+    func theFirstPushReplacesAnUnreadableICloudCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try Data("{ not a catalog".utf8).write(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(try albums(at: remoteURL) == ["Trip"])
     }
 
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a

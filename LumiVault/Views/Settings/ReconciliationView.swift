@@ -18,10 +18,11 @@ struct ReconciliationView: View {
     @State private var healMissing = false
     /// Set when healing is skipped because catalog changes are paused.
     @State private var healErrorMessage: String?
-    /// The running scan (and heal). Cancelled when the view goes away: a heal
-    /// still waiting for the catalog must not run, hours later, for a scan the
-    /// user abandoned.
-    @State private var scanTask: Task<Void, Never>?
+    /// The heal's catalog session. Cancelled when the view goes away: a heal still
+    /// waiting for the catalog must not run, hours later, for a scan the user
+    /// abandoned. Only the heal — cancelling the scan itself would cut off its B2
+    /// listing and repairs, which report a cancelled request as a finding.
+    @State private var healTask: Task<([HealResult], String?), Error>?
     @State private var showingB2SyncSheet = false
     @State private var showingVolumeSyncSheet = false
     @State private var selectedVolume: VolumeRecord?
@@ -105,7 +106,7 @@ struct ReconciliationView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
-        .onDisappear { scanTask?.cancel() }
+        .onDisappear { healTask?.cancel() }
         .alert("Catalog Not Updated", isPresented: Binding(
             get: { healErrorMessage != nil },
             set: { if !$0 { healErrorMessage = nil } }
@@ -278,7 +279,7 @@ struct ReconciliationView: View {
         let shouldRepair = self.repairCorrupted
         let shouldHeal = self.healMissing
 
-        scanTask = Task { @MainActor in
+        Task { @MainActor in
             var result = await reconciliationService.reconcile(
                 snapshots: snapshots,
                 volumes: allTargets,
@@ -311,8 +312,8 @@ struct ReconciliationView: View {
             if shouldHeal, result.discrepancies.contains(where: ReconciliationService.isHealable) {
                 var heals: [HealResult] = []
                 var catalogError: String?
-                do {
-                    (heals, catalogError) = try await syncCoordinator.performCatalogEdit(onWait: {
+                let heal = Task { @MainActor in
+                    try await syncCoordinator.performCatalogEdit(onWait: {
                         progress.phase = .waitingForCatalog
                     }) { editor in
                         // Cancelled while waiting (the view closed): nothing touched yet.
@@ -335,6 +336,10 @@ struct ReconciliationView: View {
                         let catalogError = await applyB2WriteBacks(heals, editor: editor)
                         return (heals, catalogError)
                     }
+                }
+                healTask = heal
+                do {
+                    (heals, catalogError) = try await heal.value
                 } catch {
                     progress.phase = .complete
                     if !(error is CancellationError) {
