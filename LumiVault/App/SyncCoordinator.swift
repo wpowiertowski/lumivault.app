@@ -820,11 +820,12 @@ final class SyncCoordinator: @unchecked Sendable {
                                 hydrateSwiftData(from: await catalogService.currentCatalog())
                             }
                         } catch is DecodingError {
-                            // iCloud's copy is not JSON at all — damaged — so there is
-                            // nothing to merge: replace it with this Mac's, as a push
-                            // always did. Left alone, no push would ever repair it. (A
-                            // catalog in a format this build cannot read throws
-                            // remoteCatalogUnsupported instead, and is left alone.)
+                            // iCloud's copy does not decode and does not claim a newer
+                            // format — damaged — so there is nothing to merge: replace
+                            // it with this Mac's, as a push always did. Left alone, no
+                            // push would ever repair it. (One whose version is newer
+                            // than this build reads throws remoteCatalogUnsupported
+                            // instead, and is left alone.)
                             if (try? await service.pushToICloud()) != nil { mergedICloudThisLaunch = true }
                         } catch SyncService.SyncError.localCatalogGone {
                             // Gone mid-merge: the merge is in memory, not on disk. As

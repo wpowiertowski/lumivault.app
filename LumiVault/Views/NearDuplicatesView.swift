@@ -171,6 +171,14 @@ struct NearDuplicatesView: View {
         showingDeletionProgress = true
         let groupID = pending.groupID
         let albumID = pending.albumID
+        // No album copy to delete: say so now, not after waiting for other
+        // catalog work to finish.
+        guard albumID != nil else {
+            progress.errors = ["The photo is not filed in any album, so there is no album copy to delete."]
+            progress.phase = .refused
+            pendingDelete = nil
+            return
+        }
 
         let deletion = Task {
             // One catalog session from the first file deleted to the records removed;

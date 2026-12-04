@@ -1184,6 +1184,12 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.pushAfterLocalChange() }
 
         #expect(try albums(at: remoteURL) == ["Trip"])
+
+        // Restoring from a newer-format iCloud catalog says to update LumiVault,
+        // not that the data is in the wrong format.
+        try Data(#"{"version": 2}"#.utf8).write(to: remoteURL)
+        let service = SyncService(catalogService: CatalogService(), syncURL: remoteURL)
+        await #expect(throws: SyncService.SyncError.self) { _ = try await service.readICloudCatalog() }
     }
 
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a
