@@ -736,11 +736,10 @@ struct PhotosImportSheet: View {
                             )
                             shouldPush = true
                         } catch is CancellationError {
+                            // Thrown only when nothing was archived (a cancel after
+                            // some files returns normally), so nothing to push.
                             progress.phase = .failed
                             progress.errors.append("Import cancelled")
-                            // What was archived before the cancel is in catalog.json;
-                            // distribute it like the multi-album path does.
-                            shouldPush = true
                         } catch {
                             progress.errors.append("Import failed: \(error.localizedDescription)")
                             progress.phase = .failed

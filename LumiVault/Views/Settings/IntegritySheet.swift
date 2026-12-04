@@ -295,18 +295,21 @@ struct IntegritySheet: View {
                     )
                 }.value
 
-                // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
+                // Persist any new B2 fileIds (re-uploads) to catalog.json, then — once
+                // it has them — to SwiftData, so the two never disagree.
                 var fileIds: [String: String] = [:]
                 for heal in heals {
                     guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
-                    if let record = images.first(where: { $0.isLive && $0.sha256 == heal.sha256 }) {
-                        record.b2FileId = newFileId
-                    }
                     fileIds[heal.sha256] = newFileId
                 }
-                try? modelContext.save()
                 let catalogError = await SyncCoordinator.catalogNotUpdated(after: "Files were re-uploaded to B2") {
                     try await editor.updateImageB2FileIds(fileIds)
+                }
+                if catalogError == nil {
+                    for record in images where record.isLive {
+                        if let newFileId = fileIds[record.sha256] { record.b2FileId = newFileId }
+                    }
+                    try? modelContext.save()
                 }
                 return (heals, catalogError)
             }

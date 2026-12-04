@@ -700,6 +700,7 @@ final class SyncCoordinator: @unchecked Sendable {
                 if isCatalogUnavailable || catalogIsMissing {
                     syncStatus = .error
                     lastError = Self.catalogUnavailableMessage
+                    refreshCatalogPaused()   // views offering changes show it now
                     return
                 }
                 // Turned off while waiting: nothing to do, nothing to report.
@@ -779,6 +780,7 @@ final class SyncCoordinator: @unchecked Sendable {
         do {
             (snapshot, generation) = try await withCatalogSession {
                 if isCatalogUnavailable || catalogIsMissing {
+                    refreshCatalogPaused()
                     throw CatalogUnavailableError()   // went missing while this waited
                 }
                 if reloadFromDisk {
@@ -792,6 +794,7 @@ final class SyncCoordinator: @unchecked Sendable {
                         // First push this launch: merge (which also pushes) instead
                         // of overwriting what other Macs added. A merge that brought
                         // remote changes reloads the views.
+                        let beforeMerge = await catalogService.currentCatalog()
                         do {
                             let remoteChanges = try await service.sync()
                             mergedICloudThisLaunch = true
@@ -803,9 +806,23 @@ final class SyncCoordinator: @unchecked Sendable {
                             // merge: replace it with this Mac's, as a push always did.
                             // Left alone, no push would ever repair it.
                             if (try? await service.pushToICloud()) != nil { mergedICloudThisLaunch = true }
+                        } catch SyncService.SyncError.localCatalogGone {
+                            // Gone mid-merge: the merge is in memory, not on disk. As
+                            // in performSync, paused until restore or relaunch — and
+                            // nothing distributed, which would send the unsaved copy
+                            // to every volume and B2.
+                            isCatalogUnavailable = true
+                            refreshCatalogPaused()
+                            throw CatalogUnavailableError()
                         } catch {
-                            // iCloud unreachable: a plain push fails too. The next
-                            // push tries the merge again.
+                            // The merge already changed the shared catalog but its
+                            // local save failed: don't distribute a copy that is not
+                            // on disk; the next save writes it. Otherwise iCloud was
+                            // unreachable (a plain push fails too) and the next push
+                            // tries the merge again.
+                            if await catalogService.currentCatalog() != beforeMerge {
+                                throw error
+                            }
                         }
                     }
                 }
