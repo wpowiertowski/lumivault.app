@@ -196,9 +196,10 @@ final class GridOrderCache {
     }
 
     /// Date order. Photos imported together share an `addedAt` — every photo of an
-    /// album hydrated from another Mac's catalog carries the album's — and `sorted`
-    /// promises no stability, so a same-date run came out in the order SwiftData
-    /// returned it and reshuffled whenever the album changed. Ties go by filename
+    /// album hydrated from another Mac's catalog carries the album's. `sorted` is
+    /// stable, so a same-date run kept the order of its input: the album's
+    /// relationship array, which SwiftData returns in no defined order. The run
+    /// reshuffled whenever the album changed. Ties go by filename
     /// as Finder orders it (numbers by value, case ignored, so "Photo 2" precedes
     /// "Photo 10" and a "~sha8" collision rename sits by its original): a stable,
     /// readable order, not a claim about capture order. Like Finder's, it follows

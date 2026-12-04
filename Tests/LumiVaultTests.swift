@@ -3899,15 +3899,16 @@ struct ViewDerivedStateTests {
 
     /// Filenames compare as Finder shows them: numbers by value, case ignored, and
     /// the app's own "~sha8" collision renames next to their originals — plain
-    /// code-point order put "Photo 10" before "Photo 2", "IMG_0004.JPG" before
-    /// "img_0003.jpg", and "IMG_0001~…" after every IMG_ number.
+    /// code-point order put "Photo 10" before "Photo 2", "Photo 4" before
+    /// "photo 3", and "IMG_0001~…" after every IMG_ number. (No I/i pair: Turkish
+    /// collation treats those as different letters, as Finder there does too.)
     @Test func gridOrderComparesFilenamesAsFinderDoes() throws {
         let container = try makeContainer()
         let context = container.mainContext
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let album = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "20")
         context.insert(album)
-        let names = ["Photo 10.jpg", "IMG_0004.JPG", "IMG_0002.heic", "Photo 2.jpg", "IMG_0001~ab12cd34.heic", "img_0003.jpg"]
+        let names = ["Photo 10.jpg", "Photo 4.JPG", "IMG_0002.heic", "Photo 2.jpg", "IMG_0001~ab12cd34.heic", "photo 3.jpg"]
         let records = names.enumerated().map { index, name in
             ImageRecord(sha256: "s\(index)", filename: name, sizeBytes: 1, addedAt: base, albums: [album])
         }
@@ -3915,7 +3916,7 @@ struct ViewDerivedStateTests {
         try context.save()
 
         #expect(GridOrderCache().ordered(records).map(\.filename) == [
-            "IMG_0001~ab12cd34.heic", "IMG_0002.heic", "img_0003.jpg", "IMG_0004.JPG", "Photo 2.jpg", "Photo 10.jpg",
+            "IMG_0001~ab12cd34.heic", "IMG_0002.heic", "Photo 2.jpg", "photo 3.jpg", "Photo 4.JPG", "Photo 10.jpg",
         ])
     }
 }
