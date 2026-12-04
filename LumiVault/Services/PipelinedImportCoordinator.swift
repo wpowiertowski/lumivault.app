@@ -1480,12 +1480,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             uploadsProcessed += 1
             let processed = uploadsProcessed
             do {
-                // One listing answers both "is something at the path" and its size.
-                let atPath = try await self.b2Service.listAllFiles(
+                // One lookup answers both "is something at the path" and its size.
+                let atPath = try await self.b2Service.fileAtPath(
+                    fileName: remotePath,
                     bucketId: credentials.bucketId,
-                    credentials: credentials,
-                    prefix: remotePath
-                ).first { $0.fileName == remotePath }
+                    credentials: credentials
+                )
 
                 // Adopt what is already at the path only when it is plainly this
                 // file: unencrypted, and the size of the bytes about to be uploaded.

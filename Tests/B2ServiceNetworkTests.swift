@@ -284,6 +284,58 @@ struct B2ServiceNetworkTests {
         #expect(exists == false)
     }
 
+    /// An import looks up every photo's path: a transient failure or an expired
+    /// token mid-import must be retried and re-authorized, not fail the photo
+    /// (and, with an expired token, every photo after it).
+    @Test func fileAtPathRetriesAndReturnsTheListing() async throws {
+        StubURLProtocol.reset()
+        let service = B2Service(session: makeStubSession())
+        let listCalls = Locked(0)
+        let authCalls = Locked(0)
+
+        StubURLProtocol.responder = { request in
+            switch request.url?.path ?? "" {
+            case let p where p.hasSuffix("/b2_authorize_account"):
+                authCalls.mutate { $0 += 1 }
+                return authorizeResponse(for: request)
+            case let p where p.hasSuffix("/b2_list_file_names"):
+                let n = listCalls.mutate { (count: inout Int) -> Int in
+                    count += 1
+                    return count
+                }
+                if n == 1 {
+                    return jsonResponse(for: request, status: 401, json: [
+                        "code": "expired_auth_token", "message": "expired"
+                    ])
+                }
+                return jsonResponse(for: request, status: 200, json: [
+                    "files": [["fileId": "id1", "fileName": "a/wanted.jpg", "contentLength": 100]],
+                    "nextFileName": "a/wanted.jpg2"
+                ])
+            default:
+                return failure(URLError(.badURL))
+            }
+        }
+
+        let listing = try await service.fileAtPath(
+            fileName: "a/wanted.jpg",
+            bucketId: credentials.bucketId,
+            credentials: credentials
+        )
+        #expect(listing?.fileId == "id1")
+        #expect(listing?.contentLength == 100)
+        #expect(listCalls.value == 2)
+        #expect(authCalls.value >= 2, "an expired token was not re-authorized")
+
+        // Only the exact name counts, not a longer one sharing its prefix.
+        let longer = try await service.fileAtPath(
+            fileName: "a/want",
+            bucketId: credentials.bucketId,
+            credentials: credentials
+        )
+        #expect(longer == nil)
+    }
+
     // MARK: - Delete
 
     @Test func deleteFileSendsFileIdAndName() async throws {

@@ -307,6 +307,17 @@ actor B2Service {
         bucketId: String,
         credentials: B2Credentials
     ) async throws -> Bool {
+        try await fileAtPath(fileName: fileName, bucketId: bucketId, credentials: credentials) != nil
+    }
+
+    /// The latest version at exactly this name, if any — retried and
+    /// re-authorized like every per-file call (an import makes one per photo, and
+    /// a token can expire mid-import).
+    func fileAtPath(
+        fileName: String,
+        bucketId: String,
+        credentials: B2Credentials
+    ) async throws -> B2FileListing? {
         try await withRetry(credentials: credentials) {
             if self.authorization == nil {
                 try await self.authorize(credentials: credentials)
@@ -320,6 +331,8 @@ actor B2Service {
             request.setValue(auth.authorizationToken, forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
+            // Names list in order, and the exact name sorts before every longer
+            // one with it as a prefix: if it exists, it is the first.
             let body: [String: Any] = [
                 "bucketId": bucketId,
                 "prefix": fileName,
@@ -332,7 +345,12 @@ actor B2Service {
 
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             let files = json?["files"] as? [[String: Any]] ?? []
-            return files.contains { ($0["fileName"] as? String) == fileName }
+            return files.lazy.compactMap { file -> B2FileListing? in
+                guard let fileId = file["fileId"] as? String,
+                      let name = file["fileName"] as? String, name == fileName,
+                      let contentLength = file["contentLength"] as? Int64 else { return nil }
+                return B2FileListing(fileId: fileId, fileName: name, contentLength: contentLength)
+            }.first
         }
     }
 

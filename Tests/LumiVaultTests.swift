@@ -1516,11 +1516,14 @@ struct ReconciliationDiffTests {
         // Confirmed gone, or could not tell (B2 unreachable): the finding stays —
         // a repair scan must not come back clean because B2 did not answer.
         #expect(await kept(false) == ["listed", "unlisted"])
-        #expect(await kept(nil) == ["listed", "unlisted"])
+        // Could not tell: the newest file at the path, not relinked, is reported
+        // untracked too — once a heal re-uploads over it, no scan lists it again.
+        #expect(await kept(nil) == ["listed", "unlisted", ""])
         // Unconfirmed, a stale finding is not relinked: it becomes "missing", for
         // the heal to re-upload the local replica.
         let unconfirmed = await ReconciliationService.confirmingGone(found, snapshots: [listedSnap, unlistedSnap], b2Files: [listing]) { _ in nil }
         #expect(unconfirmed.first { $0.sha256 == "listed" }?.kind == .danglingB2FileId)
+        #expect(unconfirmed.contains { $0.kind == .orphanInB2(fileId: "latest", fileName: listing.fileName) })
     }
 
     /// B2's listing shows only a name's latest version, so a file at the path

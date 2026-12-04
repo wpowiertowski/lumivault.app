@@ -358,6 +358,16 @@ actor ReconciliationService {
         var kept: [Discrepancy] = []
         for (index, discrepancy) in discrepancies.enumerated() {
             guard let answer = answers[index] else { kept.append(discrepancy); continue }
+            // The newest file at the path, which a stale finding would relink: in the
+            // catalog nowhere unless that relink happens, so reported as untracked
+            // whenever it does not (as before) — else, once a heal re-uploads over
+            // it, it is a hidden older version no later scan lists.
+            func untrackedCurrent() {
+                guard case .staleB2FileId(let current) = discrepancy.kind else { return }
+                let path = snapshotBySHA[discrepancy.sha256].map { "\($0.albumPath)/\($0.filename)" } ?? ""
+                kept.append(Discrepancy(sha256: "", filename: path,
+                                        kind: .orphanInB2(fileId: current, fileName: path)))
+            }
             // Kept unless B2 says the recorded id exists: "could not tell" (B2 not
             // reachable) used to drop it silently, and a repair scan came back
             // clean while the photo still would not load.
@@ -367,14 +377,12 @@ actor ReconciliationService {
                 // local replica, whose bytes match the record.
                 kept.append(Discrepancy(sha256: discrepancy.sha256, filename: discrepancy.filename,
                                         kind: .danglingB2FileId))
+                untrackedCurrent()
             } else if answer != true {
                 kept.append(discrepancy)
-            } else if case .staleB2FileId(let current) = discrepancy.kind {
-                // Not stale after all, but the newest file at the path is still in
-                // the catalog nowhere: report it as untracked, as before.
-                let path = snapshotBySHA[discrepancy.sha256].map { "\($0.albumPath)/\($0.filename)" } ?? ""
-                kept.append(Discrepancy(sha256: "", filename: path,
-                                        kind: .orphanInB2(fileId: current, fileName: path)))
+            } else {
+                // Not stale after all.
+                untrackedCurrent()
             }
         }
         return kept
