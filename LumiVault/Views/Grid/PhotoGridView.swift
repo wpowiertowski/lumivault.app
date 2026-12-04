@@ -14,6 +14,7 @@ struct PhotoGridView: View {
     @State private var showingIntegritySheet = false
     @Environment(SyncCoordinator.self) private var syncCoordinator
     @Environment(\.thumbnailService) private var thumbnailService
+    @State private var order = GridOrderCache()
 
     private let columns = [
         GridItem(.adaptive(minimum: 140, maximum: 200), spacing: 4)
@@ -22,7 +23,7 @@ struct PhotoGridView: View {
     var body: some View {
         ScrollView {
             LazyVGrid(columns: columns, spacing: 4) {
-                ForEach(album.images.sorted(by: { $0.addedAt < $1.addedAt }), id: \.persistentModelID) { image in
+                ForEach(order.ordered(album.images), id: \.persistentModelID) { image in
                     PhotoGridItem(image: image, isSelected: selectedImage?.sha256 == image.sha256, volumes: volumes)
                         .onTapGesture {
                             selectedImage = image
@@ -164,5 +165,32 @@ private struct ImportButton: View {
         .sheet(isPresented: $showingImport) {
             ImportSheet(album: album)
         }
+    }
+}
+
+/// Memoizes the grid's date order. This body re-evaluates on every selection
+/// click (it reads `selectedImage` to mark the selected tile), and each pass used
+/// to re-sort the whole album, reading `addedAt` through SwiftData O(n log n)
+/// times. The sort now reruns only when the album's members or their dates
+/// change.
+///
+/// The key includes each member's `addedAt`, not just its identity: keyed on
+/// membership alone, a date changed by a later sync would leave the grid in the
+/// old order (and, since nothing in the body read `addedAt`, never re-render).
+/// Reading it here is O(n), still well under the sort it replaces.
+///
+/// A plain class held in `@State`: it is a cache, not view state, so mutating it
+/// during `body` must not (and does not) trigger another update.
+final class GridOrderCache {
+    private var key: [PersistentIdentifier: Date] = [:]
+    private var cached: [ImageRecord] = []
+
+    func ordered(_ images: [ImageRecord]) -> [ImageRecord] {
+        let current = Dictionary(images.map { ($0.persistentModelID, $0.addedAt) }, uniquingKeysWith: { first, _ in first })
+        if current != key || cached.count != images.count {
+            key = current
+            cached = images.sorted { $0.addedAt < $1.addedAt }
+        }
+        return cached
     }
 }

@@ -3,7 +3,6 @@ import SwiftData
 
 struct VolumeListView: View {
     @Query private var volumes: [VolumeRecord]
-    @Query private var images: [ImageRecord]
     @AppStorage("b2Enabled") private var b2Enabled = false
 
     var body: some View {
@@ -33,7 +32,7 @@ struct VolumeListView: View {
 
                     if b2Enabled {
                         Section("Backblaze B2") {
-                            B2StatsRow(images: images)
+                            B2StatsRow()
                         }
                     }
                 }
@@ -43,21 +42,22 @@ struct VolumeListView: View {
 }
 
 private struct B2StatsRow: View {
-    let images: [ImageRecord]
-
-    private var uploaded: [ImageRecord] {
-        images.filter { $0.b2FileId != nil }
-    }
-
-    private var pending: [ImageRecord] {
-        images.filter { $0.b2FileId == nil }
-    }
+    /// Owned here rather than by `VolumeListView`, so the sidebar holds no
+    /// all-images query unless B2 is enabled. A full fetch on purpose: this shares
+    /// the main context with the grid and hydration, and can be the fetch that
+    /// first materializes each record, so it must not depend on how a partial
+    /// fetch faults in the fields it skipped.
+    @Query private var images: [ImageRecord]
 
     var body: some View {
-        let uploadedCount = uploaded.count
-        let uploadedBytes = uploaded.reduce(into: Int64(0)) { $0 += $1.sizeBytes }
-        let pendingCount = pending.count
-        let pendingBytes = pending.reduce(into: Int64(0)) { $0 += $1.sizeBytes }
+        // One pass. This re-runs on every change to any image record — on each
+        // import step — and used to filter the whole library twice and reduce it
+        // twice per render.
+        let stats = B2UploadStats(images)
+        let uploadedCount = stats.uploadedCount
+        let uploadedBytes = stats.uploadedBytes
+        let pendingCount = stats.pendingCount
+        let pendingBytes = stats.pendingBytes
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -66,7 +66,7 @@ private struct B2StatsRow: View {
                     .foregroundStyle(.blue)
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(uploadedCount) of \(images.count) photos uploaded")
+                    Text("\(uploadedCount) of \(uploadedCount + pendingCount) photos uploaded")
                         .font(Constants.Design.monoBody)
                     Text(ByteCountFormatter.string(fromByteCount: uploadedBytes, countStyle: .file))
                         .font(.system(size: 10, design: .monospaced))
@@ -168,6 +168,26 @@ private struct SpaceBar: View {
                 Capsule()
                     .fill(fraction > 0.9 ? .red : fraction > 0.75 ? .orange : .blue)
                     .frame(width: geo.size.width * fraction)
+            }
+        }
+    }
+}
+
+/// Upload totals for the sidebar's B2 row, accumulated in a single pass.
+struct B2UploadStats: Equatable {
+    private(set) var uploadedCount = 0
+    private(set) var uploadedBytes: Int64 = 0
+    private(set) var pendingCount = 0
+    private(set) var pendingBytes: Int64 = 0
+
+    init(_ images: [ImageRecord]) {
+        for image in images {
+            if image.b2FileId != nil {
+                uploadedCount += 1
+                uploadedBytes += image.sizeBytes
+            } else {
+                pendingCount += 1
+                pendingBytes += image.sizeBytes
             }
         }
     }
