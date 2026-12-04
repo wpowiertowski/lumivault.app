@@ -189,7 +189,10 @@ final class GridOrderCache {
         let current = Dictionary(images.map { ($0.persistentModelID, $0.addedAt) }, uniquingKeysWith: { first, _ in first })
         if current != key || cached.count != images.count {
             key = current
-            cached = images.sorted { $0.addedAt < $1.addedAt }
+            // sha256 breaks ties: photos imported together share an `addedAt`, and
+            // `sorted` is not stable, so the order of a same-date run depended on the
+            // order SwiftData returned them in and reshuffled whenever the album changed.
+            cached = images.sorted { ($0.addedAt, $0.sha256) < ($1.addedAt, $1.sha256) }
         }
         return cached
     }

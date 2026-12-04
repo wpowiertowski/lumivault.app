@@ -3873,6 +3873,25 @@ struct ViewDerivedStateTests {
         s1.addedAt = base.addingTimeInterval(100)
         #expect(cache.ordered(album.images).map(\.sha256) == ["s0", "s2", "s1"])
     }
+
+    /// Photos imported together share an `addedAt`. Their order must not depend
+    /// on the order SwiftData hands them over in, or a same-date run reshuffles
+    /// every time the album changes and the sort reruns.
+    @Test func gridOrderBreaksDateTiesBySha() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let album = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "20")
+        context.insert(album)
+        let records = ["c", "a", "b"].map { sha in
+            ImageRecord(sha256: sha, filename: sha, sizeBytes: 1, addedAt: base, albums: [album])
+        }
+        records.forEach(context.insert)
+        try context.save()
+
+        #expect(GridOrderCache().ordered(records).map(\.sha256) == ["a", "b", "c"])
+        #expect(GridOrderCache().ordered(records.reversed()).map(\.sha256) == ["a", "b", "c"])
+    }
 }
 
 // MARK: - Legacy Catalog Migration & Storage Resolution (regression: 2f44cfb)
