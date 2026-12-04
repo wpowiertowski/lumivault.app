@@ -361,7 +361,13 @@ actor ReconciliationService {
             // Kept unless B2 says the recorded id exists: "could not tell" (B2 not
             // reachable) used to drop it silently, and a repair scan came back
             // clean while the photo still would not load.
-            if answer != true {
+            if answer == nil, case .staleB2FileId = discrepancy.kind {
+                // Could not tell: not confirmed stale, so no relink to whatever is at
+                // the path — reported missing instead, for the heal to re-upload the
+                // local replica, whose bytes match the record.
+                kept.append(Discrepancy(sha256: discrepancy.sha256, filename: discrepancy.filename,
+                                        kind: .danglingB2FileId))
+            } else if answer != true {
                 kept.append(discrepancy)
             } else if case .staleB2FileId(let current) = discrepancy.kind {
                 // Not stale after all, but the newest file at the path is still in

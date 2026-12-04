@@ -1490,9 +1490,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 // ciphertext (16 bytes longer) as its own. Otherwise upload.
                 // An archived encrypted photo coming through again (a duplicate skips
                 // the encryption stage) has only its plaintext here: nothing of it is
-                // uploaded or adopted. Its record says it is encrypted; the bytes in B2
-                // and on the volumes are ciphertext under its nonce, and B2 Sync can
-                // upload those from a volume.
+                // uploaded or adopted, since its record says it is encrypted under its
+                // nonce. (The copy stage still mirrors that plaintext to this album's
+                // path on the volumes — pre-existing, and a known limitation.)
                 let sha = snap.sha256
                 let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
                 let hasFreshCiphertext = item.encryptionNonce != nil

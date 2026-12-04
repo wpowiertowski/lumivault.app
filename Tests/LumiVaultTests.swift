@@ -1517,6 +1517,10 @@ struct ReconciliationDiffTests {
         // a repair scan must not come back clean because B2 did not answer.
         #expect(await kept(false) == ["listed", "unlisted"])
         #expect(await kept(nil) == ["listed", "unlisted"])
+        // Unconfirmed, a stale finding is not relinked: it becomes "missing", for
+        // the heal to re-upload the local replica.
+        let unconfirmed = await ReconciliationService.confirmingGone(found, snapshots: [listedSnap, unlistedSnap], b2Files: [listing]) { _ in nil }
+        #expect(unconfirmed.first { $0.sha256 == "listed" }?.kind == .danglingB2FileId)
     }
 
     /// B2's listing shows only a name's latest version, so a file at the path
