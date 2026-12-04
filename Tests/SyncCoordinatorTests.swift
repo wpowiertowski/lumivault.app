@@ -1038,6 +1038,11 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.pushAfterLocalChange() }
 
         #expect(!FileManager.default.fileExists(atPath: onVolume.path), "a merge that is not on disk reached a volume")
+        // Nor does it stay in memory, and the skipped distribution is reported.
+        let shared = await f.catalogService.currentCatalog()
+        #expect(shared.years["2026"]?.months["07"]?.days["28"]?.albums["FromOtherMac"] == nil,
+                "an unwritten merge stayed in the shared catalog")
+        #expect(coordinator.lastError != nil)
 
         // Control: with the save working again, the next push merges, saves and
         // distributes — so the volume staying empty above was the refusal.
@@ -1091,6 +1096,28 @@ struct SyncCoordinatorTests {
         let shared = await f.catalogService.currentCatalog()
         #expect(shared.years["2026"]?.months["07"]?.days["28"]?.albums["FromOtherMac"] == nil,
                 "an unwritten merge stayed in the shared catalog")
+    }
+
+    /// A new Mac may not see iCloud's catalog yet (read as "no remote file").
+    /// Seeding iCloud with its empty catalog then replaced the real one; with
+    /// nothing local, there is nothing to seed.
+    @Test(.timeLimit(.minutes(1)))
+    func anEmptyLocalCatalogDoesNotSeedICloud() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let remoteURL = f.root.appendingPathComponent("remote-catalog.json")
+        let service = SyncService(catalogService: f.catalogService, syncURL: remoteURL)
+
+        #expect(try await service.sync() == false)
+        #expect(!FileManager.default.fileExists(atPath: remoteURL.path), "an empty catalog was written to iCloud")
+
+        // With something local, seeding still happens.
+        await f.catalogService.addImage(
+            CatalogImage(filename: "a.heic", sha256: "aa11", sizeBytes: 1, par2Filename: ""),
+            toAlbum: "Trip", year: "2026", month: "07", day: "28"
+        )
+        _ = try await service.sync()
+        #expect(try albums(at: remoteURL) == ["Trip"])
     }
 
     /// The catalog vanishes while a sync is reading iCloud (which can wait on a

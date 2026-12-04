@@ -232,6 +232,11 @@ actor SyncService {
         let remoteData = try await readSyncTarget()
 
         guard let remoteData else {
+            // Nothing to seed iCloud with yet. A new Mac may simply not see iCloud's
+            // catalog yet; writing its empty one there replaced the real catalog.
+            if localBefore.years.isEmpty && (localBefore.deletions ?? []).isEmpty {
+                return false
+            }
             // No remote file yet — seed the sync target with the local catalog.
             try writeSyncTarget(encodeCatalog(localBefore))
             // Materialize catalog.json locally only on a fresh install (no file
