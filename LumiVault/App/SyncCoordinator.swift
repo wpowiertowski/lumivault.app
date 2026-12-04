@@ -1158,6 +1158,10 @@ final class SyncCoordinator: @unchecked Sendable {
                 throw CatalogReturnedError(path: catalogURL.path)
             }
             guard libraryIsEmpty else { throw LibraryNotEmptyError() }
+            // Nor while the catalog still loaded (one that went missing mid-session)
+            // lists photos the library lacks: the fresh start clears it, and with
+            // it the only copy of their entries — encryption nonces included.
+            guard await catalogService.currentCatalog().years.isEmpty else { throw LibraryNotEmptyError() }
             // The leftover sidecars first, and nothing else touched unless they go:
             // a checksum file that stays keeps the catalog "expected", and a half
             // reset (marker, loaded catalog and pause latch gone) let a catalog.json

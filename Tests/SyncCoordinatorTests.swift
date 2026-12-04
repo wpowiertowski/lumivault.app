@@ -938,15 +938,23 @@ struct SyncCoordinatorTests {
         let context = f.container.mainContext
         context.insert(AlbumRecord(name: "Emptied", year: "2026", month: "07", day: "28"))
         try context.save()
-        // Left loaded by a catalog that went missing mid-session: not the new start.
+        // A loaded catalog that lists photos (gone missing mid-session) holds the
+        // only copy of their entries: no fresh start over it.
         await f.catalogService.addImage(
             CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
             toAlbum: "Old", year: "2026", month: "07", day: "28"
         )
+        await #expect(throws: SyncCoordinator.LibraryNotEmptyError.self) {
+            try await finishes { try await coordinator.startFreshWithoutCatalog() }
+        }
+        // Only deletion markers left (everything deleted before it went missing):
+        // not the new start's content either, so it is cleared.
+        await f.catalogService.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
 
         #expect(try await finishes { try await coordinator.startFreshWithoutCatalog() })
 
-        #expect(await f.catalogService.currentCatalog().years.isEmpty, "the old catalog would be saved as the new one")
+        let left = await f.catalogService.currentCatalog()
+        #expect(left.years.isEmpty && left.deletions == nil, "the old catalog would be saved as the new one")
         #expect(try context.fetchCount(FetchDescriptor<ImageRecord>()) == 0)
         #expect(try context.fetchCount(FetchDescriptor<AlbumRecord>()) == 0)
         #expect(!coordinator.isCatalogPaused)
@@ -1006,6 +1014,7 @@ struct SyncCoordinatorTests {
             CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
             toAlbum: "Old", year: "2026", month: "07", day: "28"
         )
+        await f.catalogService.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
 
         await #expect(throws: SyncCoordinator.StartFreshIncompleteError.self) {
             try await finishes { try await coordinator.startFreshWithoutCatalog() }
@@ -1014,7 +1023,7 @@ struct SyncCoordinatorTests {
         // overwritten by the next sync from an empty start.
         #expect(coordinator.isCatalogPaused)
         #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == f.catalogURL.path)
-        #expect(await !f.catalogService.currentCatalog().years.isEmpty)
+        #expect(await f.catalogService.currentCatalog().deletions != nil)
     }
 
     /// A test process runs against a temporary library in the real defaults
