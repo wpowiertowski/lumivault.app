@@ -1164,6 +1164,28 @@ struct SyncCoordinatorTests {
         #expect(coordinator.lastError == SyncService.SyncError.remoteCatalogUnsupported.localizedDescription)
     }
 
+    /// A sync merged iCloud, then a newer version wrote iCloud's catalog. The next
+    /// sync fails on it; the push after must merge again (and so leave it alone),
+    /// not plain-push this Mac's older view over it.
+    @Test(.timeLimit(.minutes(1)))
+    func aSyncThatMeetsANewerFormatMakesTheNextPushMergeAgain() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11"]).save(to: localURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        try await finishes { await coordinator.performSync() }        // merges: seeds iCloud
+        #expect(try albums(at: remoteURL) == ["Trip"])
+
+        let newer = Data(#"{"version": 99, "format": "from the future"}"#.utf8)
+        try newer.write(to: remoteURL)
+        try await finishes { await coordinator.performSync() }        // fails on it
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(try Data(contentsOf: remoteURL) == newer, "the push overwrote a newer-format catalog")
+    }
+
     /// Valid JSON that fails to decode is "newer" only when it says so (a format
     /// version above this build's). Otherwise it is damaged — and the first push
     /// replaces it, rather than every sync blaming a newer version that does not

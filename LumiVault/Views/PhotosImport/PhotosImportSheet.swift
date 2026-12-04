@@ -169,9 +169,14 @@ struct PhotosImportSheet: View {
             // rebuilding — read before it, archived albums show as new. Read again
             // when a pause ends (a restore): read during it, the catalog was empty
             // and every archived album showed as new.
+            catalogCountsLoaded = false
             guard !syncCoordinator.isCatalogPaused else { return }
-            catalogAlbumCounts = await syncCoordinator.catalogAlbumCounts()
-            globalTrackedIds = await allTrackedAssetIds()
+            let counts = await syncCoordinator.catalogAlbumCounts()
+            let tracked = await allTrackedAssetIds()
+            // Superseded (the pause changed while this read): its result is stale.
+            guard !Task.isCancelled else { return }
+            catalogAlbumCounts = counts
+            globalTrackedIds = tracked
             catalogCountsLoaded = true
         }
         // Library-monitor rechecks are pointless while this sheet is up: the

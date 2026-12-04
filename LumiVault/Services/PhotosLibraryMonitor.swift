@@ -99,6 +99,13 @@ final class PhotosLibraryMonitor: NSObject, PHPhotoLibraryChangeObserver {
         self.modelContext = modelContext
         if !registered {
             PHPhotoLibrary.shared().register(self)
+            // A sync that brought remote changes may add or delete albums after
+            // (or during) a pass: diff again once it is done.
+            NotificationCenter.default.addObserver(
+                forName: .lumiVaultLibraryHydrated, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.scheduleRecheck() }
+            }
             registered = true
         }
         Task { await self.recheckAll() }
@@ -154,7 +161,12 @@ final class PhotosLibraryMonitor: NSObject, PHPhotoLibraryChangeObserver {
         )
         guard let albums = try? modelContext.fetch(descriptor) else { return }
         for album in albums {
+            // The fetch dates from before this loop's awaits: a sync may have
+            // deleted the album since (a peer's deletion), and reading a deleted
+            // model traps.
+            guard album.isLive else { continue }
             let delta = await computeDelta(for: album)
+            guard album.isLive else { continue }
             updateDelta(album: album, delta: delta)
             // Let the UI breathe between albums on large catalogs.
             await Task.yield()
