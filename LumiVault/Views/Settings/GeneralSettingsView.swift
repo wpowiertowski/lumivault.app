@@ -12,6 +12,9 @@ struct GeneralSettingsView: View {
     @State private var restoreResult: RestoreResult?
     @State private var showingRebuildConfirmation = false
     @State private var showingStartFreshConfirmation = false
+    /// `syncCoordinator.libraryIsEmpty`, read once per pause rather than on every
+    /// render: it fetches from the store on the main thread.
+    @State private var libraryIsEmpty = false
     /// What the progress label says while a restore or rebuild runs.
     @State private var restoreActivity = "Restoring..."
 
@@ -74,7 +77,7 @@ struct GeneralSettingsView: View {
                 // for someone with no backup, the library still lists what it held —
                 // or, when it holds nothing, they can start fresh.
                 if syncCoordinator.canRebuildCatalog {
-                    if syncCoordinator.libraryIsEmpty {
+                    if libraryIsEmpty {
                         Button("Start Fresh...") { showingStartFreshConfirmation = true }
                             .accessibilityIdentifier("general.startFresh")
                             .disabled(isRestoring)
@@ -153,6 +156,9 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .task(id: syncCoordinator.isCatalogPaused) {
+            libraryIsEmpty = syncCoordinator.isCatalogPaused && syncCoordinator.libraryIsEmpty
+        }
         .padding()
     }
 
@@ -268,7 +274,7 @@ struct GeneralSettingsView: View {
         if syncCoordinator.catalogDiskIsNotConnected {
             "The disk that holds catalog.json is not connected — reconnect it and relaunch."
         } else if syncCoordinator.canRebuildCatalog {
-            syncCoordinator.libraryIsEmpty
+            libraryIsEmpty
                 ? "catalog.json is missing — restore it from a backup, or start fresh below."
                 : "catalog.json is missing — restore it from a backup, or rebuild it below."
         } else {
