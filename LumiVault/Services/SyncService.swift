@@ -175,7 +175,11 @@ actor SyncService {
         guard isICloudAvailable else { throw SyncError.iCloudUnavailable }
         // A restore, asked for and waited on: worth a longer download.
         guard let data = try await readSyncTarget(downloadTimeout: .seconds(60)) else { return nil }
-        return try decodeCatalog(data)
+        do {
+            return try decodeCatalog(data)
+        } catch where Self.isNewerCatalogFormat(data) {
+            throw SyncError.remoteCatalogUnsupported   // "update LumiVault", not a format error
+        }
     }
 
     /// The newest catalog `version` this build reads.
@@ -210,8 +214,9 @@ actor SyncService {
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: pollInterval)
             if fm.fileExists(atPath: url.path) { return true }
-            // Neither: iCloud's copy was deleted meanwhile, not still coming.
-            if !fm.fileExists(atPath: placeholder.path) { return false }
+            // Placeholder gone: downloaded between the two checks (then the file is
+            // there now), or iCloud's copy was deleted meanwhile, not still coming.
+            if !fm.fileExists(atPath: placeholder.path) { return fm.fileExists(atPath: url.path) }
         }
         throw SyncError.downloadTimedOut
     }
