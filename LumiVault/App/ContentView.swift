@@ -122,7 +122,8 @@ struct ContentView: View {
                     missing from where it should be (for example on a disk that is not \
                     connected). To protect it, LumiVault will not import, delete, sync \
                     or heal until you reconnect it and relaunch, or restore the catalog \
-                    from an external volume, B2 or iCloud.
+                    from an external volume, B2 or iCloud. With no backup, a missing \
+                    catalog can be rebuilt from this Mac's library in Settings.
                     """)
             }
             .alert("Catalog Integrity Warning", isPresented: $showingIntegrityAlert) {

@@ -76,6 +76,11 @@ final class SyncCoordinator: @unchecked Sendable {
     /// iCloud — with nothing. Catalog writes, pushes, syncs and imports are
     /// refused until a restore replaces it.
     private(set) var isCatalogUnavailable = false
+    /// catalog.json exists but could not be decoded at launch (as opposed to
+    /// missing). Rebuilding it from the library is offered only for a missing one:
+    /// over an undecodable file it would discard what a repair or a newer build
+    /// could read.
+    private(set) var catalogFailedToDecode = false
     /// The one launch load. Whoever needs the catalog first starts it — the main
     /// window's setup, a Settings action, an import — so the gate opens even
     /// when no main window is ever shown.
@@ -125,6 +130,17 @@ final class SyncCoordinator: @unchecked Sendable {
     /// the same file `loadCatalogForImport` read it from.
     let catalogURL: URL
     private let defaults: UserDefaults
+    /// Whether "catalog.json was seen at this path" is remembered in `defaults`
+    /// across launches. Off in any test process — a UI test, or unit tests hosted
+    /// in the app by `xcodebuild test` — which runs against a temporary library
+    /// but the real defaults domain, and must not write a temp path over the
+    /// marker that protects the real catalog.
+    private let remembersCatalogAcrossLaunches: Bool
+    /// What the production initializer uses: only a process that may resolve the
+    /// real library remembers where its catalog was seen.
+    nonisolated static var remembersCatalogInThisProcess: Bool {
+        Constants.Paths.resolvesProductionLibrary
+    }
 
     enum SyncStatus: Sendable {
         case idle, syncing, synced, error, disabled
@@ -137,6 +153,7 @@ final class SyncCoordinator: @unchecked Sendable {
         self.settingsSyncService = SettingsSyncService()
         self.catalogURL = Constants.Paths.resolvedCatalogURL
         self.defaults = .standard
+        self.remembersCatalogAcrossLaunches = Self.remembersCatalogInThisProcess
         self.isCatalogReady = false
         self.volumesRoot = URL(fileURLWithPath: "/Volumes", isDirectory: true)
     }
@@ -159,6 +176,7 @@ final class SyncCoordinator: @unchecked Sendable {
         self.settingsSyncService = settingsSyncService
         self.catalogURL = catalogURL
         self.defaults = defaults
+        self.remembersCatalogAcrossLaunches = true   // tests pass their own defaults suite
         self.syncService = syncService
         // Tests that never run launch inject a catalog that is ready to use;
         // pass false to exercise the launch gate (the first waiter starts the load).
@@ -297,6 +315,7 @@ final class SyncCoordinator: @unchecked Sendable {
             // Proceeding with the empty in-memory catalog is what let the first
             // write replace the user's catalog with nothing.
             isCatalogUnavailable = true
+            catalogFailedToDecode = true
             lastError = Self.catalogUnavailableMessage
             // Whatever the checksum said: a catalog with a matching or missing
             // sidecar can still fail to decode (e.g. written by an incompatible
@@ -380,17 +399,28 @@ final class SyncCoordinator: @unchecked Sendable {
             markCatalogSeen()
             return false
         }
-        // Once this session has seen catalog.json, its absence is a catalog that
-        // went away (its folder moved or deleted while the app ran), never a first
-        // import: starting from empty there saved a catalog of just the new files,
-        // and the push then copied it over every volume and B2 backup.
+        // Once catalog.json has been seen at this path — this session or any
+        // earlier one — its absence is a catalog that went away (its folder moved
+        // or deleted), never a first import: starting from empty there saved a
+        // catalog of just the new files, and the push then copied it over every
+        // volume and B2 backup. Remembered across launches because a folder
+        // deleted while the app was quit looked exactly like a fresh install.
         return catalogFileSeen
+            || defaults.string(forKey: Self.catalogSeenAtPathKey) == catalogURL.path
             || fm.fileExists(atPath: Catalog.checksumURL(for: catalogURL).path)
             || catalogDiskIsNotConnected
     }
 
+    /// Defaults key holding the path catalog.json was last seen at.
+    nonisolated static let catalogSeenAtPathKey = "catalogSeenAtPath"
+
     private func markCatalogSeen() {
+        guard !catalogFileSeen else { return }
         catalogFileSeen = true
+        if remembersCatalogAcrossLaunches,
+           defaults.string(forKey: Self.catalogSeenAtPathKey) != catalogURL.path {
+            defaults.set(catalogURL.path, forKey: Self.catalogSeenAtPathKey)
+        }
     }
 
     /// The catalog lives on an external disk (under `/Volumes/<name>/`) whose mount
@@ -962,37 +992,120 @@ final class SyncCoordinator: @unchecked Sendable {
             // Read once the session is ours: an import or delete that held it may
             // have found the catalog gone and paused changes while this waited.
             let wasPaused = isCatalogUnavailable || catalogIsMissing
-            try await catalogService.replace(with: catalog, savingTo: catalogURL)
-            isCatalogUnavailable = false
-            refreshCatalogPaused()
-            catalogIntegrity = .valid
-            // Any launch notice is about the catalog just replaced — a window opened
-            // later must not warn about it.
-            pendingCatalogNotice = nil
-            if lastError == Self.catalogUnavailableMessage { lastError = nil }
-
-            // Rebuild SwiftData from the restored catalog so @Query-backed views populate.
-            // The catalog is the authoritative source for filename/size/par2/b2/encryption
-            // fields; local-only state (storageLocations, perceptualHash, thumbnailState) is
-            // preserved when a record already exists and is rediscovered by sync/verify
-            // flows otherwise.
-            hydrateSwiftData(from: catalog)
+            try await adoptCatalog(catalog)
             return wasPaused
         }
 
-        // Leaving the paused state: syncs were refused the whole time (the launch
-        // sync left `syncStatus` at .error). Catch iCloud up — a sync merges, so it
-        // loses nothing and picks up whatever is newer there. Volume and B2 copies
-        // are deliberately NOT overwritten: the restore may be older than some of
-        // them (restoring last month's B2 copy would erase yesterday's on a
-        // volume), and they are the user's other ways back. They update with the
-        // next local change. The sync runs in its own task, after the session
-        // above is released, so the restore returns without waiting on iCloud.
-        if wasPaused {
-            if syncStatus == .error { syncStatus = .idle }
-            if defaults.bool(forKey: "iCloudSyncEnabled"), syncService != nil {
-                Task { await self.performSync() }
+        // Volume and B2 copies are deliberately NOT overwritten: the restore may be
+        // older than some of them (restoring last month's B2 copy would erase
+        // yesterday's on a volume), and they are the user's other ways back. They
+        // update with the next local change.
+        if wasPaused { resumeSyncAfterPause() }
+        return catalog
+    }
+
+    /// Save `catalog` as catalog.json and make it the current catalog, leaving any
+    /// paused state. Call holding the catalog session.
+    private func adoptCatalog(_ catalog: Catalog) async throws {
+        try await catalogService.replace(with: catalog, savingTo: catalogURL)
+        isCatalogUnavailable = false
+        catalogFailedToDecode = false
+        markCatalogSeen()
+        refreshCatalogPaused()
+        catalogIntegrity = .valid
+        // Any launch notice is about the catalog just replaced — a window opened
+        // later must not warn about it.
+        pendingCatalogNotice = nil
+        if lastError == Self.catalogUnavailableMessage { lastError = nil }
+
+        // Rebuild SwiftData from the adopted catalog so @Query-backed views populate.
+        // The catalog is the authoritative source for filename/size/par2/b2/encryption
+        // fields; local-only state (storageLocations, perceptualHash, thumbnailState) is
+        // preserved when a record already exists and is rediscovered by sync/verify
+        // flows otherwise.
+        hydrateSwiftData(from: catalog)
+    }
+
+    /// Leaving the paused state: syncs were refused the whole time (the launch
+    /// sync left `syncStatus` at .error). Catch iCloud up — a sync merges, so it
+    /// loses nothing and picks up whatever is newer there. In its own task, run
+    /// after the caller's session is released, so the caller does not wait on iCloud.
+    private func resumeSyncAfterPause() {
+        if syncStatus == .error { syncStatus = .idle }
+        if defaults.bool(forKey: "iCloudSyncEnabled"), syncService != nil {
+            Task { await self.performSync() }
+        }
+    }
+
+    /// Changes are paused because catalog.json is missing — not undecodable, and
+    /// not on a disk that is merely unplugged — so rebuilding it from this Mac's
+    /// library is a way out for someone with no backup to restore. Checks the
+    /// file system.
+    var canRebuildCatalog: Bool {
+        isCatalogPaused && !catalogFailedToDecode && !catalogDiskIsNotConnected
+    }
+
+    /// Replace a missing catalog.json with one rebuilt from this Mac's library
+    /// (SwiftData), which still lists every album and photo the lost catalog
+    /// did, unless another Mac added them. An empty catalog was no way out: the
+    /// next push would have copied it over every backup of what the library
+    /// still shows. Refuses when catalog.json is undecodable (restore instead),
+    /// readable again, or on a disk that is not connected.
+    ///
+    /// `onWait` runs if launch or other catalog work holds the catalog, so the
+    /// caller can say why it has not finished.
+    func rebuildCatalogFromLibrary(onWait: (() -> Void)? = nil) async throws {
+        if !isCatalogReady { onWait?() }
+        await waitUntilCatalogReady()
+        let rebuilt = try await withCatalogSession(onWait: onWait) {
+            refreshCatalogPaused()
+            guard isCatalogPaused else { return false }  // restored meanwhile: nothing to replace
+            if catalogDiskIsNotConnected { throw CatalogDiskNotConnectedError(path: catalogURL.path) }
+            if catalogFailedToDecode { throw CatalogUnavailableError() }
+            if FileManager.default.fileExists(atPath: catalogURL.path) {
+                throw CatalogReachableAgainError(path: catalogURL.path)
             }
+            guard let context = modelContainer?.mainContext else { throw CatalogUnavailableError() }
+            try await adoptCatalog(Self.catalogFromLibrary(context))
+            return true
+        }
+        // iCloud's copy merges in, bringing back what other Macs added.
+        if rebuilt { resumeSyncAfterPause() }
+    }
+
+    /// The catalog this Mac's library describes: every album and its images, as
+    /// hydration would read them back. The library does not keep encrypted sizes,
+    /// so those are left out (nothing reads them, and a merge with a copy that has
+    /// them keeps theirs), and keeps one date per photo — its import time, or its
+    /// album's date when hydrated — which stands in for the entry's own.
+    static func catalogFromLibrary(_ context: ModelContext) -> Catalog {
+        var catalog = Catalog(version: 1, lastUpdated: .now, years: [:])
+        let albums = (try? context.fetch(FetchDescriptor<AlbumRecord>())) ?? []
+        for album in albums {
+            let images = album.images
+                .sorted { ($0.addedAt, $0.sha256) < ($1.addedAt, $1.sha256) }
+                .map { record in
+                    CatalogImage(
+                        filename: record.filename,
+                        sha256: record.sha256,
+                        sizeBytes: record.sizeBytes,
+                        par2Filename: record.par2Filename,
+                        b2FileId: record.b2FileId,
+                        encryptionAlgorithm: record.isEncrypted ? "AES-256-GCM" : nil,
+                        encryptionKeyId: record.encryptionKeyId,
+                        encryptionNonce: record.encryptionNonce?.base64EncodedString(),
+                        addedAt: record.addedAt,
+                        mediaType: record.mediaType == .video ? MediaType.video.rawValue : nil,
+                        durationSeconds: record.durationSeconds
+                    )
+                }
+            var year = catalog.years[album.year] ?? CatalogYear(months: [:])
+            var month = year.months[album.month] ?? CatalogMonth(days: [:])
+            var day = month.days[album.day] ?? CatalogDay(albums: [:])
+            day.albums[album.name] = CatalogAlbum(addedAt: album.addedAt, images: images)
+            month.days[album.day] = day
+            year.months[album.month] = month
+            catalog.years[album.year] = year
         }
         return catalog
     }

@@ -9,6 +9,7 @@ struct GeneralSettingsView: View {
     /// The restore is waiting for an import (or sync) to release the catalog.
     @State private var restoreWaiting = false
     @State private var restoreResult: RestoreResult?
+    @State private var showingRebuildConfirmation = false
 
     var body: some View {
         Form {
@@ -63,6 +64,14 @@ struct GeneralSettingsView: View {
                 }
                 .disabled(isRestoring)
 
+                // catalog.json is missing (not damaged, not on an unplugged disk):
+                // for someone with no backup, the library still lists what it held.
+                if syncCoordinator.canRebuildCatalog {
+                    Button("Rebuild from This Mac's Library...") { showingRebuildConfirmation = true }
+                        .accessibilityIdentifier("general.rebuildCatalog")
+                        .disabled(isRestoring)
+                }
+
                 if isRestoring {
                     HStack {
                         ProgressView()
@@ -85,6 +94,21 @@ struct GeneralSettingsView: View {
                 Text("Restore replaces your current catalog with a backup from an external volume, B2, iCloud, or a local file.")
                     .font(Constants.Design.monoCaption)
                     .foregroundStyle(.tertiary)
+            }
+
+            .confirmationDialog(
+                "Rebuild the catalog from this Mac's library?",
+                isPresented: $showingRebuildConfirmation
+            ) {
+                Button("Rebuild Catalog") { rebuildCatalog() }
+                Button("Cancel", role: .cancel) { }
+            } message: {
+                Text("""
+                    catalog.json is missing. LumiVault will write a new one listing the albums \
+                    and photos in this Mac's library. If you have a backup, restore it instead: \
+                    it may hold albums this Mac never had. Your next change copies the rebuilt \
+                    catalog to your volumes and B2, replacing the catalog backups there.
+                    """)
             }
 
             Section("Redundancy") {
@@ -163,6 +187,21 @@ struct GeneralSettingsView: View {
             do {
                 _ = try await syncCoordinator.restoreCatalog(from: source, onWait: { restoreWaiting = true })
                 restoreResult = RestoreResult(success: true, message: "Catalog restored successfully")
+            } catch {
+                restoreResult = RestoreResult(success: false, message: error.localizedDescription)
+            }
+            restoreWaiting = false
+            isRestoring = false
+        }
+    }
+
+    private func rebuildCatalog() {
+        isRestoring = true
+        restoreResult = nil
+        Task {
+            do {
+                try await syncCoordinator.rebuildCatalogFromLibrary(onWait: { restoreWaiting = true })
+                restoreResult = RestoreResult(success: true, message: "Catalog rebuilt from this Mac's library")
             } catch {
                 restoreResult = RestoreResult(success: false, message: error.localizedDescription)
             }
