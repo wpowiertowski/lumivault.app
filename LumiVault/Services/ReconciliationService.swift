@@ -257,19 +257,26 @@ actor ReconciliationService {
                 // B2 stores decoded file names, so use the raw unencoded path
                 let expectedPath = "\(snapshot.albumPath)/\(snapshot.filename)"
                 if let current = b2ByName[expectedPath] {
-                    // The path is there under another id. For an unencrypted photo
-                    // whose size matches, it is the photo's file and the recorded id
-                    // is stale (it used to pass as fine, leaving B2 loads failing on
-                    // the dead id and the live file listed as untracked). Anything
-                    // else stays as it was: the listing shows only a name's latest
-                    // version, so it may be another upload — and an encrypted one
-                    // may use another nonce than the one recorded.
+                    // The path is there under another id, and the recorded id is gone
+                    // (it used to pass as fine, leaving B2 loads failing on the dead
+                    // id). For an unencrypted photo whose size matches, it is the
+                    // photo's file: relink it. Anything else may be another upload —
+                    // the listing shows only a name's latest version — or, encrypted,
+                    // another import's bytes under another nonce, so it is reported
+                    // missing and the heal re-uploads the local replica, whose bytes
+                    // match this record.
                     if !snapshot.isEncrypted, let size = snapshot.sizeBytes, current.contentLength == size {
                         referencedB2Ids.insert(current.fileId)
                         discrepancies.append(Discrepancy(
                             sha256: snapshot.sha256,
                             filename: snapshot.filename,
                             kind: .staleB2FileId(currentFileId: current.fileId)
+                        ))
+                    } else {
+                        discrepancies.append(Discrepancy(
+                            sha256: snapshot.sha256,
+                            filename: snapshot.filename,
+                            kind: .danglingB2FileId
                         ))
                     }
                 } else {

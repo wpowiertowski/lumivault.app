@@ -355,6 +355,18 @@ struct CatalogServiceMergeTests {
         var dated = legacyA; dated.addedAt = t0
         #expect(legacyB.reconciled(with: dated).b2FileId == "id-a")
         #expect(dated.reconciled(with: legacyB) == legacyB.reconciled(with: dated))
+        var healedLegacy = legacyA; healedLegacy.updatedAt = t0
+        #expect(legacyB.reconciled(with: healedLegacy).b2FileId == "id-a")
+
+        // A later import beats a heal stamped later on a copy of an earlier one:
+        // the stale copy, healed after the album was deleted and re-imported
+        // elsewhere, must not displace the re-import (or its encryption).
+        var staleHealed = legacyB; staleHealed.addedAt = t0; staleHealed.updatedAt = t0.addingTimeInterval(500)
+        staleHealed.encryptionNonce = "nonce-old"
+        var reimport = legacyA; reimport.addedAt = t0.addingTimeInterval(300); reimport.encryptionNonce = "nonce-new"
+        let winner = staleHealed.reconciled(with: reimport)
+        #expect(winner.b2FileId == "id-a" && winner.encryptionNonce == "nonce-new")
+        #expect(reimport.reconciled(with: staleHealed) == winner)
     }
 
     /// `updated_at` is optional: omitted when nil (a catalog with no heals keeps
@@ -1464,7 +1476,8 @@ struct ReconciliationDiffTests {
     /// B2's listing shows only a name's latest version, so a file at the path
     /// may be another upload. Relinked only when it is plainly the photo's: not
     /// encrypted (another upload may use another nonce) and the same size.
-    /// Otherwise the path match counts as before.
+    /// Otherwise the recorded id is reported missing, for the heal to re-upload
+    /// the local replica — not passed as fine, which left the photo unloadable.
     @Test func diffB2RelinksOnlyAnUnencryptedFileOfTheRightSize() {
         let spec = TestFixtures.files[0]
         let listing = B2FileListing(fileId: "b2-live", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))
@@ -1476,7 +1489,7 @@ struct ReconciliationDiffTests {
                   snapshot(encrypted: false, size: nil)] {
             let kinds = ReconciliationService.diffB2(snapshots: [s], b2Files: [listing]).map(\.kind)
             #expect(!kinds.contains { if case .staleB2FileId = $0 { true } else { false } }, "\(kinds)")
-            #expect(!kinds.contains(.danglingB2FileId), "\(kinds)")
+            #expect(kinds.contains(.danglingB2FileId), "\(kinds)")
         }
     }
 

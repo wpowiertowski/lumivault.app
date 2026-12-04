@@ -105,11 +105,15 @@ nonisolated struct CatalogImage: Codable, Sendable, Equatable {
         case updatedAt = "updated_at"
     }
 
-    /// When this version of the entry was written: the later of when it was added
-    /// and when it last changed. Second precision, as catalog.json stores it, so
-    /// an in-memory copy and its round trip date the same version alike.
-    var versionDate: Date? {
-        [addedAt, updatedAt].compactMap { $0 }.max().map(Catalog.floorToSecond)
+    /// Which version of the entry this is, for ordering two copies: first when
+    /// it was added, then when it last changed. A later `addedAt` is a later
+    /// import and always wins — a heal stamped on a copy from before an album was
+    /// deleted and re-imported must not beat the re-import — and `updatedAt` only
+    /// orders changes to one import. Missing dates count as earliest. Second
+    /// precision, as catalog.json stores it, so an in-memory copy and its round
+    /// trip are the same version.
+    var version: (added: Date, updated: Date) {
+        ((addedAt ?? .distantPast).floored, (updatedAt ?? .distantPast).floored)
     }
 }
 
@@ -244,7 +248,7 @@ nonisolated extension CatalogImage {
     /// version: an endless cross-Mac write loop the byte-level echo check
     /// cannot break.
     ///
-    /// When the two are different versions (`versionDate`s differ), the newer
+    /// When the two are different versions (`version`s differ), the newer
     /// one is taken whole. Picking field by field there mixed versions: after an
     /// album was deleted and re-imported, a Mac still holding the old entries
     /// merged them with the new ones and kept whichever `b2FileId` sorted higher
@@ -261,15 +265,21 @@ nonisolated extension CatalogImage {
     /// nonce). Two Macs can import the same photo independently, and the later
     /// import lacking an id (B2 off there) must not undo the other's upload. The
     /// id names one object, encrypted one way, so it never moves without its
-    /// encryption fields: with different ones the newer copy stays whole, and B2
-    /// Sync or a heal uploads its bytes. A copy with a different id (a re-import,
-    /// a heal) still replaces it. The one cost — a re-import with B2 off keeps
-    /// the deleted object's id — shows up as a missing B2 file in reconciliation,
-    /// whose heal re-uploads and stamps it.
+    /// encryption fields: with different ones the newer copy stays whole, with
+    /// no id, and B2 Sync uploads its bytes (it re-uploads an encrypted photo
+    /// rather than adopting whatever is at its path). A copy with a different id
+    /// (a re-import, a heal) still replaces it. The one cost — a re-import with
+    /// B2 off keeps the deleted object's id — shows up as a missing B2 file in
+    /// reconciliation, whose heal re-uploads and stamps it.
+    ///
+    /// Commutative, so two Macs converge; not strictly associative when three or
+    /// more copies differ in both id and encryption (independent imports with
+    /// encryption toggled between them), where the kept id can depend on the
+    /// order the Macs merged in. Each Mac still adopts the result, so they agree.
     func reconciled(with other: CatalogImage) -> CatalogImage {
-        let mine = versionDate, theirs = other.versionDate
+        let mine = version, theirs = other.version
         if mine != theirs {
-            let selfIsNewer = (mine ?? .distantPast) > (theirs ?? .distantPast)
+            let selfIsNewer = mine > theirs
             var newer = selfIsNewer ? self : other
             let older = selfIsNewer ? other : self
             if newer.b2FileId == nil, newer.encryptsLike(older) { newer.b2FileId = older.b2FileId }
@@ -438,4 +448,9 @@ nonisolated extension Catalog {
     nonisolated static func sha256Hex(of data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+}
+
+nonisolated private extension Date {
+    /// Whole seconds, as catalog.json stores dates.
+    var floored: Date { Catalog.floorToSecond(self) }
 }

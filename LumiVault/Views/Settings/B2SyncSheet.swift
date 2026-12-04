@@ -197,7 +197,11 @@ struct B2SyncSheet: View {
                         credentials: credentials
                     )
 
-                    if alreadyExists {
+                    // Adopt what is already at the path only for an unencrypted
+                    // photo: an encrypted one there may be another import's bytes,
+                    // under another nonce than this record's, and would not
+                    // decrypt. Uploading it again replaces it with this record's.
+                    if alreadyExists && !image.isEncrypted {
                         let listings = try await b2Service.listAllFiles(
                             bucketId: credentials.bucketId,
                             credentials: credentials,
