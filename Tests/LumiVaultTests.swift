@@ -3874,23 +3874,27 @@ struct ViewDerivedStateTests {
         #expect(cache.ordered(album.images).map(\.sha256) == ["s0", "s2", "s1"])
     }
 
-    /// Photos imported together share an `addedAt`. Their order must not depend
+    /// Photos imported together share an `addedAt` (and every photo of an album
+    /// hydrated from another Mac shares the album's). Their order must not depend
     /// on the order SwiftData hands them over in, or a same-date run reshuffles
-    /// every time the album changes and the sort reruns.
-    @Test func gridOrderBreaksDateTiesBySha() throws {
+    /// every time the album changes: ties go by filename — camera order — then sha.
+    @Test func gridOrderBreaksDateTiesByFilenameThenSha() throws {
         let container = try makeContainer()
         let context = container.mainContext
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let album = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "20")
         context.insert(album)
-        let records = ["c", "a", "b"].map { sha in
-            ImageRecord(sha256: sha, filename: sha, sizeBytes: 1, addedAt: base, albums: [album])
-        }
+        // sha order (a, b, c, d) deliberately disagrees with filename order.
+        let records = [("c", "IMG_0001.heic"), ("a", "IMG_0003.heic"), ("d", "IMG_0002.heic"), ("b", "IMG_0002.heic")]
+            .map { sha, filename in
+                ImageRecord(sha256: sha, filename: filename, sizeBytes: 1, addedAt: base, albums: [album])
+            }
         records.forEach(context.insert)
         try context.save()
 
-        #expect(GridOrderCache().ordered(records).map(\.sha256) == ["a", "b", "c"])
-        #expect(GridOrderCache().ordered(records.reversed()).map(\.sha256) == ["a", "b", "c"])
+        let expected = ["c", "b", "d", "a"]   // IMG_0001, IMG_0002 (b < d), IMG_0003
+        #expect(GridOrderCache().ordered(records).map(\.sha256) == expected)
+        #expect(GridOrderCache().ordered(records.reversed()).map(\.sha256) == expected)
     }
 }
 

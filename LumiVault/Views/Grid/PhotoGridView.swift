@@ -185,14 +185,24 @@ final class GridOrderCache {
     private var key: [PersistentIdentifier: Date] = [:]
     private var cached: [ImageRecord] = []
 
+    /// Date order. Photos imported together share an `addedAt` — every photo of an
+    /// album hydrated from another Mac's catalog carries the album's — and `sorted`
+    /// promises no stability, so a same-date run came out in the order SwiftData
+    /// returned it and reshuffled whenever the album changed. Ties go by filename
+    /// (camera names follow capture order), then sha256, which is unique. The
+    /// extra fields are read only on a tie: the sort is the SwiftData reads this
+    /// cache exists to save.
+    static func gridOrder(_ a: ImageRecord, _ b: ImageRecord) -> Bool {
+        if a.addedAt != b.addedAt { return a.addedAt < b.addedAt }
+        if a.filename != b.filename { return a.filename < b.filename }
+        return a.sha256 < b.sha256
+    }
+
     func ordered(_ images: [ImageRecord]) -> [ImageRecord] {
         let current = Dictionary(images.map { ($0.persistentModelID, $0.addedAt) }, uniquingKeysWith: { first, _ in first })
         if current != key || cached.count != images.count {
             key = current
-            // sha256 breaks ties: photos imported together share an `addedAt`, and
-            // `sorted` is not stable, so the order of a same-date run depended on the
-            // order SwiftData returned them in and reshuffled whenever the album changed.
-            cached = images.sorted { ($0.addedAt, $0.sha256) < ($1.addedAt, $1.sha256) }
+            cached = images.sorted(by: Self.gridOrder)
         }
         return cached
     }
