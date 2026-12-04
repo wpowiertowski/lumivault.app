@@ -998,7 +998,7 @@ final class SyncCoordinator: @unchecked Sendable {
             // Read once the session is ours: an import or delete that held it may
             // have found the catalog gone and paused changes while this waited.
             let wasPaused = isCatalogUnavailable || catalogIsMissing
-            try await adoptCatalog(catalog)
+            try await adoptCatalog(catalog, leavingPause: wasPaused)
             return wasPaused
         }
 
@@ -1012,13 +1012,14 @@ final class SyncCoordinator: @unchecked Sendable {
 
     /// Save `catalog` as catalog.json and make it the current catalog, leaving any
     /// paused state. Call holding the catalog session.
-    private func adoptCatalog(_ catalog: Catalog) async throws {
+    private func adoptCatalog(_ catalog: Catalog, leavingPause: Bool) async throws {
         try await catalogService.replace(with: catalog, savingTo: catalogURL)
         isCatalogUnavailable = false
         catalogFailedToDecode = false
-        // Remote changes piled up during the pause: the first push after it must
-        // merge, not overwrite, should the sync that follows fail.
-        mergedICloudThisLaunch = false
+        // Remote changes piled up during a pause: the first push after it must
+        // merge, not overwrite, should the sync that follows fail. Not for an
+        // ordinary restore: rolling back a bad import must not be merged undone.
+        if leavingPause { mergedICloudThisLaunch = false }
         markCatalogSeen()
         refreshCatalogPaused()
         catalogIntegrity = .valid
@@ -1090,7 +1091,7 @@ final class SyncCoordinator: @unchecked Sendable {
             catalog.deletions = Self.tombstones(
                 await catalogService.currentCatalog().deletions ?? [], absentFrom: catalog
             )
-            try await adoptCatalog(catalog)
+            try await adoptCatalog(catalog, leavingPause: true)   // only offered while paused
             return true
         }
         // iCloud's copy merges in, bringing back what other Macs added.
@@ -1172,6 +1173,10 @@ final class SyncCoordinator: @unchecked Sendable {
             // Whatever is still loaded (a catalog that went missing mid-session,
             // refused edits included) must not become the new catalog's content.
             await catalogService.clear()
+            // Nor what the library still holds outside any album, which "empty"
+            // discounted: an import dedupes against those records by sha256 and
+            // took their stale encryption, PAR2 and B2 fields into the new catalog.
+            discardRecordsOutsideAlbums()
             isCatalogUnavailable = false
             mergedICloudThisLaunch = false   // as in adoptCatalog
             refreshCatalogPaused()
@@ -1182,6 +1187,19 @@ final class SyncCoordinator: @unchecked Sendable {
         // A sync now merges iCloud's catalog, if it has one, into the new start.
         if started { resumeSyncAfterPause() }
         return started
+    }
+
+    /// Delete the library's photos that belong to no album, and albums with no
+    /// photos — what an empty library (by the rebuild's rule) may still hold.
+    private func discardRecordsOutsideAlbums() {
+        guard let context = modelContainer?.mainContext else { return }
+        for record in (try? context.fetch(FetchDescriptor<ImageRecord>())) ?? [] where record.albums.isEmpty {
+            context.delete(record)
+        }
+        for album in (try? context.fetch(FetchDescriptor<AlbumRecord>())) ?? [] where album.images.isEmpty {
+            context.delete(album)
+        }
+        try? context.save()
     }
 
     /// The deletion markers in `tombstones` for items `catalog` does not hold; nil
@@ -1228,7 +1246,17 @@ final class SyncCoordinator: @unchecked Sendable {
             var year = catalog.years[album.year] ?? CatalogYear(months: [:])
             var month = year.months[album.month] ?? CatalogMonth(days: [:])
             var day = month.days[album.day] ?? CatalogDay(albums: [:])
-            day.albums[album.name] = CatalogAlbum(addedAt: album.addedAt, images: images)
+            // Two records for one album slot (not known to happen) are combined,
+            // never one dropped from a catalog that goes on to every backup.
+            if let existing = day.albums[album.name] {
+                let known = Set(existing.images.map(\.sha256))
+                day.albums[album.name] = CatalogAlbum(
+                    addedAt: min(existing.addedAt, album.addedAt),
+                    images: existing.images + images.filter { !known.contains($0.sha256) }
+                )
+            } else {
+                day.albums[album.name] = CatalogAlbum(addedAt: album.addedAt, images: images)
+            }
             month.days[album.day] = day
             year.months[album.month] = month
             catalog.years[album.year] = year
