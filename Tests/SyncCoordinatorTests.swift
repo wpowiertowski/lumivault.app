@@ -1158,6 +1158,12 @@ struct SyncCoordinatorTests {
         }
         #expect(try Data(contentsOf: f.catalogURL) == untouched)
         #expect(coordinator.isCatalogPaused)
+
+        // Deleted after launch: now it is simply missing, and rebuilding applies.
+        try removeCatalogFiles(at: f.catalogURL)
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.isCatalogPaused)
+        #expect(coordinator.canRebuildCatalog, "a deleted undecodable catalog still blocked the way out")
     }
 
     /// A restore decides whether it is leaving the paused state — and so whether

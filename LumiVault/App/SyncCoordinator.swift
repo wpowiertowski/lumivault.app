@@ -81,6 +81,12 @@ final class SyncCoordinator: @unchecked Sendable {
     /// over an undecodable file it would discard what a repair or a newer build
     /// could read.
     private(set) var catalogFailedToDecode = false
+
+    /// catalog.json failed to decode at launch and is still there. Once it is
+    /// deleted, it is simply missing, and rebuilding or starting fresh applies.
+    private var catalogStillUndecodable: Bool {
+        catalogFailedToDecode && FileManager.default.fileExists(atPath: catalogURL.path)
+    }
     /// The one launch load. Whoever needs the catalog first starts it — the main
     /// window's setup, a Settings action, an import — so the gate opens even
     /// when no main window is ever shown.
@@ -1010,6 +1016,9 @@ final class SyncCoordinator: @unchecked Sendable {
         try await catalogService.replace(with: catalog, savingTo: catalogURL)
         isCatalogUnavailable = false
         catalogFailedToDecode = false
+        // Remote changes piled up during the pause: the first push after it must
+        // merge, not overwrite, should the sync that follows fail.
+        mergedICloudThisLaunch = false
         markCatalogSeen()
         refreshCatalogPaused()
         catalogIntegrity = .valid
@@ -1042,7 +1051,7 @@ final class SyncCoordinator: @unchecked Sendable {
     /// library is a way out for someone with no backup to restore. Checks the
     /// file system.
     var canRebuildCatalog: Bool {
-        isCatalogPaused && !catalogFailedToDecode && !catalogDiskIsNotConnected
+        isCatalogPaused && !catalogStillUndecodable && !catalogDiskIsNotConnected
             && !FileManager.default.fileExists(atPath: catalogURL.path)
     }
 
@@ -1064,7 +1073,7 @@ final class SyncCoordinator: @unchecked Sendable {
             refreshCatalogPaused()
             guard isCatalogPaused else { return false }  // restored meanwhile: nothing to replace
             if catalogDiskIsNotConnected { throw CatalogDiskNotConnectedError(path: catalogURL.path) }
-            if catalogFailedToDecode { throw CatalogUnavailableError() }
+            if catalogStillUndecodable { throw CatalogUnavailableError() }
             if FileManager.default.fileExists(atPath: catalogURL.path) {
                 throw CatalogReturnedError(path: catalogURL.path)
             }
@@ -1141,7 +1150,7 @@ final class SyncCoordinator: @unchecked Sendable {
             refreshCatalogPaused()
             guard isCatalogPaused else { return false }  // restored meanwhile
             if catalogDiskIsNotConnected { throw CatalogDiskNotConnectedError(path: catalogURL.path) }
-            if catalogFailedToDecode { throw CatalogUnavailableError() }
+            if catalogStillUndecodable { throw CatalogUnavailableError() }
             if FileManager.default.fileExists(atPath: catalogURL.path) {
                 throw CatalogReturnedError(path: catalogURL.path)
             }
@@ -1164,6 +1173,7 @@ final class SyncCoordinator: @unchecked Sendable {
             // refused edits included) must not become the new catalog's content.
             await catalogService.clear()
             isCatalogUnavailable = false
+            mergedICloudThisLaunch = false   // as in adoptCatalog
             refreshCatalogPaused()
             pendingCatalogNotice = nil
             if lastError == Self.catalogUnavailableMessage { lastError = nil }
