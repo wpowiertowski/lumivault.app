@@ -123,7 +123,8 @@ struct ContentView: View {
                     connected). To protect it, LumiVault will not import, delete, sync \
                     or heal until you reconnect it and relaunch, or restore the catalog \
                     from an external volume, B2 or iCloud. If catalog.json is missing \
-                    and you have no backup, Settings can rebuild it from this Mac's library.
+                    and you have no backup, Settings can rebuild it from this Mac's library, \
+                    or start fresh if the library is empty.
                     """)
             }
             .alert("Catalog Integrity Warning", isPresented: $showingIntegrityAlert) {

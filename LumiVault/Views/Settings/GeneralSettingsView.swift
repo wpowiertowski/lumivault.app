@@ -234,7 +234,7 @@ struct GeneralSettingsView: View {
                 let rebuilt = try await syncCoordinator.rebuildCatalogFromLibrary(onWait: { restoreWaiting = true })
                 restoreResult = RestoreResult(success: true, message: rebuilt
                     ? "Catalog rebuilt from this Mac's library"
-                    : "catalog.json is back, so there was nothing to rebuild")
+                    : "The catalog was restored or is back, so there was nothing to rebuild")
             } catch {
                 restoreResult = RestoreResult(success: false, message: error.localizedDescription)
             }
@@ -249,15 +249,16 @@ struct GeneralSettingsView: View {
         restoreResult = nil
         Task {
             do {
-                let started = try await syncCoordinator.startFreshWithoutCatalog()
+                let started = try await syncCoordinator.startFreshWithoutCatalog(onWait: { restoreWaiting = true })
                 restoreResult = RestoreResult(success: true, message: !started
-                    ? "catalog.json is back, so there was nothing to replace"
-                    : iCloudSyncEnabled
+                    ? "The catalog was restored or is back, so there was nothing to replace"
+                    : iCloudSyncEnabled && syncCoordinator.isICloudAvailable
                         ? "Started fresh — iCloud's catalog is being merged back in"
                         : "Started fresh — your next import creates a new catalog")
             } catch {
                 restoreResult = RestoreResult(success: false, message: error.localizedDescription)
             }
+            restoreWaiting = false
             isRestoring = false
         }
     }

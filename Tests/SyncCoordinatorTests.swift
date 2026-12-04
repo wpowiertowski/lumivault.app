@@ -978,10 +978,36 @@ struct SyncCoordinatorTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: f.root.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.root.path) }
 
+        await f.catalogService.addImage(
+            CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
+            toAlbum: "Old", year: "2026", month: "07", day: "28"
+        )
+
         await #expect(throws: SyncCoordinator.StartFreshIncompleteError.self) {
             try await finishes { try await coordinator.startFreshWithoutCatalog() }
         }
+        // Nothing else was reset: a half reset let a catalog.json that came back be
+        // overwritten by the next sync from an empty start.
         #expect(coordinator.isCatalogPaused)
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == f.catalogURL.path)
+        #expect(await !f.catalogService.currentCatalog().years.isEmpty)
+    }
+
+    /// A test process runs against a temporary library in the real defaults
+    /// domain. Starting fresh there must not clear the marker that protects the
+    /// real catalog: only a marker naming this catalog's path is removed.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshLeavesAnotherCatalogsMarkerAlone() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set("/Users/someone/Pictures/LumiVault/catalog.json", forKey: SyncCoordinator.catalogSeenAtPathKey)
+        try Data("stale".utf8).write(to: Catalog.checksumURL(for: f.catalogURL))   // paused by this
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogPaused)
+
+        #expect(try await finishes { try await coordinator.startFreshWithoutCatalog() })
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == "/Users/someone/Pictures/LumiVault/catalog.json")
     }
 
     /// Paused over a stale shared catalog (a refused save), with catalog.json back
