@@ -753,6 +753,10 @@ final class SyncCoordinator: @unchecked Sendable {
                     // that copy.
                     if case SyncService.SyncError.localCatalogGone = error {
                         isCatalogUnavailable = true
+                    } else if case SyncService.SyncError.remoteCatalogUnsupported = error {
+                        // A newer version's catalog is in iCloud now: the next push
+                        // must not overwrite it with a plain push.
+                        mergedICloudThisLaunch = false
                     } else if await catalogService.currentCatalog() != beforeMerge,
                               FileManager.default.fileExists(atPath: catalogURL.path) {
                         // The merge changed the shared catalog, then writing it to
@@ -1017,6 +1021,9 @@ final class SyncCoordinator: @unchecked Sendable {
         // cross-context change propagation is also what surfaced the "context
         // instantiated on the main queue but used off it" warnings.
         Self.hydrate(catalog: catalog, into: container.mainContext)
+        // Albums may have arrived (or gone) after the Photos monitor's last pass —
+        // the launch sync runs alongside its first one — so it diffs again.
+        NotificationCenter.default.post(name: .lumiVaultLibraryHydrated, object: self)
     }
 
     /// Whether SwiftData's image count disagrees with the catalog — a cheap proxy
@@ -1476,4 +1483,9 @@ final class SyncCoordinator: @unchecked Sendable {
     private func loadB2Credentials() -> B2Credentials? {
         B2Credentials.load()
     }
+}
+
+extension Notification.Name {
+    /// Posted after the library (SwiftData) is rebuilt from a catalog.
+    static let lumiVaultLibraryHydrated = Notification.Name("LumiVaultLibraryHydrated")
 }
