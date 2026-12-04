@@ -25,6 +25,8 @@ final class SyncCoordinator: @unchecked Sendable {
     /// One more run follows, so a change pushed by another Mac meanwhile is not
     /// left waiting for an unrelated trigger.
     @ObservationIgnored private var syncRequestedDuringRun = false
+    /// catalog.json has existed at some point this session (see `catalogIsMissing`).
+    @ObservationIgnored private var catalogFileSeen = false
     /// Test seam: awaited after a sync's pull/merge/save, while it is still running.
     @ObservationIgnored var afterSyncPassForTesting: (() async -> Void)?
     /// Where external disks mount. Injectable so tests can model an unmounted disk.
@@ -323,8 +325,16 @@ final class SyncCoordinator: @unchecked Sendable {
     /// "no catalog yet" — the first must never be answered with an empty catalog.
     var catalogIsMissing: Bool {
         let fm = FileManager.default
-        guard !fm.fileExists(atPath: catalogURL.path) else { return false }
-        return fm.fileExists(atPath: Catalog.checksumURL(for: catalogURL).path)
+        if fm.fileExists(atPath: catalogURL.path) {
+            catalogFileSeen = true
+            return false
+        }
+        // Once this session has seen catalog.json, its absence is a catalog that
+        // went away (its folder moved or deleted while the app ran), never a first
+        // import: starting from empty there saved a catalog of just the new files,
+        // and the push then copied it over every volume and B2 backup.
+        return catalogFileSeen
+            || fm.fileExists(atPath: Catalog.checksumURL(for: catalogURL).path)
             || catalogDiskIsNotConnected
     }
 
@@ -1109,8 +1119,11 @@ final class SyncCoordinator: @unchecked Sendable {
     func onSyncToggleChanged(enabled: Bool) async {
         if enabled {
             if isICloudAvailable {
-                await performSync()
+                // Monitoring first: the sync can wait a long time behind an import,
+                // and the user may turn sync off meanwhile — that stops monitoring,
+                // and starting it afterwards would leave it running while disabled.
                 await startMonitoring()
+                await performSync()
             } else {
                 await MainActor.run { syncStatus = .error; lastError = "iCloud is not available" }
             }

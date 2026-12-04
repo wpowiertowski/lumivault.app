@@ -600,6 +600,34 @@ struct SyncCoordinatorTests {
         #expect(!FileManager.default.fileExists(atPath: f.volumeURL.appendingPathComponent("catalog.json").path))
     }
 
+    /// The catalog folder is moved or deleted while the app runs — catalog.json
+    /// and every sidecar gone, on the boot disk. Having seen the catalog this
+    /// session, that is not a first import: starting from empty saved a catalog of
+    /// just the new files, and the push copied it over every volume and B2 backup.
+    @Test(.timeLimit(.minutes(1)))
+    func aCatalogThatVanishesWithItsSidecarsMidSessionIsNotAFirstImport() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        try f.registerVolume()
+        let onVolume = f.volumeURL.appendingPathComponent("catalog.json")
+        try catalog(albums: ["Trip": "aa11", "Older": "ol00"]).save(to: onVolume)
+        let volumeBefore = try Data(contentsOf: onVolume)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+
+        for name in try FileManager.default.contentsOfDirectory(atPath: f.root.path) where name.hasPrefix("catalog.json") {
+            try FileManager.default.removeItem(at: f.root.appendingPathComponent(name))
+        }
+
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await finishes { try await coordinator.loadCatalogForImport(into: CatalogService()) }
+        }
+        try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
+        #expect(try Data(contentsOf: onVolume) == volumeBefore, "the volume backup was overwritten")
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+    }
+
     /// Fresh install — no catalog, no sidecar, folder present — still starts empty.
     @Test(.timeLimit(.minutes(1)))
     func aFreshInstallIsNotMistakenForAMissingCatalog() async throws {

@@ -745,6 +745,9 @@ struct PhotosImportSheet: View {
                     ? "Import cancelled"
                     : "Import failed: \(error.localizedDescription)")
             }
+            // Also when the wait ended without running the import (cancelled or
+            // refused), so the label does not keep saying it is waiting.
+            progress.waitingForCatalog = false
             if shouldPush {
                 // In its own task: on a cancelled import this task is cancelled too,
                 // and the push would give up waiting for the session — leaving

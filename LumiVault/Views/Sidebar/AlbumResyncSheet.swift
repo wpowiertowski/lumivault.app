@@ -285,9 +285,20 @@ struct AlbumResyncSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
+                    // Re-check what was captured before the wait: a sync that ran
+                    // ahead of this resync may have removed the album (a peer's
+                    // deletion) or some of the photos it would remove, and reading
+                    // a deleted model traps.
+                    guard resolvedAlbum.isLive else { throw AlbumRemovedError() }
+                    let liveDelta = AlbumDelta(
+                        added: appliedDelta.added,
+                        removed: appliedDelta.removed.filter(\.isLive),
+                        untrackable: appliedDelta.untrackable.filter(\.isLive),
+                        albumMissing: appliedDelta.albumMissing
+                    )
                     try await coordinator.resyncAlbum(
                         albumRecord: resolvedAlbum,
-                        delta: appliedDelta,
+                        delta: liveDelta,
                         settings: settings,
                         modelContext: ctx,
                         progress: progress,
@@ -302,6 +313,8 @@ struct AlbumResyncSheet: View {
                 progress.errors.append("Sync failed: \(error.localizedDescription)")
                 progress.phase = .failed
             }
+
+            progress.waitingForCatalog = false
 
             for (_, url) in capturedMounted {
                 url.stopAccessingSecurityScopedResource()
@@ -393,5 +406,13 @@ private struct ImageRecordThumbnail: View {
         .task {
             thumbnail = await thumbnailService.thumbnail(for: sha256, size: .list)
         }
+    }
+}
+
+/// The album went away (another Mac deleted it, and a sync applied that) while
+/// its resync waited for the catalog. Nothing was changed.
+private struct AlbumRemovedError: LocalizedError {
+    var errorDescription: String? {
+        "The album was removed while this sync waited for other catalog work, so nothing was changed."
     }
 }

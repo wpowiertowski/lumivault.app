@@ -295,6 +295,9 @@ struct ImportSheet: View {
                 progress.errors.append("Import failed: \(error.localizedDescription)")
             }
 
+            // Also when the wait ended without running the import (cancelled or
+            // refused), so the label does not keep saying it is waiting.
+            progress.waitingForCatalog = false
             isProcessing = false
             didComplete = true
         }
