@@ -933,6 +933,13 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.loadCatalogAtLaunch() }
         #expect(coordinator.isCatalogPaused)
         #expect(coordinator.libraryIsEmpty)
+        // What an "empty" library may still hold: a photo in no album (a failed
+        // migration) and an album with no photos. Neither may outlive the fresh
+        // start — an import would dedupe against the photo and take its fields.
+        let context = f.container.mainContext
+        context.insert(ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1))
+        context.insert(AlbumRecord(name: "Emptied", year: "2026", month: "07", day: "28"))
+        try context.save()
         // Left loaded by a catalog that went missing mid-session: not the new start.
         await f.catalogService.addImage(
             CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
@@ -942,6 +949,8 @@ struct SyncCoordinatorTests {
         #expect(try await finishes { try await coordinator.startFreshWithoutCatalog() })
 
         #expect(await f.catalogService.currentCatalog().years.isEmpty, "the old catalog would be saved as the new one")
+        #expect(try context.fetchCount(FetchDescriptor<ImageRecord>()) == 0)
+        #expect(try context.fetchCount(FetchDescriptor<AlbumRecord>()) == 0)
         #expect(!coordinator.isCatalogPaused)
         #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == nil)
         #expect(!FileManager.default.fileExists(atPath: Catalog.checksumURL(for: f.catalogURL).path))
@@ -1193,6 +1202,49 @@ struct SyncCoordinatorTests {
         // Leaving the (now) paused state catches iCloud up with the restored catalog.
         try await eventually { coordinator.syncStatus == .synced }
         #expect(try albums(at: remoteURL) == ["Restored", "Trip"])
+    }
+
+    /// Two records for one album slot are combined into the rebuilt catalog, not
+    /// one dropped from a catalog that goes on to every backup.
+    @Test func duplicateAlbumRecordsAreCombinedInARebuild() throws {
+        let container = try ModelContainer(
+            for: ImageRecord.self, AlbumRecord.self, VolumeRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let first = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "28")
+        let second = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "28")
+        context.insert(first); context.insert(second)
+        context.insert(ImageRecord(sha256: "aa11", filename: "a.heic", sizeBytes: 1, albums: [first]))
+        context.insert(ImageRecord(sha256: "bb22", filename: "b.heic", sizeBytes: 1, albums: [second]))
+        try context.save()
+
+        let images = SyncCoordinator.catalogFromLibrary(context)
+            .years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.map(\.sha256) ?? []
+        #expect(Set(images) == ["aa11", "bb22"])
+    }
+
+    /// An ordinary restore — not leaving a pause — is a rollback. The next push
+    /// must not merge iCloud's catalog back in and undo it: only leaving a pause
+    /// makes the first push merge again.
+    @Test(.timeLimit(.minutes(1)))
+    func anOrdinaryRestoreIsNotMergedUndoneByTheNextPush() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11", "BadImport": "bb22"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "BadImport": "bb22"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        try await finishes { await coordinator.performSync() }
+        #expect(!coordinator.isCatalogPaused)
+
+        let backup = f.root.appendingPathComponent("before-bad-import.json")
+        try catalog(albums: ["Trip": "aa11"]).save(to: backup)
+        _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(try albums(at: remoteURL) == ["Trip"], "the push merged the rolled-back album back in")
     }
 
     /// Several new B2 fileIds are recorded with one save; ids that did not change
