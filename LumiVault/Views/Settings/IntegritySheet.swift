@@ -255,15 +255,18 @@ struct IntegritySheet: View {
             progress: progress
         )
 
-        // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
+        // Persist any new B2 fileIds (re-uploads, relinks) to SwiftData + catalog.json,
+        // with one catalog save: a large re-import can relink thousands.
+        var fileIds: [String: String] = [:]
         for heal in heals {
             guard let newFileId = heal.outcome.b2FileIdToRecord else { continue }
             if let record = images.first(where: { $0.sha256 == heal.sha256 }) {
                 record.b2FileId = newFileId
             }
-            await syncCoordinator.updateImageB2FileId(sha256: heal.sha256, b2FileId: newFileId)
+            fileIds[heal.sha256] = newFileId
         }
         try? modelContext.save()
+        try? await syncCoordinator.updateImageB2FileIds(fileIds)
 
         // Re-verify so the report reflects the restored state.
         let result = await reconciliationService.reconcile(

@@ -599,10 +599,11 @@ final class SyncCoordinator: @unchecked Sendable {
     }
 
     /// `updateImageB2FileId` for many images (sha256 → fileId), saved once.
-    func updateImageB2FileIds(_ fileIds: [String: String]) async {
+    /// Throws when the save fails, so a caller does not report the ids recorded.
+    func updateImageB2FileIds(_ fileIds: [String: String]) async throws {
         guard !fileIds.isEmpty else { return }
         await catalogService.updateImageB2FileIds(fileIds)
-        try? await catalogService.save(to: catalogURL)
+        try await catalogService.save(to: catalogURL)
     }
 
     /// Sync the settings document (import defaults, B2/encryption config, volume

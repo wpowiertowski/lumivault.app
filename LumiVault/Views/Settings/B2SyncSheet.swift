@@ -240,7 +240,11 @@ struct B2SyncSheet: View {
             // In catalog.json too (stamped), with one save: set on the records
             // alone, the next hydration from the catalog erased them, and every
             // B2 Sync uploaded those photos again.
-            await syncCoordinator.updateImageB2FileIds(recordedIds)
+            do {
+                try await syncCoordinator.updateImageB2FileIds(recordedIds)
+            } catch {
+                errors.append("The files are in B2, but their ids were not saved to catalog.json: \(error.localizedDescription)")
+            }
             await syncCoordinator.pushAfterLocalChange()
             phase = .complete
         }

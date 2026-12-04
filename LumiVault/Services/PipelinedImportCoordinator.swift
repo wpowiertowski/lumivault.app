@@ -506,6 +506,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
             var encryptedSizes: [String: Int64] = [:]
             var catalogItemCount = 0
+            // B2 ids the records carry, recorded in the catalog in one pass after the
+            // loop: `addImage` keeps an existing entry as it is, so an id this import
+            // set for a photo already in the album stayed on the record alone, and
+            // the next hydration from catalog.json put the old one back.
+            var b2FileIds: [String: String] = [:]
 
             progress.phase = .cataloging
             progress.activeStages.insert(.cataloging)
@@ -560,6 +565,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         month: settings.month,
                         day: settings.day
                     )
+                    if let b2FileId = record.b2FileId { b2FileIds[record.sha256] = b2FileId }
 
                     if isNewToAlbum {
                         catalogItemCount += 1
@@ -598,6 +604,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     )
                 }
             }
+
+            await catalogService.updateImageB2FileIds(b2FileIds)   // only changed ids, stamped
 
             do {
                 try modelContext.save()
@@ -1488,8 +1496,17 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 // An encrypted one there may be another import's bytes under another
                 // nonce, and an unencrypted photo must not take another Mac's
                 // ciphertext (16 bytes longer) as its own. Otherwise upload.
+                // An archived encrypted photo coming through again (a duplicate skips
+                // the encryption stage) has only its plaintext here: nothing of it is
+                // uploaded or adopted. Its record says it is encrypted; the bytes in B2
+                // and on the volumes are ciphertext under its nonce, and B2 Sync can
+                // upload those from a volume.
+                let sha = snap.sha256
+                let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
+                let hasFreshCiphertext = item.encryptionNonce != nil
+                let mayUpload = !recordIsEncrypted || hasFreshCiphertext
                 var adoptable: B2FileListing?
-                if alreadyExists, item.encryptionNonce == nil {
+                if alreadyExists, !recordIsEncrypted, !hasFreshCiphertext {
                     let size = (try? FileManager.default.attributesOfItem(atPath: item.activeFileURL.path)[.size] as? NSNumber)?.int64Value
                     adoptable = try await self.b2Service.listAllFiles(
                         bucketId: credentials.bucketId,
@@ -1497,7 +1514,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         prefix: remotePath
                     ).first { $0.fileName == remotePath && $0.contentLength == size }
                 }
-                if adoptable == nil {
+                if adoptable == nil, mayUpload {
                     let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in
                         Task { @MainActor in
                             if attempt == 0 {
@@ -1515,14 +1532,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         onAttempt: uploadOnAttempt
                     )
                     mutableItem.b2FileId = fileId
-                    let sha = snap.sha256
                     await MainActor.run {
                         if let record = recordsBySHA[sha] {
                             record.b2FileId = fileId
                         }
                     }
-                } else {
-                    let sha = snap.sha256
+                } else if adoptable != nil {
                     let needsBackfill: Bool = await MainActor.run {
                         if let record = recordsBySHA[sha], record.b2FileId == nil {
                             return true
