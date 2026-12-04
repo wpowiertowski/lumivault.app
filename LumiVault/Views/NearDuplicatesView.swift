@@ -217,11 +217,14 @@ struct NearDuplicatesView: View {
 
                     progress.phase = .updatingCatalog
                     // The files are gone whatever happens here, so a failed catalog
-                    // save is reported, not thrown, and the records still go.
-                    let catalogError = await SyncCoordinator.catalogNotUpdated {
+                    // save is reported, not thrown. The record stays, matching
+                    // catalog.json (which still lists the photo), so the delete can
+                    // be repeated: dropped, the next reload brought the entry back.
+                    let catalogError = await SyncCoordinator.catalogNotUpdated(then: SyncCoordinator.deleteCanBeRepeated) {
                         try await editor.removeImage(sha256: sha256, albumName: album.name,
                                                      year: album.year, month: album.month, day: album.day)
                     }
+                    if catalogError != nil { return (result, sha256, false, catalogError) }
 
                     // Only the scanned album's copy was deleted — catalog entry and files — so
                     // an image filed under other albums has to survive here, along with the
@@ -254,7 +257,8 @@ struct NearDuplicatesView: View {
                 await thumbnailService.removeThumbnails(for: outcome.sha256)
             }
 
-            if let idx = groups.firstIndex(where: { $0.id == groupID }) {
+            // Still listed when the catalog was not updated (see above).
+            if outcome.catalogError == nil, let idx = groups.firstIndex(where: { $0.id == groupID }) {
                 groups[idx].members.removeAll { $0.sha256 == outcome.sha256 }
                 if groups[idx].members.count < 2 {
                     groups.remove(at: idx)

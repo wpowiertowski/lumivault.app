@@ -426,12 +426,6 @@ actor ReconciliationService {
 
     // MARK: - Heal (restore missing replicas across storage targets)
 
-    /// Restore files that are present in one storage target but missing from
-    /// another, fanning each recovered file back out so every target that should
-    /// hold it does. Handles `.danglingLocation` (missing from a volume) and
-    /// `.danglingB2FileId` (missing from B2). This is pure file I/O + B2; the only
-    /// catalog mutation needed — a new B2 fileId after re-upload — is handed back to
-    /// the caller via `.restoredToB2(newFileId:)` for an on-MainActor write-back.
     /// Discrepancies `healReplicas` acts on: a replica that should exist and does
     /// not. Callers check for any before taking the catalog session for a heal.
     nonisolated static func isHealable(_ discrepancy: Discrepancy) -> Bool {
@@ -441,6 +435,12 @@ actor ReconciliationService {
         }
     }
 
+    /// Restore files that are present in one storage target but missing from
+    /// another, fanning each recovered file back out so every target that should
+    /// hold it does. Handles `.danglingLocation` (missing from a volume) and
+    /// `.danglingB2FileId` (missing from B2). This is pure file I/O + B2; the only
+    /// catalog mutation needed — a new B2 fileId after re-upload — is handed back to
+    /// the caller via `.restoredToB2(newFileId:)` for an on-MainActor write-back.
     func healReplicas(
         discrepancies: [Discrepancy],
         snapshots: [ImageSnapshot],

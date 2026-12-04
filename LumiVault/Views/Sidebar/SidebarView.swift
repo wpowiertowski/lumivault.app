@@ -226,10 +226,13 @@ struct SidebarView: View {
 
                     progress.phase = .updatingCatalog
                     // The files are gone whatever happens here, so a failed catalog
-                    // save is reported, not thrown, and the records still go.
-                    let catalogError = await SyncCoordinator.catalogNotUpdated {
+                    // save is reported, not thrown. The album stays, matching
+                    // catalog.json (which still lists it), so the delete can be
+                    // repeated: dropped, the next reload brought the entry back.
+                    let catalogError = await SyncCoordinator.catalogNotUpdated(then: SyncCoordinator.deleteCanBeRepeated) {
                         try await editor.removeAlbum(name: album.name, year: album.year, month: album.month, day: album.day)
                     }
+                    if catalogError != nil { return (result, [], catalogError) }
 
                     // Remove from SwiftData. The album/image relationship is many-to-many
                     // with a nullify rule, so deleting the album only drops memberships —

@@ -702,6 +702,10 @@ struct PhotosImportSheet: View {
                                 )
                                 // Accumulate completed files for smooth global progress
                                 progress.finishAlbum()
+                                // Something was archived: distribute it. A cancel
+                                // before any album finished, or every album failing,
+                                // changed nothing worth pushing.
+                                shouldPush = true
                             } catch is CancellationError {
                                 progress.phase = .failed
                                 progress.errors.append("Import cancelled")
@@ -711,8 +715,6 @@ struct PhotosImportSheet: View {
                                 progress.errors.append("Import failed for \"\(pending.albumName)\": \(error.localizedDescription)")
                             }
                         }
-
-                        shouldPush = true
                     } else {
                         // Single album import
                         guard let albumId = selectedAlbumIds.first else { return }

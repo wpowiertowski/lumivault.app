@@ -33,14 +33,14 @@ final class SyncCoordinator: @unchecked Sendable {
     /// volumes and B2 one push at a time, newest-wins: a push whose snapshot is
     /// older than one already distributed skips, so two quick pushes finishing out
     /// of order cannot leave a volume holding the older catalog.
+    @ObservationIgnored private var pushGeneration = 0
+    @ObservationIgnored private var distributedGeneration = 0
+    @ObservationIgnored private let distributionLock = AsyncSemaphore(count: 1)
     /// iCloud's catalog has been merged in this launch. Until then a push must
     /// merge rather than overwrite: the launch sync queues behind whatever reached
     /// the catalog first, and a delete that got there first pushed this Mac's
     /// catalog over albums other Macs had added while it was off.
     @ObservationIgnored private var mergedICloudThisLaunch = false
-    @ObservationIgnored private var pushGeneration = 0
-    @ObservationIgnored private var distributedGeneration = 0
-    @ObservationIgnored private let distributionLock = AsyncSemaphore(count: 1)
     /// Test seam: awaited with a push's generation before it distributes.
     @ObservationIgnored var beforeDistributionForTesting: ((Int) async -> Void)?
     /// Test seam: awaited after a sync's pull/merge/save, while it is still running.
@@ -486,18 +486,36 @@ final class SyncCoordinator: @unchecked Sendable {
     /// finishes its own bookkeeping and reports this. Nil when the edit saved.
     static func catalogNotUpdated(
         after done: String = "The files were deleted",
+        then consequence: String? = nil,
         _ edit: () async throws -> Void
     ) async -> String? {
         do {
             try await edit()
             return nil
         } catch {
-            return "\(done), but catalog.json was not updated. \(error.localizedDescription)"
+            return ["\(done), but catalog.json was not updated.", error.localizedDescription, consequence]
+                .compactMap { $0 }.joined(separator: " ")
         }
     }
 
+    /// What a delete whose catalog save failed tells the user: its records stay,
+    /// matching catalog.json, so the delete can simply be repeated.
+    nonisolated static let deleteCanBeRepeated =
+        "It stays listed, so you can delete it again once catalog.json can be saved."
+
     fileprivate func saveSharedCatalog() async throws {
-        try await saveCatalog(from: catalogService)
+        do {
+            try await saveCatalog(from: catalogService)
+        } catch {
+            // Keep the shared catalog what is on disk. Left holding the unsaved edit,
+            // it diverged from catalog.json: the next reload brought the entry back
+            // while callers had already dropped its records. A catalog that has gone
+            // missing cannot be reloaded; changes are paused until it is restored.
+            if FileManager.default.fileExists(atPath: catalogURL.path) {
+                try? await catalogService.load(from: catalogURL)
+            }
+            throw error
+        }
     }
 
     /// Save `service`'s catalog to catalog.json, for a caller holding the catalog
@@ -756,13 +774,24 @@ final class SyncCoordinator: @unchecked Sendable {
                 if defaults.bool(forKey: "iCloudSyncEnabled"), let service = syncService {
                     if mergedICloudThisLaunch {
                         try? await service.pushToICloud()
-                    } else if let remoteChanges = try? await service.sync() {
+                    } else {
                         // First push this launch: merge (which also pushes) instead
                         // of overwriting what other Macs added. A merge that brought
                         // remote changes reloads the views.
-                        mergedICloudThisLaunch = true
-                        if remoteChanges {
-                            hydrateSwiftData(from: await catalogService.currentCatalog())
+                        do {
+                            let remoteChanges = try await service.sync()
+                            mergedICloudThisLaunch = true
+                            if remoteChanges {
+                                hydrateSwiftData(from: await catalogService.currentCatalog())
+                            }
+                        } catch is DecodingError {
+                            // iCloud's copy cannot be read, so there is nothing to
+                            // merge: replace it with this Mac's, as a push always did.
+                            // Left alone, no push would ever repair it.
+                            if (try? await service.pushToICloud()) != nil { mergedICloudThisLaunch = true }
+                        } catch {
+                            // iCloud unreachable: a plain push fails too. The next
+                            // push tries the merge again.
                         }
                     }
                 }
@@ -807,6 +836,8 @@ final class SyncCoordinator: @unchecked Sendable {
     /// Allowed while the catalog is unavailable — restoring is how the user gets
     /// out of that state.
     func restoreCatalog(from source: RestoreSource, onWait: (() -> Void)? = nil) async throws -> Catalog {
+        // Launch may still be loading (a PAR2 repair, a large hydration): waiting too.
+        if !isCatalogReady { onWait?() }
         await waitUntilCatalogReady()
         // Writing the restored catalog while its disk is unplugged would create the
         // folder at the mount path on the boot volume and clear the pause, leaving

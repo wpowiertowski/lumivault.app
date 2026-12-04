@@ -124,11 +124,14 @@ struct PhotoGridView: View {
 
                     progress.phase = .updatingCatalog
                     // The files are gone whatever happens here, so a failed catalog
-                    // save is reported, not thrown, and the records still go.
-                    let catalogError = await SyncCoordinator.catalogNotUpdated {
+                    // save is reported, not thrown. The record stays, matching
+                    // catalog.json (which still lists the photo), so the delete can
+                    // be repeated: dropped, the next reload brought the entry back.
+                    let catalogError = await SyncCoordinator.catalogNotUpdated(then: SyncCoordinator.deleteCanBeRepeated) {
                         try await editor.removeImage(sha256: sha256, albumName: album.name,
                                                      year: album.year, month: album.month, day: album.day)
                     }
+                    if catalogError != nil { return (result, sha256, false, catalogError) }
 
                     // Remove from SwiftData. Only this album's copy was deleted — its
                     // catalog entry and its files — so an image also filed elsewhere has
