@@ -603,8 +603,9 @@ struct SyncCoordinatorTests {
 
         try FileManager.default.removeItem(at: f.catalogURL)   // "ejected"; sidecars stay
         // Launch set nothing, but views that offer catalog changes (the Photos
-        // picker) must still see that changes are paused.
+        // picker, which refreshes when it opens) must still see the pause.
         #expect(!coordinator.isCatalogUnavailable)
+        coordinator.refreshCatalogPaused()
         #expect(coordinator.isCatalogPaused)
 
         await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
@@ -649,6 +650,52 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.pushAfterLocalChange(reloadFromDisk: false) }
         #expect(try Data(contentsOf: onVolume) == volumeBefore, "the volume backup was overwritten")
         #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+    }
+
+    /// macOS can leave an empty mount-point folder behind after an unclean eject
+    /// (and mount the disk as "<name> 1"). An existing folder is therefore not a
+    /// mounted disk — only a volume root is. A symlink to one (as
+    /// "/Volumes/Macintosh HD" is to "/") is resolved and counts as mounted.
+    @Test func onlyAVolumeRootCountsAsAMountedDisk() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lumivault-volumes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let stale = root.appendingPathComponent("Archive", isDirectory: true)
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("Boot"), withDestinationURL: URL(fileURLWithPath: "/")
+        )
+
+        func catalog(on disk: String) -> URL { root.appendingPathComponent("\(disk)/LumiVault/catalog.json") }
+        #expect(SyncCoordinator.isOnUnmountedVolume(catalog(on: "Archive"), volumesRoot: root),
+                "a leftover empty mount-point folder counted as a mounted disk")
+        #expect(SyncCoordinator.isOnUnmountedVolume(catalog(on: "Gone"), volumesRoot: root))
+        #expect(!SyncCoordinator.isOnUnmountedVolume(catalog(on: "Boot"), volumesRoot: root))
+        #expect(!SyncCoordinator.isOnUnmountedVolume(URL(fileURLWithPath: "/Users/x/catalog.json"), volumesRoot: root))
+    }
+
+    /// A delete started while launch is still loading the catalog reports that it
+    /// is waiting (the sheet then offers Cancel), and cancelling it touches nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func anEditWaitingForLaunchReportsItAndCanBeCancelled() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk(album: "Trip")
+        let coordinator = f.makeCoordinator(catalogReady: false)
+
+        let waited = CompletionFlag()
+        let bodyRan = CompletionFlag()
+        let edit = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }   // the sheet's Cancel
+            try await coordinator.performCatalogEdit(onWait: { waited.value = true }) { _ in
+                bodyRan.value = true
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await finishes { try await edit.value } }
+        #expect(waited.value, "waiting for launch was not reported")
+        #expect(!bodyRan.value)
     }
 
     /// Fresh install — no catalog, no sidecar, folder present — still starts empty.

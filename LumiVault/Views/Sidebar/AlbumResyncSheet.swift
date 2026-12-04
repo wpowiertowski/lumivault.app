@@ -276,6 +276,9 @@ struct AlbumResyncSheet: View {
                 catalogURL: syncCoordinator.catalogURL
             )
 
+            // Set once the resync itself starts; refused or cancelled before
+            // then, it changed nothing and there is nothing to push.
+            var resyncStarted = false
             do {
                 // One catalog session: waits for launch and for any sync, restore
                 // or import, loads catalog.json (refusing to start from an empty
@@ -296,6 +299,7 @@ struct AlbumResyncSheet: View {
                         untrackable: appliedDelta.untrackable.filter(\.isLive),
                         albumMissing: appliedDelta.albumMissing
                     )
+                    resyncStarted = true
                     try await coordinator.resyncAlbum(
                         albumRecord: resolvedAlbum,
                         delta: liveDelta,
@@ -329,7 +333,9 @@ struct AlbumResyncSheet: View {
             // In its own task: a cancelled resync's task is cancelled too, and the
             // push would give up waiting for the session — leaving iCloud, volumes
             // and B2 listing files the resync already removed.
-            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: true) }.value
+            if resyncStarted {
+                await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: true) }.value
+            }
             photosMonitor.resume()
             // The album may be gone (a peer's deletion applied while this waited —
             // AlbumRemovedError); its delta and recheck then read a deleted model.

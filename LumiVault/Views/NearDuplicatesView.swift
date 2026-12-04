@@ -184,6 +184,9 @@ struct NearDuplicatesView: View {
                 }) { editor in
                     // Cancelled while waiting (the sheet's Cancel): nothing touched yet.
                     try Task.checkCancellation()
+                    // Started: no more Cancel — from here the delete runs to the end.
+                    progress.cancelWaiting = nil
+                    progress.phase = .removingFromVolumes
                     // The album the scan showed, not whatever is primary now: while
                     // this waited the photo may have been refiled, and deleting the
                     // other album's copy is not what the user asked for.
@@ -256,7 +259,9 @@ struct NearDuplicatesView: View {
             progress.errors = outcome.result.errors
             pendingDelete = nil
 
-            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
+            // In its own task: a Cancel that arrived as the delete started must
+            // not drop distributing what was deleted.
+            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
         progress.cancelWaiting = { deletion.cancel() }
     }

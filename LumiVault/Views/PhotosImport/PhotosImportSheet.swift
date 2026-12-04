@@ -175,7 +175,10 @@ struct PhotosImportSheet: View {
         // import mutates the same model context the diff reads, and iCloud
         // downloads during export make Photos post change notifications
         // continuously. The deferred recheck fires on dismiss.
-        .onAppear { photosMonitor.pause() }
+        .onAppear {
+            photosMonitor.pause()
+            syncCoordinator.refreshCatalogPaused()
+        }
         .onDisappear { photosMonitor.resume() }
         .task(id: step) {
             // Watchdog: if the import has been running for 30 seconds and

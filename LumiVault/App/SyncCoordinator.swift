@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import AppKit
 import SwiftData
 import os
 
@@ -27,6 +28,7 @@ final class SyncCoordinator: @unchecked Sendable {
     @ObservationIgnored private var syncRequestedDuringRun = false
     /// catalog.json has existed at some point this session (see `catalogIsMissing`).
     @ObservationIgnored private var catalogFileSeen = false
+    @ObservationIgnored private var volumeObservers: [NSObjectProtocol] = []
     /// Push snapshots are numbered inside the catalog session, and distributed to
     /// volumes and B2 one push at a time, newest-wins: a push whose snapshot is
     /// older than one already distributed skips, so two quick pushes finishing out
@@ -181,6 +183,15 @@ final class SyncCoordinator: @unchecked Sendable {
             Task { await self.performSync() }
         }
 
+        // A disk holding the catalog can come or go at any time; keep the paused
+        // state current for views that show it.
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            volumeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshCatalogPaused() }
+            })
+        }
+
         // Push local preference changes (import defaults, B2, encryption, …) to the
         // synced settings document. Debounced; syncSettings() is a no-op when nothing
         // in the document actually changed, so unrelated defaults writes are cheap.
@@ -224,6 +235,7 @@ final class SyncCoordinator: @unchecked Sendable {
     private func performLaunchLoad() async {
         // The gate opens however this ends, so nothing waits forever.
         defer { markCatalogReady() }
+        defer { refreshCatalogPaused() }
 
         // Move a pre-existing catalog out of the sandbox container into the
         // user-accessible library, one time, before anything reads it. Part of the
@@ -330,8 +342,17 @@ final class SyncCoordinator: @unchecked Sendable {
 
     /// Catalog changes are paused: launch found catalog.json unreadable or
     /// missing, or it has gone missing since (a disk ejected after launch).
-    /// Views that offer catalog changes check this up front.
-    var isCatalogPaused: Bool { isCatalogUnavailable || catalogIsMissing }
+    /// Views that offer catalog changes read this up front. Cached and observable
+    /// — checking the file system on every render was wasteful and could not
+    /// update an open view — and refreshed wherever the catalog is checked, on
+    /// disk mounts and unmounts, and by `refreshCatalogPaused()`.
+    private(set) var isCatalogPaused = false
+
+    /// Re-check whether catalog changes are paused (file system checks).
+    func refreshCatalogPaused() {
+        let paused = isCatalogUnavailable || catalogIsMissing
+        if paused != isCatalogPaused { isCatalogPaused = paused }
+    }
 
     /// catalog.json is absent, but something says it should exist: its checksum
     /// sidecar is still there, or the folder it lives in is gone (the catalog is
@@ -365,14 +386,21 @@ final class SyncCoordinator: @unchecked Sendable {
         guard components.count > root.count + 1,
               Array(components.prefix(root.count)) == root else { return false }
         let mountPoint = volumesRoot.appendingPathComponent(components[root.count], isDirectory: true)
-        return !FileManager.default.fileExists(atPath: mountPoint.path)
+        // A disk is mounted only if the mount point is the root of a volume.
+        // macOS can leave an empty folder behind after a crash or unclean eject
+        // (and mount the disk as "<name> 1"), so existence alone is not enough.
+        // Symlinks are resolved first: "/Volumes/Macintosh HD" links to "/".
+        let isVolume = try? mountPoint.resolvingSymlinksInPath()
+            .resourceValues(forKeys: [.isVolumeKey]).isVolume
+        return isVolume != true
     }
 
     /// Waits for the launch load, then reports whether the catalog may be
     /// written. Records why not in `lastError` when it may not.
     private func mayWriteCatalog() async -> Bool {
         await waitUntilCatalogReady()
-        if isCatalogUnavailable || catalogIsMissing {
+        refreshCatalogPaused()
+        if isCatalogPaused {
             lastError = Self.catalogUnavailableMessage
             return false
         }
@@ -442,9 +470,13 @@ final class SyncCoordinator: @unchecked Sendable {
         onWait: (() -> Void)? = nil,
         _ body: (CatalogEditor) async throws -> T
     ) async throws -> T {
-        await waitUntilCatalogReady()
+        // Launch may still be loading (a PAR2 repair, a large hydration): that is
+        // waiting too, and the caller can cancel it like the session wait.
+        if !isCatalogReady { onWait?() }
+        try await waitUntilCatalogReadyOrCancelled()
         return try await withCatalogSession(onWait: onWait) {
-            if isCatalogUnavailable || catalogIsMissing { throw CatalogUnavailableError() }
+            refreshCatalogPaused()
+            if isCatalogPaused { throw CatalogUnavailableError() }
             return try await body(CatalogEditor(coordinator: self))
         }
     }
@@ -456,7 +488,8 @@ final class SyncCoordinator: @unchecked Sendable {
     /// with a catalog holding only the files it just imported.
     func loadCatalogForImport(into service: CatalogService) async throws {
         try await waitUntilCatalogReadyOrCancelled()
-        if isCatalogUnavailable || catalogIsMissing { throw CatalogUnavailableError() }
+        refreshCatalogPaused()
+        if isCatalogPaused { throw CatalogUnavailableError() }
         guard FileManager.default.fileExists(atPath: catalogURL.path) else { return } // first import
         try await service.load(from: catalogURL)
     }
@@ -474,6 +507,7 @@ final class SyncCoordinator: @unchecked Sendable {
         onWait: (() -> Void)? = nil,
         _ body: () async throws -> Void
     ) async throws {
+        if !isCatalogReady { onWait?() }
         try await waitUntilCatalogReadyOrCancelled()
         try await withCatalogSession(onWait: onWait) {
             // Refresh on every exit, before the session is released: a cancelled
@@ -728,13 +762,17 @@ final class SyncCoordinator: @unchecked Sendable {
             // back and readable (the disk was reconnected): restoring would
             // replace the current catalog with an older backup. Relaunching
             // picks it up instead.
-            if isCatalogUnavailable,
-               FileManager.default.fileExists(atPath: catalogURL.path),
-               (try? Catalog.load(from: catalogURL)) != nil {
-                throw CatalogReachableAgainError(path: catalogURL.path)
+            if isCatalogUnavailable, FileManager.default.fileExists(atPath: catalogURL.path) {
+                // Decoded off the main thread, like every other catalog load.
+                let url = catalogURL
+                let readable = await Task.detached(priority: .userInitiated) {
+                    (try? Catalog.load(from: url)) != nil
+                }.value
+                if readable { throw CatalogReachableAgainError(path: url.path) }
             }
             try await catalogService.replace(with: catalog, savingTo: catalogURL)
             isCatalogUnavailable = false
+            refreshCatalogPaused()
             catalogIntegrity = .valid
             // Any launch notice is about the catalog just replaced — a window opened
             // later must not warn about it.

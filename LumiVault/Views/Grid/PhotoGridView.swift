@@ -95,6 +95,9 @@ struct PhotoGridView: View {
                 }) { editor in
                     // Cancelled while waiting (the sheet's Cancel): nothing touched yet.
                     try Task.checkCancellation()
+                    // Started: no more Cancel — from here the delete runs to the end.
+                    progress.cancelWaiting = nil
+                    progress.phase = .removingFromVolumes
                     guard image.isLive, album.isLive, image.albums.contains(where: { $0 === album }) else {
                         return nil
                     }
@@ -157,7 +160,9 @@ struct PhotoGridView: View {
 
             // Distribute updated catalog in background (iCloud, volumes, B2).
             // Skip reload — in-memory catalog was already updated by the edit.
-            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
+            // In its own task: a Cancel that arrived as the delete started must
+            // not drop distributing what was deleted.
+            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
         progress.cancelWaiting = { deletion.cancel() }
     }

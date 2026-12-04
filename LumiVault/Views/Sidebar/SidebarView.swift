@@ -198,6 +198,9 @@ struct SidebarView: View {
                 }) { editor in
                     // Cancelled while waiting (the sheet's Cancel): nothing touched yet.
                     try Task.checkCancellation()
+                    // Started: no more Cancel — from here the delete runs to the end.
+                    progress.cancelWaiting = nil
+                    progress.phase = .removingFromVolumes
                     guard album.isLive else { return nil }
                     let albumPath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
                     let imageInputs = album.images.map { image in
@@ -273,7 +276,9 @@ struct SidebarView: View {
 
             // Distribute updated catalog in background (iCloud, volumes, B2).
             // Skip reload — in-memory catalog was already updated by the edit.
-            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
+            // In its own task: a Cancel that arrived as the delete started must
+            // not drop distributing what was deleted.
+            await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
         progress.cancelWaiting = { deletion.cancel() }
     }

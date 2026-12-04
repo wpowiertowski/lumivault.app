@@ -17,6 +17,10 @@ struct IntegritySheet: View {
     @State private var report: ReconciliationReport?
     @State private var showingDetails = false
     @State private var isHealing = false
+    /// The running heal. Cancelled if the sheet closes while it still waits for the
+    /// catalog session — otherwise it would start, hours later, from a sheet the
+    /// user had dismissed. Once healing starts it runs to the end.
+    @State private var healTask: Task<Void, Never>?
     /// Set when a heal is refused because catalog changes are paused.
     @State private var healPausedMessage: String?
 
@@ -80,6 +84,7 @@ struct IntegritySheet: View {
             }
         }
         .task { await runVerification() }
+        .onDisappear { healTask?.cancel() }
         .alert("Catalog Changes Paused", isPresented: Binding(
             get: { healPausedMessage != nil },
             set: { if !$0 { healPausedMessage = nil } }
@@ -173,7 +178,7 @@ struct IntegritySheet: View {
                 Button(isHealing
                        ? (progress.phase == .waitingForCatalog ? "Waiting for other catalog work..." : "Restoring...")
                        : "Restore Missing Replicas") {
-                    Task { await runHeal() }
+                    healTask = Task { await runHeal() }
                 }
                 .font(Constants.Design.monoCaption)
                 .disabled(isHealing)
@@ -269,18 +274,25 @@ struct IntegritySheet: View {
             heals = try await syncCoordinator.performCatalogEdit(onWait: {
                 progress.phase = .waitingForCatalog
             }) { editor in
+                // Cancelled while waiting (the sheet closed): nothing touched yet.
+                try Task.checkCancellation()
+                progress.phase = .healing
                 // Re-read inside the session: the report dates from before the wait,
                 // and a sync that ran first may have deleted photos it lists —
                 // healing those would re-upload deleted files as orphans.
                 let snapshots = makeSnapshots()
                 let liveSHAs = Set(snapshots.map(\.sha256))
-                let heals = await reconciliationService.healReplicas(
-                    discrepancies: report.discrepancies.filter { liveSHAs.contains($0.sha256) },
-                    snapshots: snapshots,
-                    volumes: allTargets,
-                    b2Credentials: b2Creds,
-                    progress: progress
-                )
+                let discrepancies = report.discrepancies.filter { liveSHAs.contains($0.sha256) }
+                // Its own task: once started, the heal is not cut off half-way.
+                let heals = await Task {
+                    await reconciliationService.healReplicas(
+                        discrepancies: discrepancies,
+                        snapshots: snapshots,
+                        volumes: allTargets,
+                        b2Credentials: b2Creds,
+                        progress: progress
+                    )
+                }.value
 
                 // Persist any new B2 fileIds (re-uploads) to SwiftData + catalog.json.
                 for heal in heals {
@@ -298,7 +310,9 @@ struct IntegritySheet: View {
                 vs.mountURL.stopAccessingSecurityScopedResource()
             }
             progress.phase = .complete
-            healPausedMessage = error.localizedDescription
+            if !(error is CancellationError) {
+                healPausedMessage = error.localizedDescription
+            }
             return
         }
 
