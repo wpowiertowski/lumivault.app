@@ -574,11 +574,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         "it's already archived in another album under that name, and a different photo has the "
                             + "same name here."
                     } else if record.isEncrypted, item.encryptionNonce == nil, item.error == nil {
-                        settings.encryptFiles
-                            ? "it's archived encrypted with a key that isn't the one unlocked. Unlock that key and "
-                                + "import it again."
-                            : "it's archived encrypted, and this import has encryption off. Turn it on (with that "
-                                + "key unlocked) and import it again."
+                        // Drag and drop and resync never encrypt: the Photos import does.
+                        "it's archived encrypted, and this import couldn't encrypt it with its key (encryption "
+                            + "off, or that key not unlocked). Import it from Photos with encryption on and that "
+                            + "key unlocked."
                     } else {
                         "it couldn't be copied or uploaded there (see the errors above), and it's already "
                             + "archived in another album."
