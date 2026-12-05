@@ -5259,3 +5259,121 @@ struct HealReplicasTests {
         #expect(results.isEmpty)
     }
 }
+
+
+// MARK: - Encrypted copies are verified by decrypting
+
+/// An encrypted photo's stored copies hold ciphertext, which never hashes to its
+/// sha256: "Verify file hashes" reported every one corrupted, and auto-repair
+/// found no "healthy" copy. They're checked by decrypting with the photo's key.
+@Suite @MainActor
+struct EncryptedVerificationTests {
+    let key = SymmetricKey(size: .bits256)
+    let sha = "a1b2c3"
+    let plaintext = Data("a photo's bytes".utf8)
+
+    private func makeVolume() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("lumivault-encver-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url.appendingPathComponent("2026/07/28/Trip"), withIntermediateDirectories: true)
+        return url
+    }
+
+    private func seal(_ data: Data, nonce: Data) throws -> Data {
+        let box = try AES.GCM.seal(data, using: key, nonce: AES.GCM.Nonce(data: nonce), authenticating: Data(sha.utf8))
+        return Data(box.combined!.dropFirst(12))
+    }
+
+    private func snapshot(nonce: Data, volumes: [String], b2FileId: String? = nil) -> ImageSnapshot {
+        ImageSnapshot(sha256: sha, filename: "p.heic", par2Filename: "", b2FileId: b2FileId,
+                      storageLocations: volumes.map { StorageLocation(volumeID: $0, relativePath: "2026/07/28/Trip/p.heic") },
+                      albumPath: "2026/07/28/Trip", isEncrypted: true, sizeBytes: Int64(plaintext.count),
+                      encryptionNonce: nonce, encryptionKeyId: "k1")
+    }
+
+    @Test func encryptedCopiesOnVolumesAreVerifiedByDecrypting() async throws {
+        let nonce = Data(repeating: 7, count: 12)
+        let good = try makeVolume(), bad = try makeVolume(), worse = try makeVolume()
+        defer { for v in [good, bad, worse] { try? FileManager.default.removeItem(at: v) } }
+        let sealed = try seal(plaintext, nonce: nonce)
+        try sealed.write(to: good.appendingPathComponent("2026/07/28/Trip/p.heic"))
+        var damaged = sealed
+        damaged[3] ^= 0xFF
+        try damaged.write(to: bad.appendingPathComponent("2026/07/28/Trip/p.heic"))
+        try damaged.write(to: worse.appendingPathComponent("2026/07/28/Trip/p.heic"))
+        let volumes = [VolumeSnapshot(volumeID: "good", label: "G", mountURL: good),
+                       VolumeSnapshot(volumeID: "bad", label: "B", mountURL: bad),
+                       VolumeSnapshot(volumeID: "worse", label: "W", mountURL: worse)]
+        // Damaged copies listed ahead of the good one: a repair taking any copy
+        // as healthy would copy damage.
+        let photo = snapshot(nonce: nonce, volumes: ["bad", "worse", "good"])
+        let keyring = EncryptionKeyring(byId: ["k1": key], current: key)
+        let service = ReconciliationService()
+
+        let report = await service.reconcile(snapshots: [photo], volumes: volumes,
+                                             b2Credentials: nil, verifyHashes: true, scanOrphans: false,
+                                             keyring: keyring, progress: ReconciliationProgress())
+        let corrupted = report.discrepancies.compactMap { d -> String? in
+            if case .hashMismatch(let vid, _, _) = d.kind { return vid } else { return nil }
+        }
+        #expect(corrupted == ["bad", "worse"], "\(report.discrepancies.map(\.kind))")
+
+        // Repaired from the copy that decrypts.
+        let repairs = await service.repairCorruptedFiles(discrepancies: report.discrepancies,
+                                                         snapshots: [photo],
+                                                         volumes: volumes, keyring: keyring, progress: ReconciliationProgress())
+        #expect(repairs.count == 2)
+        #expect(try Data(contentsOf: bad.appendingPathComponent("2026/07/28/Trip/p.heic")) == sealed, "repaired with damage")
+        #expect(try Data(contentsOf: worse.appendingPathComponent("2026/07/28/Trip/p.heic")) == sealed)
+
+        // With the key locked: not verified, and not reported corrupted.
+        let locked = await service.reconcile(snapshots: [snapshot(nonce: nonce, volumes: ["good"])], volumes: volumes,
+                                             b2Credentials: nil, verifyHashes: true, scanOrphans: false,
+                                             progress: ReconciliationProgress())
+        #expect(locked.discrepancies.isEmpty, "\(locked.discrepancies.map(\.kind))")
+        #expect(locked.unverifiedEncrypted == 1)
+    }
+
+    /// The old field-by-field merge could pair one import's B2 id with another's
+    /// nonce: the id exists, so scans passed it, yet it never decrypted. The opt-in
+    /// B2 check finds it, and the heal re-uploads a volume copy that decrypts.
+    @Test func anEncryptedB2CopyThatDoesntDecryptIsFoundAndHealed() async throws {
+        let nonce = Data(repeating: 7, count: 12), otherNonce = Data(repeating: 9, count: 12)
+        let volume = try makeVolume()
+        defer { try? FileManager.default.removeItem(at: volume) }
+        let sealed = try seal(plaintext, nonce: nonce)
+        try sealed.write(to: volume.appendingPathComponent("2026/07/28/Trip/p.heic"))
+        let b2 = FakeB2Bucket()
+        let wrong = b2.put("2026/07/28/Trip/p.heic", data: try seal(plaintext, nonce: otherNonce))
+        let credentials = B2Credentials(applicationKeyId: "k", applicationKey: "s", bucketId: "b", bucketName: "n")
+        let keyring = EncryptionKeyring(byId: ["k1": key], current: key)
+        let service = ReconciliationService(b2Service: B2Service(session: b2.session))
+        let volumes = [VolumeSnapshot(volumeID: "v", label: "V", mountURL: volume)]
+        let photo = snapshot(nonce: nonce, volumes: ["v"], b2FileId: wrong)
+
+        let report = await service.reconcile(snapshots: [photo], volumes: volumes, b2Credentials: credentials,
+                                             scanOrphans: false, keyring: keyring, verifyEncryptedB2: true,
+                                             progress: ReconciliationProgress())
+        #expect(report.discrepancies.map(\.kind) == [.b2Undecryptable], "\(report.discrepancies.map(\.kind))")
+
+        let heals = await service.healReplicas(discrepancies: report.discrepancies, snapshots: [photo], volumes: volumes,
+                                               b2Credentials: credentials, keyring: keyring, progress: ReconciliationProgress())
+        let newId = try #require(heals.first?.outcome.b2FileIdToRecord)
+        #expect(newId != wrong)
+        #expect(b2.download(newId) == sealed)
+
+        // With only a damaged volume copy, the heal fails rather than upload it.
+        var damaged = sealed
+        damaged[3] ^= 0xFF
+        try damaged.write(to: volume.appendingPathComponent("2026/07/28/Trip/p.heic"))
+        let refused = await service.healReplicas(discrepancies: report.discrepancies, snapshots: [photo], volumes: volumes,
+                                                 b2Credentials: credentials, keyring: keyring, progress: ReconciliationProgress())
+        if case .failed = refused.first?.outcome {} else { Issue.record("uploaded a damaged copy: \(refused.map(\.outcome))") }
+        try sealed.write(to: volume.appendingPathComponent("2026/07/28/Trip/p.heic"))
+
+        // Healed, it decrypts: nothing to report.
+        let again = await service.reconcile(snapshots: [photo.with(b2FileId: newId)], volumes: volumes,
+                                            b2Credentials: credentials, scanOrphans: false, keyring: keyring,
+                                            verifyEncryptedB2: true, progress: ReconciliationProgress())
+        #expect(!again.discrepancies.contains { $0.kind == .b2Undecryptable })
+    }
+}

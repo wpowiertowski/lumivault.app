@@ -302,16 +302,29 @@ actor EncryptionService {
     nonisolated static func verifyGCMIntegrity(
         at url: URL, nonce: Data, sha256: String, key: SymmetricKey
     ) throws -> Bool {
-        let ciphertext = try Data(contentsOf: url)
+        try verifyGCMIntegrity(of: Data(contentsOf: url), nonce: nonce, sha256: sha256, key: key)
+    }
+
+    /// Whether `ciphertext` decrypts with `key` and `nonce` for the photo `sha256`
+    /// — the GCM tag proves it intact and sealed for this photo. False for bytes
+    /// too short to be a sealed photo, too.
+    nonisolated static func verifyGCMIntegrity(
+        of ciphertext: Data, nonce: Data, sha256: String, key: SymmetricKey
+    ) throws -> Bool {
+        guard ciphertext.count >= 16 else { return false }
         let associatedData = Data(sha256.utf8)
-        let combined = nonce + ciphertext
-        let sealedBox = try AES.GCM.SealedBox(combined: combined)
+        let sealedBox = try AES.GCM.SealedBox(combined: nonce + ciphertext)
         do {
             _ = try AES.GCM.open(sealedBox, using: key, authenticating: associatedData)
             return true
         } catch CryptoKitError.authenticationFailure {
             return false
         }
+    }
+
+    /// The unlocked keys, to hand to work off this actor (the integrity scan).
+    func keyring() -> EncryptionKeyring {
+        EncryptionKeyring(byId: keys, current: cachedKey)
     }
 
     // MARK: - Errors
@@ -335,5 +348,26 @@ actor EncryptionService {
                 "Decryption failed. The passphrase may be incorrect or the file may be corrupted."
             }
         }
+    }
+}
+
+/// A snapshot of the unlocked keys: the key a record names, or the current one
+/// for a record that names none.
+nonisolated struct EncryptionKeyring: Sendable {
+    let byId: [String: SymmetricKey]
+    let current: SymmetricKey?
+
+    static let empty = EncryptionKeyring(byId: [:], current: nil)
+
+    func key(for keyId: String?) -> SymmetricKey? {
+        keyId.map { byId[$0] } ?? current
+    }
+
+    /// Whether `data` is `snapshot`'s photo sealed with its key and nonce; nil
+    /// when that can't be told here (not encrypted, no nonce, key not unlocked).
+    func verifies(_ data: Data, for snapshot: ImageSnapshot) -> Bool? {
+        guard snapshot.isEncrypted, let nonce = snapshot.encryptionNonce,
+              let key = key(for: snapshot.encryptionKeyId) else { return nil }
+        return (try? EncryptionService.verifyGCMIntegrity(of: data, nonce: nonce, sha256: snapshot.sha256, key: key)) ?? false
     }
 }
