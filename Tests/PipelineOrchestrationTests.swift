@@ -1070,8 +1070,8 @@ final class FakeB2Bucket: @unchecked Sendable {
     /// Stored bytes by file id, for downloads (uploads and `put(_:data:)`).
     private var bytes: [String: Data] = [:]
     /// Every version not deleted, the superseded ones included (B2 keeps them;
-    /// the name listing shows only the newest).
-    private var versions: Set<String> = []
+    /// the name listing shows only the newest), in upload order.
+    private var versions: [(id: String, name: String, size: Int64)] = []
     private var nextId = 0
     private(set) var uploadedNames: [String] = []
     let key = UUID().uuidString
@@ -1106,7 +1106,7 @@ final class FakeB2Bucket: @unchecked Sendable {
             nextId += 1
             let file = File(id: "fake-\(nextId)", size: size)
             latest[name] = file
-            versions.insert(file.id)
+            versions.append((file.id, name, size))
             return file.id
         }
     }
@@ -1132,15 +1132,19 @@ final class FakeB2Bucket: @unchecked Sendable {
             let id = body["fileId"] as? String ?? ""
             let name = body["fileName"] as? String ?? ""
             let deleted: Bool = lock.withLock {
-                guard versions.contains(id) else { return false }
-                versions.remove(id)
-                if latest[name]?.id == id { latest[name] = nil }
+                // B2 rejects a name that isn't the version's; deleting the newest
+                // brings back the next-newest at that name.
+                guard let index = versions.firstIndex(where: { $0.id == id && $0.name == name }) else { return false }
+                versions.remove(at: index)
+                if latest[name]?.id == id {
+                    latest[name] = versions.last { $0.name == name }.map { File(id: $0.id, size: $0.size) }
+                }
                 return true
             }
             return deleted ? (200, ["fileId": id, "fileName": name]) : (400, ["code": "file_not_present"])
         case let p where p.hasSuffix("/b2_get_file_info"):
             let id = body["fileId"] as? String ?? ""
-            let exists = lock.withLock { versions.contains(id) }
+            let exists = lock.withLock { versions.contains { $0.id == id } }
             return exists ? (200, ["fileId": id]) : (404, ["code": "not_found"])
         case let p where p.hasSuffix("/up"):
             let name = request.value(forHTTPHeaderField: "X-Bz-File-Name")?.removingPercentEncoding ?? ""

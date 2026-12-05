@@ -128,7 +128,7 @@ struct IntegritySheet: View {
                         .font(Constants.Design.monoHeadline)
                         .foregroundStyle(.secondary)
                     Text(unverified > 0
-                         ? "\(unverified) encrypted photo(s) weren't verified: unlock the encryption key in Settings > Encryption and verify again."
+                         ? "\(unverified) encrypted photo(s) couldn't be verified (key locked, or a copy unreadable). Unlock the key in Settings > Encryption and verify again."
                          : "No corruption detected across\n\(report.scannedImages) images, \(report.scannedVolumes) volumes.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.tertiary)
@@ -170,6 +170,16 @@ struct IntegritySheet: View {
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            // With other results shown, the unverified count still has to be said.
+            if let report, report.unverifiedEncrypted > 0,
+               !(report.discrepancies.isEmpty && repairResults.isEmpty && healResults.isEmpty) {
+                Text("\(report.unverifiedEncrypted) encrypted photo(s) couldn't be verified (key locked, or a copy unreadable).")
+                    .font(Constants.Design.monoCaption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
             }
         }
     }

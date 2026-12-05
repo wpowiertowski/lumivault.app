@@ -5361,14 +5361,12 @@ struct EncryptedVerificationTests {
         #expect(newId != wrong)
         #expect(b2.download(newId) == sealed)
 
-        // The record on an older version at its path (another import uploaded over
-        // it): the name listing shows only the newest, but it's checked too.
-        let newest = b2.put("2026/07/28/Trip/p.heic", data: sealed)
+        // The record on an older version at its path (the heal uploaded over it):
+        // the name listing shows only the newest, but it's checked too.
         let older = await service.reconcile(snapshots: [photo], volumes: volumes, b2Credentials: credentials,
                                             scanOrphans: false, keyring: keyring, verifyEncryptedB2: true,
                                             progress: ReconciliationProgress())
         #expect(older.discrepancies.contains { $0.kind == .b2Undecryptable }, "\(older.discrepancies.map(\.kind))")
-        _ = newest
 
         // With only a damaged volume copy, the heal fails rather than upload it.
         var damaged = sealed
