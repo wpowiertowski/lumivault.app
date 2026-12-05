@@ -218,8 +218,10 @@ struct SettingsSyncServiceTests {
 
     /// Unlock on a Mac what `passphrase` opens among the keys it knows, as Settings does.
     private func unlock(_ passphrase: String, on defaults: UserDefaults, into service: EncryptionService) async -> Set<String> {
-        await service.unlock(passphrase: passphrase, among: EncryptionService.knownIdentities(defaults: defaults),
-                             ownKeyId: defaults.string(forKey: EncryptionService.keyIdDefaultsKey))
+        let result = await service.unlock(passphrase: passphrase, among: EncryptionService.knownIdentities(defaults: defaults),
+                                          ownKeyId: defaults.string(forKey: EncryptionService.keyIdDefaultsKey))
+        if let adopted = result.adoptedOwn { EncryptionService.adoptOwnIdentity(adopted, defaults: defaults) }
+        return result.unlocked
     }
 
     /// Set up on one Mac, a photo encrypted there opens on another once settings
@@ -292,6 +294,10 @@ struct SettingsSyncServiceTests {
 
         try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteB).sync(localVolumes: [])
         #expect(await unlock("new phrase", on: macB, into: encB) == [newId])
+        // Knowing only the new passphrase, Mac B encrypts with the new key: left
+        // decrypt-only (B's own is the old one), its imports ran unencrypted.
+        #expect(await encB.cachedKeyId == newId)
+        #expect(macB.string(forKey: EncryptionService.keyIdDefaultsKey) == newId)
         #expect(await unlock("old phrase", on: macB, into: encB) == [oldId])
         #expect(try await encB.decryptData(after.0, nonce: after.1, sha256: "sha-2", keyId: newId) == Data("after".utf8))
         #expect(try await encB.decryptData(before.0, nonce: before.1, sha256: "sha-1", keyId: oldId) == Data("before".utf8))

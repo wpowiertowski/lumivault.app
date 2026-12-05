@@ -101,9 +101,15 @@ actor EncryptionService {
 
     /// Unlock every key among `identities` that `passphrase` derives (this Mac's,
     /// earlier ones, other Macs'), making `ownKeyId` — this Mac's — the one new
-    /// files are encrypted with. Returns the ids unlocked.
+    /// files are encrypted with. With no key to encrypt with otherwise (this Mac's
+    /// isn't among them: the passphrase is another Mac's, or the one set after a
+    /// change elsewhere), one of those unlocked becomes this Mac's own — every
+    /// identity is published, so photos encrypted with it open on the other Macs
+    /// too. Left decrypt-only, imports here ran unencrypted.
     @discardableResult
-    func unlock(passphrase: String, among identities: [EncryptionIdentity], ownKeyId: String?) -> Set<String> {
+    func unlock(
+        passphrase: String, among identities: [EncryptionIdentity], ownKeyId: String?
+    ) -> (unlocked: Set<String>, adoptedOwn: EncryptionIdentity?) {
         let matches = keys(unlockedBy: passphrase, among: identities)
         for match in matches {
             if match.keyId == ownKeyId {
@@ -112,7 +118,20 @@ actor EncryptionService {
                 addKey(match.key, keyId: match.keyId)
             }
         }
-        return Set(matches.map(\.keyId))
+        var adopted: EncryptionIdentity?
+        if cachedKey == nil, let pick = matches.min(by: { $0.keyId < $1.keyId }),
+           let identity = identities.first(where: { $0.keyId == pick.keyId }) {
+            setKey(pick.key, keyId: pick.keyId)
+            adopted = identity
+        }
+        return (Set(matches.map(\.keyId)), adopted)
+    }
+
+    /// Make `identity` this Mac's own key (the one new files use).
+    nonisolated static func adoptOwnIdentity(_ identity: EncryptionIdentity, defaults: UserDefaults = .standard) {
+        guard let salt = Data(base64Encoded: identity.salt) else { return }
+        defaults.set(salt, forKey: saltDefaultsKey)
+        defaults.set(identity.keyId, forKey: keyIdDefaultsKey)
     }
 
     /// The keys `passphrase` unlocks among `identities`: each salt is derived

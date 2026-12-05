@@ -33,6 +33,8 @@ struct PhotoDetailView: View {
         do {
             _ = try await encryptionService.key(forKeyId: image.encryptionKeyId)
             return nil
+        } catch EncryptionService.EncryptionError.noKey where EncryptionService.storedKeyId() != nil {
+            return .keyLocked("The encryption key is locked. Unlock it in Settings > Encryption.")
         } catch {
             return .keyLocked(error.localizedDescription)
         }
