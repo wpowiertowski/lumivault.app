@@ -270,10 +270,11 @@ actor ReconciliationService {
                 }
             }
         }
-        var dead = deletedB2FileIds
+        var removedIds = Set<String>()
         for image in albums[removedAlbum]?.images ?? [] where bySHA[image.sha256] != nil {
-            if let id = image.b2FileId { dead.insert(id) }
+            if let id = image.b2FileId { removedIds.insert(id) }
         }
+        let dead = deletedB2FileIds.union(removedIds)   // candidates, confirmed below
         guard !dead.isEmpty else { return [] }
 
         var targets: [String: [(sha: String, filename: String, dead: String)]] = [:]
@@ -287,11 +288,21 @@ actor ReconciliationService {
                 targets[key, default: []].append((image.sha256, image.filename, id))
             }
         }
+        var listings: [String: [String: B2FileListing]] = [:]
+        var listedEvery = true
+        for album in targets.keys.sorted() {
+            if let files = await listAlbum(album) { listings[album] = files } else { listedEvery = false }
+        }
+        // A removed album's entry may have recorded another album's live file (one id
+        // per photo, before): dead only if no listing shows it. Counted dead anyway,
+        // that album was moved off its own file onto another album's.
+        let live = Set(listings.values.flatMap { $0.values.map(\.fileId) })
+        let confirmedDead = deletedB2FileIds.union(listedEvery ? removedIds.subtracting(live) : [])
         var updates: [B2FileIdUpdate] = []
         for album in targets.keys.sorted() {
-            guard let files = await listAlbum(album) else { continue }
-            for target in targets[album] ?? [] {
-                guard let file = files[target.filename], !dead.contains(file.fileId),
+            guard let files = listings[album] else { continue }
+            for target in targets[album] ?? [] where confirmedDead.contains(target.dead) {
+                guard let file = files[target.filename], !confirmedDead.contains(file.fileId),
                       file.contentLength == bySHA[target.sha]?.sizeBytes else { continue }
                 updates.append(B2FileIdUpdate(sha256: target.sha, albumPath: album, fileId: file.fileId,
                                               replacing: target.dead))

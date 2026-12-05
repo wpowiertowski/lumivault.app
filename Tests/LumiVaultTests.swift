@@ -1543,6 +1543,27 @@ struct ReconciliationDiffTests {
         #expect(applied?["Also"]?.images.first?.b2FileId == "Also-aa.heic")
     }
 
+    /// The removed album's entry recorded another album's live file (one id per
+    /// photo: every entry on the file at Beach's path). That id isn't dead — Beach's
+    /// listing shows it — so no album is moved off it, Beach's own entry included.
+    @Test func aLiveFileTheRemovedAlbumRecordedIsntRelinkedAway() async {
+        let image = CatalogImage(filename: "p.heic", sha256: "pp", sizeBytes: 10, par2Filename: "", b2FileId: "X")
+        let catalog = Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(days: ["28": CatalogDay(albums: [
+            "A": CatalogAlbum(addedAt: .now, images: [image]),
+            "B": CatalogAlbum(addedAt: .now, images: [image]),
+            "C": CatalogAlbum(addedAt: .now, images: [image]),
+        ])])])])
+        let listing = { (album: String, id: String) in
+            ["p.heic": B2FileListing(fileId: id, fileName: "2026/07/28/\(album)/p.heic", contentLength: 10)]
+        }
+        let albums = ["2026/07/28/B": listing("B", "X"), "2026/07/28/C": listing("C", "Z")]
+        let updates = await ReconciliationService.relinkUpdates(
+            after: ["Y"], survivors: [.init(sha256: "pp", isEncrypted: false, sizeBytes: 10)],
+            catalog: catalog, excludingAlbum: "2026/07/28/A"
+        ) { albums[$0] }
+        #expect(updates.isEmpty, "\(updates)")
+    }
+
     /// A heal's new id goes to the album whose path the heal used, replacing the dead one.
     @Test func healUpdatesNameTheHealedAlbumAndTheDeadId() {
         let snapshot = ImageSnapshot(sha256: "aa", filename: "a.heic", par2Filename: "", b2FileId: "dead",
