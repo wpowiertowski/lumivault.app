@@ -300,8 +300,8 @@ struct PipelineOrchestrationTests {
     }
 
     /// The same, with encryption off (or another key): the bytes can't be
-    /// reproduced, so nothing is copied into the second album's folder. The album
-    /// still lists the photo, whose existing copies are unchanged.
+    /// reproduced, so nothing is copied into the second album's folder, and the
+    /// photo isn't added to it. Its existing copies are unchanged.
     @Test func anEncryptedPhotoIsNotCopiedAsPlaintextWhenItCantBeReencrypted() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -322,9 +322,12 @@ struct PipelineOrchestrationTests {
         let beachCopy = h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(record.filename)")
         #expect(!FileManager.default.fileExists(atPath: beachCopy.path), "plaintext mirrored under an encrypted record")
         #expect(record.isEncrypted)
-        #expect(Set(record.albums.map(\.name)) == ["Trip", "Beach"])
+        // Not listed in Beach with no file there: deleting it from Trip would then
+        // delete its only copy.
+        #expect(record.albums.map(\.name) == ["Trip"])
         #expect(!record.storageLocations.contains { $0.relativePath.contains("/Beach/") })
         #expect(h.progress.errors.contains { $0.contains("archived encrypted") })
+        #expect(h.progress.errors.contains { $0.contains("wasn't added to Beach") })
     }
 
     /// Re-encrypted under its recorded nonce, an archived encrypted photo is the

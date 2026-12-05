@@ -561,12 +561,21 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     encryptedSizes[snap.sha256] = encSize
                 }
 
-                if let record = recordsBySHA[snap.sha256],
-                   item.nameTakenInAlbum, !record.albums.contains(where: { $0 === albumRecord }) {
+                // A duplicate that got no copy at this album's path joins the album
+                // only if it's already listed there. Listed without one, deleting it
+                // from the album that holds its files deleted its only copy (the
+                // record survives for this album, which had nothing). Counted as
+                // not imported, not as a duplicate skipped.
+                if let record = recordsBySHA[snap.sha256], !snap.isNew,
+                   !record.albums.contains(where: { $0 === albumRecord }),
+                   item.nameTakenInAlbum || (record.isEncrypted && item.encryptionNonce == nil) {
+                    progress.filesDeduplicated -= 1
                     progress.filesDropped += 1
-                    progress.errors.append(
-                        "\(snap.filename) wasn't added to \(settings.albumName): it's already archived in another "
-                        + "album under that name, and a different photo has the same name here."
+                    progress.errors.append(item.nameTakenInAlbum
+                        ? "\(snap.filename) wasn't added to \(settings.albumName): it's already archived in another "
+                            + "album under that name, and a different photo has the same name here."
+                        : "\(snap.filename) wasn't added to \(settings.albumName): it's archived encrypted, and this "
+                            + "import can't encrypt it with the same key. Unlock that key and import it again."
                     )
                 } else if let record = recordsBySHA[snap.sha256] {
                     // Membership is additive: importing an image that already
@@ -1482,7 +1491,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             // An archived encrypted photo whose bytes this import could not
             // reproduce (encryption off, or another key): its plaintext is not
             // mirrored under a record that says encrypted. Its existing copies stay
-            // where they are, and the album still lists it.
+            // where they are; the catalog stage leaves it out of the album.
             let sha = snap.sha256
             let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
             if recordIsEncrypted && item.encryptionNonce == nil {
