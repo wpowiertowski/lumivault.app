@@ -281,7 +281,11 @@ actor ReconciliationService {
 
                 let fileURL = volume.mountURL.appendingPathComponent(location.relativePath)
                 if snapshot.isEncrypted, FileManager.default.fileExists(atPath: fileURL.path) {
-                    if let data = try? Data(contentsOf: fileURL), let ok = keyring.verifies(data, for: snapshot) {
+                    // No key or nonce to check with (locked after every launch): not read
+                    // at all — a video is gigabytes, read for nothing.
+                    if keyring.key(for: snapshot.encryptionKeyId) == nil || snapshot.encryptionNonce == nil {
+                        unverified.insert(snapshot.sha256)
+                    } else if let data = try? Data(contentsOf: fileURL), let ok = keyring.verifies(data, for: snapshot) {
                         if !ok {
                             discrepancies.append(Discrepancy(
                                 sha256: snapshot.sha256,
