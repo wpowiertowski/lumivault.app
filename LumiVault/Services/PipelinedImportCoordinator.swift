@@ -269,6 +269,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // Determine active phases
         let needsConversion = settings.imageFormat != .original || settings.maxDimension != .original
         let encryptionKeyAvailable = await encryptionService.isKeyAvailable
+        // Asked to encrypt with the key locked: refused, not imported unencrypted
+        // (it did that silently, while the user believed the files encrypted).
+        if settings.encryptFiles && !encryptionKeyAvailable { throw EncryptionKeyLockedError() }
         let needsEncryption = settings.encryptFiles && encryptionKeyAvailable
         let needsPAR2 = settings.generatePAR2
         let needsUpload = settings.uploadToB2 && settings.b2Credentials != nil
@@ -1054,6 +1057,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         }
         registry.owners[key] = sha256
         return filename
+    }
+
+    struct EncryptionKeyLockedError: LocalizedError {
+        var errorDescription: String? {
+            "This import is set to encrypt, but the encryption key is locked. Unlock it in Settings > Encryption, "
+                + "or turn encryption off for this import."
+        }
     }
 
     nonisolated static func b2FileIds(inAlbum settings: ImportSettings, of catalog: Catalog) -> [String: String] {
