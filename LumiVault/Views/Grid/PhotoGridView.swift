@@ -111,13 +111,20 @@ struct PhotoGridView: View {
                         albumPath: "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
                     )
                     let mountedVolumes = Self.accessMountedVolumes(volumes)
-                    let result = await Task { await DeletionService().deleteImageFiles(
-                        images: [input],
-                        mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
-                        b2Credentials: B2Credentials.load(),
-                        progress: progress,
-                        entireAlbum: false
-                    ) }.value  // runs to completion once started
+                    // Its file at this album's path is another photo's when that one has its
+                    // name here (it was added without one, see `holdsAnotherPhoto`): kept.
+                    let result: DeletionService.DeletionResult
+                    if album.holdsAnotherPhoto(named: input.filename, besides: image) {
+                        result = DeletionService.DeletionResult()
+                    } else {
+                        result = await Task { await DeletionService().deleteImageFiles(
+                            images: [input],
+                            mountedVolumes: [StorageResolver.libraryMounted()] + mountedVolumes,
+                            b2Credentials: B2Credentials.load(),
+                            progress: progress,
+                            entireAlbum: false
+                        ) }.value  // runs to completion once started
+                    }
                     for (_, url) in mountedVolumes {
                         url.stopAccessingSecurityScopedResource()
                     }

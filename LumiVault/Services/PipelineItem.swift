@@ -27,6 +27,18 @@ struct PipelineItem: Sendable {
     var sha256: String?
     var sizeBytes: Int64 = 0
     var isDuplicate: Bool = false
+    /// A duplicate whose name a different photo already holds in the target album
+    /// (or that two of its photos share): it keeps its record's name, so it can't
+    /// take that slot. Not encrypted, copied or uploaded there — the file is the
+    /// other photo's — and not added to the album unless it's already listed
+    /// there: listed beside the other under one name, a resync or a re-import
+    /// could mistake the other photo's file for its own.
+    var nameTakenInAlbum: Bool = false
+    /// A copy of it is at the target album's path: on a volume (the copy stage
+    /// recorded a location) or in B2 (uploaded or adopted). An archived photo
+    /// without one isn't added to the album — listed there with nothing behind
+    /// it, deleting it from the album holding its files deleted its only copy.
+    var placedInAlbum: Bool = false
     var perceptualHash: Data?
     /// Probed during the hashing phase — videos only.
     var durationSeconds: Double?

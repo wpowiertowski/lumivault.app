@@ -138,12 +138,21 @@ final class PipelineHarness {
         try context.fetch(FetchDescriptor<ImageRecord>())
     }
 
-    func makeCoordinator() -> PipelinedImportCoordinator {
+    func makeCoordinator(b2: FakeB2Bucket? = nil) -> PipelinedImportCoordinator {
         PipelinedImportCoordinator(
             catalogService: catalogService,
             encryptionService: encryptionService,
-            catalogURL: catalogURL
+            catalogURL: catalogURL,
+            b2Service: B2Service(session: b2?.session)
         )
+    }
+
+    /// `settings`, uploading to the fake bucket.
+    func settings(albumName: String = "Trip", b2: FakeB2Bucket) -> ImportSettings {
+        var s = settings(albumName: albumName)
+        s.uploadToB2 = true
+        s.b2Credentials = B2Credentials(applicationKeyId: "k", applicationKey: "s", bucketId: "b", bucketName: "n")
+        return s
     }
 
     /// Fails loudly if anything landed outside the scratch directory — the guard
@@ -257,6 +266,203 @@ struct PipelineOrchestrationTests {
         let onDisk = h.albumDirectory.appendingPathComponent(records[0].filename)
         let stored = try Data(contentsOf: onDisk)
         #expect(stored.prefix(2) != Data([0xFF, 0xD8]), "stored file still starts with a JPEG SOI marker")
+    }
+
+    /// An archived encrypted photo imported into a second album. The encryption
+    /// stage used to skip it as a duplicate, so its plaintext was mirrored into the
+    /// new album's folder under a record that says encrypted — and B2 Sync could
+    /// upload it from there. Re-encrypted under its recorded nonce, the copy is
+    /// byte-for-byte the archived ciphertext.
+    @Test func anEncryptedPhotoImportedIntoASecondAlbumIsCopiedEncrypted() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let urls = try h.makeImages(count: 1)
+        let coordinator = h.makeCoordinator()
+        var trip = h.settings(albumName: "Trip")
+        trip.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+        let nonce = record.encryptionNonce
+
+        var beach = h.settings(albumName: "Beach")
+        beach.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: beach, modelContext: h.context, progress: h.progress)
+
+        let archived = try Data(contentsOf: h.albumDirectory.appendingPathComponent(record.filename))
+        let copied = try Data(contentsOf: h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(record.filename)"))
+        #expect(copied == archived, "the second album's copy is not the archived ciphertext")
+        #expect(copied.prefix(2) != Data([0xFF, 0xD8]), "plaintext JPEG copied under an encrypted record")
+        #expect(record.encryptionNonce == nonce, "the record's nonce changed")
+    }
+
+    /// The same, with encryption off (or another key): the bytes can't be
+    /// reproduced, so nothing is copied into the second album's folder, and the
+    /// photo isn't added to it. Its existing copies are unchanged.
+    @Test func anEncryptedPhotoIsNotCopiedAsPlaintextWhenItCantBeReencrypted() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let urls = try h.makeImages(count: 1)
+        let coordinator = h.makeCoordinator()
+        var trip = h.settings(albumName: "Trip")
+        trip.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: h.progress)
+
+        let beachCopy = h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(record.filename)")
+        #expect(!FileManager.default.fileExists(atPath: beachCopy.path), "plaintext mirrored under an encrypted record")
+        #expect(record.isEncrypted)
+        // Not listed in Beach with no file there: deleting it from Trip would then
+        // delete its only copy.
+        #expect(record.albums.map(\.name) == ["Trip"])
+        #expect(!record.storageLocations.contains { $0.relativePath.contains("/Beach/") })
+        #expect(h.progress.errors.contains { $0.contains("archived encrypted") })
+        #expect(h.progress.errors.contains { $0.contains("wasn't added to Beach") })
+    }
+
+    /// Re-encrypted under its recorded nonce, an archived encrypted photo is the
+    /// archived file byte for byte. Re-importing its album found that file at the
+    /// path under the recorded id — and uploaded every photo again anyway.
+    @Test func reimportingAnEncryptedAlbumUploadsNothingAgain() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let b2 = FakeB2Bucket()
+        let urls = try h.makeImages(count: 2)
+        var trip = h.settings(b2: b2)
+        trip.encryptFiles = true
+
+        try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        #expect(b2.uploads.count == 2)
+        let ids = Set(try h.records().compactMap(\.b2FileId))
+
+        try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        #expect(b2.uploads.count == 2, "re-importing uploaded \(b2.uploads.count - 2) photo(s) again")
+        #expect(Set(try h.records().compactMap(\.b2FileId)) == ids)
+    }
+
+    /// The same with the photos in two albums: each album has its own file, and the
+    /// record's one id is one of them — so the other album's re-import compared
+    /// against it, found a different id at its path and uploaded again.
+    @Test func reimportingEncryptedPhotosInTwoAlbumsUploadsNothingAgain() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let b2 = FakeB2Bucket()
+        let urls = try h.makeImages(count: 1)
+        var trip = h.settings(albumName: "Trip", b2: b2)
+        trip.encryptFiles = true
+        var beach = h.settings(albumName: "Beach", b2: b2)
+        beach.encryptFiles = true
+        for settings in [trip, beach, trip, beach] {
+            try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: settings,
+                                                            modelContext: h.context, progress: h.progress)
+        }
+        #expect(b2.uploads.count == 2, "re-imports uploaded \(b2.uploads.count - 2) more")
+    }
+
+    /// An album that already lists two different photos under one name (from
+    /// before duplicates claimed their names) — the file at that path is one of
+    /// theirs, which isn't known. Re-importing it copies neither over the other,
+    /// and a resync removing one leaves the file; removing both removes it.
+    @Test func twoPhotosAlreadySharingANameKeepTheFileAtThatPath() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let archived = try h.writeImage(named: "IMG_1.jpg", seed: 1)
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: [archived], settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: h.progress)
+        let otherDir = h.root.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        let different = otherDir.appendingPathComponent("IMG_1.jpg")
+        try FileManager.default.moveItem(at: try h.writeImage(named: "tmp.jpg", seed: 2), to: different)
+        try await coordinator.importFiles(urls: [different], settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: h.progress)
+        // The old state: the archived photo listed in Beach too, under the same name.
+        let records = try h.records()
+        let x = try #require(records.first { $0.albums.contains { $0.name == "Trip" } })
+        let y = try #require(records.first { $0 !== x })
+        let beach = try #require(y.albums.first)
+        x.albums.append(beach)
+        let beachFile = h.volumeURL.appendingPathComponent("2026/07/28/Beach/IMG_1.jpg")
+        let yBytes = try Data(contentsOf: beachFile)
+
+        for order in [[archived, different], [different, archived]] {
+            try await coordinator.importFiles(urls: order, settings: h.settings(albumName: "Beach"),
+                                              modelContext: h.context, progress: PhotosImportProgress())
+            #expect(try Data(contentsOf: beachFile) == yBytes, "a re-import copied over the other photo's file")
+        }
+
+        func resync(removing removed: [ImageRecord]) async throws {
+            try await coordinator.resyncAlbum(
+                albumRecord: beach,
+                delta: AlbumDelta(added: [], removed: removed, untrackable: [], albumMissing: false),
+                settings: h.settings(albumName: "Beach"), modelContext: h.context, progress: h.progress,
+                mountedVolumes: [(h.volumeID, h.volumeURL)]
+            )
+        }
+        try await resync(removing: [x])
+        #expect(FileManager.default.fileExists(atPath: beachFile.path), "removing one deleted the other's file")
+        try await resync(removing: [y])
+        #expect(!FileManager.default.fileExists(atPath: beachFile.path), "the last one's removal kept the file")
+    }
+
+    /// A duplicate keeps its record's name in every album. In an import where a
+    /// different photo has the same name, the two used to share one path on the
+    /// volumes and in B2, each overwriting the other. Claimed first, the duplicate
+    /// keeps the name and the other photo is renamed; claimed second, it isn't
+    /// added to the album: listed beside the other under one name, a resync or
+    /// re-import could take the other's file for its own.
+    @Test(arguments: [true, false])
+    func aDuplicateAndADifferentPhotoWithItsNameDontShareAPath(duplicateFirst: Bool) async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let archived = try h.writeImage(named: "IMG_1.jpg", seed: 1)
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: [archived], settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: h.progress)
+        let otherDir = h.root.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        let different = otherDir.appendingPathComponent("IMG_1.jpg")
+        try FileManager.default.moveItem(at: try h.writeImage(named: "tmp.jpg", seed: 2), to: different)
+
+        let progress = PhotosImportProgress()
+        try await coordinator.importFiles(urls: duplicateFirst ? [archived, different] : [different, archived],
+                                          settings: h.settings(albumName: "Beach"), modelContext: h.context, progress: progress)
+
+        let beach = h.volumeURL.appendingPathComponent("2026/07/28/Beach")
+        let names = try FileManager.default.contentsOfDirectory(atPath: beach.path).sorted()
+        let records = try h.records()
+        let archivedRecord = try #require(records.first { $0.filename == "IMG_1.jpg" && $0.albums.contains { $0.name == "Trip" } })
+        let newRecord = try #require(records.first { $0 !== archivedRecord })
+        if duplicateFirst {
+            #expect(newRecord.filename != "IMG_1.jpg", "the new photo took the duplicate's name")
+            #expect(Set(names) == ["IMG_1.jpg", newRecord.filename])
+            #expect(try Data(contentsOf: beach.appendingPathComponent("IMG_1.jpg")) == Data(contentsOf: archived))
+            #expect(Set(archivedRecord.albums.map(\.name)) == ["Trip", "Beach"])
+        } else {
+            #expect(names == ["IMG_1.jpg"])
+            #expect(try Data(contentsOf: beach.appendingPathComponent("IMG_1.jpg")) == Data(contentsOf: different),
+                    "the duplicate overwrote the other photo's file")
+            #expect(archivedRecord.albums.map(\.name) == ["Trip"], "listed twice under one name in Beach")
+            #expect(progress.errors.contains { $0.contains("wasn't added to Beach") })
+        }
     }
 
     @Test func conversionStageRenamesToTheConvertedExtensionEverywhere() async throws {
@@ -522,6 +728,49 @@ struct PipelineOrchestrationTests {
         #expect(h.progress.filesDropped == 0)
     }
 
+    /// An archived photo imported into another album, whose copy there failed
+    /// everywhere (B2 off): it isn't added to that album. Listed there with nothing
+    /// behind it, deleting it from its first album deleted its only copy.
+    @Test func anArchivedPhotoWithNoCopyInTheNewAlbumIsntAddedToIt() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 1)
+        try await h.makeCoordinator().importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
+                                                  modelContext: h.context, progress: h.progress)
+        let day = h.volumeURL.appendingPathComponent("2026/07/28")
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: day.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: day.path) }
+
+        let progress = PhotosImportProgress()
+        try await h.makeCoordinator().importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
+                                                  modelContext: h.context, progress: progress)
+
+        let record = try #require(try h.records().first)
+        #expect(record.albums.map(\.name) == ["Trip"], "listed in Beach with no copy there")
+        #expect(progress.errors.contains { $0.contains("wasn't added to Beach") })
+        #expect(progress.filesDropped == 1 && progress.filesDeduplicated == 0)
+    }
+
+    /// Every input counted once: a duplicate already in the album as skipped, one
+    /// added to a new album as added — counted twice before (re-importing N photos
+    /// showed 2N skipped; one added to a second album, as both).
+    @Test func duplicatesAreCountedOnce() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 2)
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: PhotosImportProgress())
+        let again = PhotosImportProgress()
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: again)
+        #expect(again.filesDeduplicated == 2 && again.filesCataloged == 0)
+        let elsewhere = PhotosImportProgress()
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: elsewhere)
+        #expect(elsewhere.filesDeduplicated == 0 && elsewhere.filesCataloged == 2)
+    }
+
     @Test func anUnreadableSourceFileIsSkippedWithoutStoppingItsSiblings() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -661,4 +910,114 @@ struct PipelineOrchestrationTests {
         #expect(h.progress.filesCataloged == (try h.records().count))
         #expect(h.progress.fraction >= 0 && h.progress.fraction <= 1)
     }
+}
+
+
+// MARK: - Fake B2 bucket
+
+/// An in-memory B2 bucket behind a URLProtocol: authorize, upload URLs, uploads
+/// (each a new version under a new id), name listings and file info. Each
+/// bucket has its own session, routed by a header, so tests can run in parallel.
+final class FakeB2Bucket: @unchecked Sendable {
+    struct File: Equatable { let id: String; let size: Int64 }
+    private let lock = NSLock()
+    private var latest: [String: File] = [:]
+    private var nextId = 0
+    private(set) var uploadedNames: [String] = []
+    let key = UUID().uuidString
+
+    init() { FakeB2Protocol.register(self) }
+
+    var session: URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FakeB2Protocol.self]
+        config.httpAdditionalHeaders = ["X-Fake-Bucket": key]
+        return URLSession(configuration: config)
+    }
+
+    func file(at name: String) -> File? { lock.withLock { latest[name] } }
+    var uploads: [String] { lock.withLock { uploadedNames } }
+
+    /// Put a file there directly, as another Mac's upload would.
+    @discardableResult
+    func put(_ name: String, size: Int64) -> String {
+        lock.withLock {
+            nextId += 1
+            let file = File(id: "fake-\(nextId)", size: size)
+            latest[name] = file
+            return file.id
+        }
+    }
+
+    func handle(_ request: URLRequest) -> (Int, [String: Any]) {
+        let path = request.url?.path ?? ""
+        let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        switch path {
+        case let p where p.hasSuffix("/b2_authorize_account"):
+            return (200, ["authorizationToken": "t", "apiUrl": "https://api.fake", "downloadUrl": "https://f.fake",
+                          "recommendedPartSize": 100_000_000])
+        case let p where p.hasSuffix("/b2_get_upload_url"):
+            return (200, ["uploadUrl": "https://upload.fake/up", "authorizationToken": "u"])
+        case let p where p.hasSuffix("/b2_list_file_names"):
+            let prefix = body["prefix"] as? String ?? ""
+            let maxCount = body["maxFileCount"] as? Int ?? 10_000
+            let files = lock.withLock {
+                latest.filter { $0.key.hasPrefix(prefix) }.sorted { $0.key < $1.key }.prefix(maxCount)
+                    .map { ["fileId": $0.value.id, "fileName": $0.key, "contentLength": $0.value.size] as [String: Any] }
+            }
+            return (200, ["files": files, "nextFileName": NSNull()])
+        case let p where p.hasSuffix("/b2_get_file_info"):
+            let id = body["fileId"] as? String ?? ""
+            let exists = lock.withLock { latest.values.contains { $0.id == id } }
+            return exists ? (200, ["fileId": id]) : (404, ["code": "not_found"])
+        case let p where p.hasSuffix("/up"):
+            let name = request.value(forHTTPHeaderField: "X-Bz-File-Name")?.removingPercentEncoding ?? ""
+            let size = Int64(request.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
+            let id = put(name, size: size)
+            lock.withLock { uploadedNames.append(name) }
+            return (200, ["fileId": id, "fileName": name, "contentSha1": "none"])
+        default:
+            return (400, ["code": "bad_request"])
+        }
+    }
+}
+
+final class FakeB2Protocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var buckets: [String: FakeB2Bucket] = [:]
+
+    static func register(_ bucket: FakeB2Bucket) { lock.withLock { buckets[bucket.key] = bucket } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let key = request.value(forHTTPHeaderField: "X-Fake-Bucket") ?? ""
+        guard let bucket = Self.lock.withLock({ Self.buckets[key] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        var withBody = request
+        if withBody.httpBody == nil, let stream = request.httpBodyStream {
+            stream.open()
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buffer, maxLength: buffer.count)
+                if n <= 0 { break }
+                data.append(buffer, count: n)
+            }
+            stream.close()
+            withBody.httpBody = data
+        }
+        let (status, json) = bucket.handle(withBody)
+        let data = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
