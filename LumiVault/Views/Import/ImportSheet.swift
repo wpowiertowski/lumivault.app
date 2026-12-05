@@ -262,21 +262,38 @@ struct ImportSheet: View {
         nonisolated(unsafe) let ctx = modelContext
         let urls = selectedURLs
         importTask = Task { @MainActor in
-            try? await catalogService.load(from: Constants.Paths.resolvedCatalogURL)
+            // Saves, through the coordinator, to the catalog file it loads it from (and
+            // never recreates one that went missing mid-import).
             let coordinator = PipelinedImportCoordinator(
                 catalogService: catalogService,
-                encryptionService: encryptionService
+                encryptionService: encryptionService,
+                catalogURL: syncCoordinator.catalogURL,
+                saveCatalog: { [syncCoordinator] in try await syncCoordinator.saveCatalog(from: $0) }
             )
 
             do {
-                try await coordinator.importFiles(
-                    urls: urls,
-                    settings: importSettings,
-                    modelContext: ctx,
-                    progress: progress
-                )
-                await syncCoordinator.pushAfterLocalChange()
+                // One catalog session: waits for launch and for any sync, restore
+                // or other import, loads catalog.json (refusing to start from an
+                // empty catalog when one exists), and holds off the others until
+                // this import has saved.
+                try await syncCoordinator.performCatalogImport(into: catalogService, onWait: {
+                    progress.waitingForCatalog = true
+                }) {
+                    progress.waitingForCatalog = false
+                    try await coordinator.importFiles(
+                        urls: urls,
+                        settings: importSettings,
+                        modelContext: ctx,
+                        progress: progress
+                    )
+                }
+                // After the session: the push takes it itself. In its own task, so
+                // a Cancel pressed while it waits does not drop the distribution of
+                // what was already imported.
+                await Task { await syncCoordinator.pushAfterLocalChange() }.value
             } catch is CancellationError {
+                // Thrown only when nothing was archived (a cancel after some files
+                // returns normally and pushes above), so there is nothing to push.
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")
             } catch {
@@ -284,6 +301,9 @@ struct ImportSheet: View {
                 progress.errors.append("Import failed: \(error.localizedDescription)")
             }
 
+            // Also when the wait ended without running the import (cancelled or
+            // refused), so the label does not keep saying it is waiting.
+            progress.waitingForCatalog = false
             isProcessing = false
             didComplete = true
         }

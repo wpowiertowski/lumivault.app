@@ -269,23 +269,49 @@ struct AlbumResyncSheet: View {
         let capturedCreds = b2Credentials
 
         resyncTask = Task { @MainActor in
-            try? await catalogService.load(from: Constants.Paths.resolvedCatalogURL)
-
+            // Saves, through the coordinator, to the catalog file it loads it from (and
+            // never recreates one that went missing mid-import).
             let coordinator = PipelinedImportCoordinator(
                 catalogService: catalogService,
-                encryptionService: encryptionService
+                encryptionService: encryptionService,
+                catalogURL: syncCoordinator.catalogURL,
+                saveCatalog: { [syncCoordinator] in try await syncCoordinator.saveCatalog(from: $0) }
             )
 
+            // Set once the resync itself starts; refused or cancelled before
+            // then, it changed nothing and there is nothing to push.
+            var resyncStarted = false
             do {
-                try await coordinator.resyncAlbum(
-                    albumRecord: resolvedAlbum,
-                    delta: appliedDelta,
-                    settings: settings,
-                    modelContext: ctx,
-                    progress: progress,
-                    mountedVolumes: capturedMounted,
-                    b2Credentials: capturedCreds
-                )
+                // One catalog session: waits for launch and for any sync, restore
+                // or import, loads catalog.json (refusing to start from an empty
+                // catalog when one exists), and holds off the others until this
+                // resync has saved.
+                try await syncCoordinator.performCatalogImport(into: catalogService, onWait: {
+                    progress.waitingForCatalog = true
+                }) {
+                    progress.waitingForCatalog = false
+                    // Re-check what was captured before the wait: a sync that ran
+                    // ahead of this resync may have removed the album (a peer's
+                    // deletion) or some of the photos it would remove, and reading
+                    // a deleted model traps.
+                    guard resolvedAlbum.isLive else { throw AlbumRemovedError() }
+                    let liveDelta = AlbumDelta(
+                        added: appliedDelta.added,
+                        removed: appliedDelta.removed.filter(\.isLive),
+                        untrackable: appliedDelta.untrackable.filter(\.isLive),
+                        albumMissing: appliedDelta.albumMissing
+                    )
+                    resyncStarted = true
+                    try await coordinator.resyncAlbum(
+                        albumRecord: resolvedAlbum,
+                        delta: liveDelta,
+                        settings: settings,
+                        modelContext: ctx,
+                        progress: progress,
+                        mountedVolumes: capturedMounted,
+                        b2Credentials: capturedCreds
+                    )
+                }
             } catch is CancellationError {
                 progress.errors.append("Sync cancelled")
                 progress.phase = .failed
@@ -293,6 +319,8 @@ struct AlbumResyncSheet: View {
                 progress.errors.append("Sync failed: \(error.localizedDescription)")
                 progress.phase = .failed
             }
+
+            progress.waitingForCatalog = false
 
             for (_, url) in capturedMounted {
                 url.stopAccessingSecurityScopedResource()
@@ -303,10 +331,20 @@ struct AlbumResyncSheet: View {
             // in-memory catalog is a *separate* instance and is now stale (still
             // holds the removed images), so pushing without reloading would
             // re-upload them to iCloud/volumes/B2 and resurrect the deletions.
-            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: true)
+            //
+            // In its own task: a cancelled resync's task is cancelled too, and the
+            // push would give up waiting for the session — leaving iCloud, volumes
+            // and B2 listing files the resync already removed.
+            if resyncStarted {
+                await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: true) }.value
+            }
             photosMonitor.resume()
-            photosMonitor.clearDelta(for: resolvedAlbum)
-            await photosMonitor.recheck(album: resolvedAlbum)
+            // The album may be gone (a peer's deletion applied while this waited —
+            // AlbumRemovedError); its delta and recheck then read a deleted model.
+            if resolvedAlbum.isLive {
+                photosMonitor.clearDelta(for: resolvedAlbum)
+                await photosMonitor.recheck(album: resolvedAlbum)
+            }
 
             isResyncing = false
             didComplete = true
@@ -384,5 +422,13 @@ private struct ImageRecordThumbnail: View {
         .task {
             thumbnail = await thumbnailService.thumbnail(for: sha256, size: .list)
         }
+    }
+}
+
+/// The album went away (another Mac deleted it, and a sync applied that) while
+/// its resync waited for the catalog. Nothing was changed.
+private struct AlbumRemovedError: LocalizedError {
+    var errorDescription: String? {
+        "The album was removed while this sync waited for other catalog work, so nothing was changed."
     }
 }

@@ -9,10 +9,11 @@ actor CatalogService {
 
     // MARK: - Load / Save
 
+    /// Decodes on this actor's executor. `Catalog` is nonisolated, so there is no
+    /// reason to hop to the main actor — doing so blocked the UI for the whole
+    /// decode of a multi-MB catalog on launch, after every sync and on each import.
     func load(from url: URL) async throws {
-        catalog = try await MainActor.run {
-            try Catalog.load(from: url)
-        }
+        catalog = try Catalog.load(from: url)
     }
 
     /// Persist the catalog plus its .sha256/.par2 sidecars. Runs on this
@@ -23,6 +24,14 @@ actor CatalogService {
     /// push ping-pong that hung the UI on every iCloud round-trip.
     func save(to url: URL) async throws {
         try catalog.save(to: url)
+    }
+
+    /// Persist `newCatalog` and make it the in-memory catalog, as one step on this
+    /// actor — so the write is ordered with every other save through this service.
+    /// The in-memory catalog changes only if the save succeeds.
+    func replace(with newCatalog: Catalog, savingTo url: URL) throws {
+        try newCatalog.save(to: url)
+        catalog = newCatalog
     }
 
     func currentCatalog() -> Catalog {
@@ -117,14 +126,23 @@ actor CatalogService {
     /// appears in the catalog tree. Used after the heal pass re-uploads a file that
     /// went missing from B2 and B2 assigns it a fresh fileId.
     func updateImageB2FileId(sha256: String, b2FileId: String) {
+        updateImageB2FileIds([sha256: b2FileId])
+    }
+
+    /// `updateImageB2FileId` for many images in one pass over the catalog, saved once —
+    /// a heal can re-upload many files, and a pass per image is quadratic.
+    func updateImageB2FileIds(_ fileIds: [String: String]) {
+        guard !fileIds.isEmpty else { return }
         var didChange = false
         for (year, var yearEntry) in catalog.years {
             for (month, var monthEntry) in yearEntry.months {
                 for (day, var dayEntry) in monthEntry.days {
                     for (albumName, var album) in dayEntry.albums {
                         var albumChanged = false
-                        for index in album.images.indices where album.images[index].sha256 == sha256 {
-                            album.images[index].b2FileId = b2FileId
+                        for index in album.images.indices {
+                            guard let fileId = fileIds[album.images[index].sha256],
+                                  album.images[index].b2FileId != fileId else { continue }
+                            album.images[index].b2FileId = fileId
                             albumChanged = true
                         }
                         if albumChanged {

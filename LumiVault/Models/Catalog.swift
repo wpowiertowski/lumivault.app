@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 // MARK: - catalog.json Codable Structs
 
@@ -300,14 +301,39 @@ nonisolated extension Catalog {
         let data = try encoder.encode(self)
         try data.write(to: url, options: .atomic)
 
-        // Write SHA-256 checksum sidecar
-        let checksum = Catalog.sha256Hex(of: data)
-        let checksumURL = Catalog.checksumURL(for: url)
-        try checksum.write(to: checksumURL, atomically: true, encoding: .utf8)
+        // The catalog is saved from here on; a sidecar failure must not report it
+        // as unsaved (callers then kept records for an edit that was on disk). The
+        // old sidecars describe the previous catalog, though: left in place, the
+        // next launch's integrity check would call this one corrupt, and PAR2
+        // could "repair" it back into the previous one. So they go, and the
+        // catalog loads as "no checksum yet" until the next save writes them.
+        do {
+            // Write SHA-256 checksum sidecar
+            let checksum = Catalog.sha256Hex(of: data)
+            let checksumURL = Catalog.checksumURL(for: url)
+            try checksum.write(to: checksumURL, atomically: true, encoding: .utf8)
 
-        // Generate PAR2 error correction data
-        let redundancy = RedundancyService()
-        _ = try redundancy.generatePAR2(for: url, outputDirectory: dir)
+            // Generate PAR2 error correction data
+            let redundancy = RedundancyService()
+            _ = try redundancy.generatePAR2(for: url, outputDirectory: dir)
+        } catch {
+            Logger(subsystem: "app.lumivault", category: "catalog").error(
+                "catalog.json saved, but its sidecars could not be written: \(error.localizedDescription, privacy: .public). Removed the stale ones; it loads as \"no checksum yet\" until the next save."
+            )
+            Catalog.removeSidecars(of: url)
+        }
+    }
+
+    /// Remove `url`'s checksum and PAR2 sidecars, best effort.
+    static func removeSidecars(of url: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: checksumURL(for: url))
+        let dir = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + "."
+        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+        where name.hasPrefix(prefix) && name.hasSuffix(".par2") {
+            try? fm.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 
     // MARK: - Integrity

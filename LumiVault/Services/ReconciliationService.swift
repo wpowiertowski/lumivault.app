@@ -426,6 +426,15 @@ actor ReconciliationService {
 
     // MARK: - Heal (restore missing replicas across storage targets)
 
+    /// Discrepancies `healReplicas` acts on: a replica that should exist and does
+    /// not. Callers check for any before taking the catalog session for a heal.
+    nonisolated static func isHealable(_ discrepancy: Discrepancy) -> Bool {
+        switch discrepancy.kind {
+        case .danglingLocation, .danglingB2FileId: return true
+        default: return false
+        }
+    }
+
     /// Restore files that are present in one storage target but missing from
     /// another, fanning each recovered file back out so every target that should
     /// hold it does. Handles `.danglingLocation` (missing from a volume) and
@@ -439,12 +448,7 @@ actor ReconciliationService {
         b2Credentials: B2Credentials?,
         progress: ReconciliationProgress
     ) async -> [HealResult] {
-        let healable = discrepancies.filter {
-            switch $0.kind {
-            case .danglingLocation, .danglingB2FileId: return true
-            default: return false
-            }
-        }
+        let healable = discrepancies.filter(Self.isHealable)
         guard !healable.isEmpty else { return [] }
 
         await MainActor.run {
