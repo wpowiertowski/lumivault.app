@@ -13,6 +13,7 @@ struct EncryptionSettingsView: View {
     /// Unlocked for viewing, though this Mac encrypts with another (locked) key:
     /// offered as the key for new photos, never switched to silently.
     @State private var switchableKeyId: String?
+    @State private var anyKeyUnlocked = false
     @State private var isWorking = false
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
     @State private var passphrase = ""
@@ -100,8 +101,9 @@ struct EncryptionSettingsView: View {
                             Button("Unlock") { unlockKey(otherKeys: false) }
                                 .disabled(passphrase.isEmpty || isWorking)
                                 .accessibilityIdentifier("encryption.unlock")
+                            // Also locks keys opened for viewing while this Mac's own stays locked.
                             Button("Lock") { lockKey() }
-                                .disabled(!isKeyLoaded)
+                                .disabled(!anyKeyUnlocked)
                         }
                     } else {
                         Button("Lock Key") { lockKey() }
@@ -252,6 +254,7 @@ struct EncryptionSettingsView: View {
     }
 
     private func lockKey() {
+        switchableKeyId = nil
         Task {
             await encryptionService.clearKey()
             successMessage = nil
@@ -265,7 +268,10 @@ struct EncryptionSettingsView: View {
         let known = Set(EncryptionService.knownIdentities().map(\.keyId))
         Task {
             isKeyLoaded = await encryptionService.isKeyAvailable
-            lockedKeyIds = used.subtracting(await encryptionService.unlockedKeyIds).sorted()
+            let unlockedIds = await encryptionService.unlockedKeyIds
+            anyKeyUnlocked = !unlockedIds.isEmpty
+            if let candidate = switchableKeyId, !unlockedIds.contains(candidate) { switchableKeyId = nil }
+            lockedKeyIds = used.subtracting(unlockedIds).sorted()
             unknownKeyIds = lockedKeyIds.filter { !known.contains($0) }
         }
     }

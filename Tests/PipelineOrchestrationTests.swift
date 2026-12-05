@@ -570,6 +570,21 @@ struct PipelineOrchestrationTests {
         }
     }
 
+    /// An import set to encrypt while the key is locked (after every launch, until
+    /// unlocked) is refused — it stored the files unencrypted, silently.
+    @Test func anEncryptedImportWithTheKeyLockedIsRefused() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        var settings = h.settings()
+        settings.encryptFiles = true
+        await #expect(throws: PipelinedImportCoordinator.EncryptionKeyLockedError.self) {
+            try await h.makeCoordinator().importFiles(urls: try h.makeImages(count: 1), settings: settings,
+                                                      modelContext: h.context, progress: h.progress)
+        }
+        #expect(try h.records().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: h.albumDirectory.path))
+    }
+
     @Test func conversionStageRenamesToTheConvertedExtensionEverywhere() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
