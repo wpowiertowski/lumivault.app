@@ -259,6 +259,65 @@ struct PipelineOrchestrationTests {
         #expect(stored.prefix(2) != Data([0xFF, 0xD8]), "stored file still starts with a JPEG SOI marker")
     }
 
+    /// An archived encrypted photo imported into a second album. The encryption
+    /// stage used to skip it as a duplicate, so its plaintext was mirrored into the
+    /// new album's folder under a record that says encrypted — and B2 Sync could
+    /// upload it from there. Re-encrypted under its recorded nonce, the copy is
+    /// byte-for-byte the archived ciphertext.
+    @Test func anEncryptedPhotoImportedIntoASecondAlbumIsCopiedEncrypted() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let urls = try h.makeImages(count: 1)
+        let coordinator = h.makeCoordinator()
+        var trip = h.settings(albumName: "Trip")
+        trip.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+        let nonce = record.encryptionNonce
+
+        var beach = h.settings(albumName: "Beach")
+        beach.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: beach, modelContext: h.context, progress: h.progress)
+
+        let archived = try Data(contentsOf: h.albumDirectory.appendingPathComponent(record.filename))
+        let copied = try Data(contentsOf: h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(record.filename)"))
+        #expect(copied == archived, "the second album's copy is not the archived ciphertext")
+        #expect(copied.prefix(2) != Data([0xFF, 0xD8]), "plaintext JPEG copied under an encrypted record")
+        #expect(record.encryptionNonce == nonce, "the record's nonce changed")
+    }
+
+    /// The same, with encryption off (or another key): the bytes can't be
+    /// reproduced, so nothing is copied into the second album's folder. The album
+    /// still lists the photo, whose existing copies are unchanged.
+    @Test func anEncryptedPhotoIsNotCopiedAsPlaintextWhenItCantBeReencrypted() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let urls = try h.makeImages(count: 1)
+        let coordinator = h.makeCoordinator()
+        var trip = h.settings(albumName: "Trip")
+        trip.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: h.progress)
+
+        let beachCopy = h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(record.filename)")
+        #expect(!FileManager.default.fileExists(atPath: beachCopy.path), "plaintext mirrored under an encrypted record")
+        #expect(record.isEncrypted)
+        #expect(Set(record.albums.map(\.name)) == ["Trip", "Beach"])
+        #expect(!record.storageLocations.contains { $0.relativePath.contains("/Beach/") })
+        #expect(h.progress.errors.contains { $0.contains("archived encrypted") })
+    }
+
     @Test func conversionStageRenamesToTheConvertedExtensionEverywhere() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }

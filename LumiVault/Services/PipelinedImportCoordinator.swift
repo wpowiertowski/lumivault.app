@@ -1191,9 +1191,29 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             if Task.isCancelled { break }
 
             var mutableItem = item
-            guard let snap = item.snapshot, item.error == nil, snap.isNew else {
+            guard let snap = item.snapshot, item.error == nil else {
                 await outputCh.send(mutableItem)
                 continue
+            }
+            // An archived photo coming through again (into another album, say) is
+            // encrypted only if its record is, under its own key and nonce: that
+            // reproduces its stored bytes exactly, so this album's copies match the
+            // record. Skipped here, its plaintext reached the volumes — under a
+            // record that says encrypted — and B2 Sync could upload it from there.
+            // With another key (or none recorded) its bytes can't be reproduced;
+            // the copy and upload stages then leave it out.
+            var recordedNonce: Data?
+            if !snap.isNew {
+                let sha = snap.sha256
+                let recorded = await MainActor.run {
+                    recordsBySHA[sha].map { ($0.isEncrypted, $0.encryptionNonce, $0.encryptionKeyId) }
+                }
+                guard let (isEncrypted, nonce, keyId) = recorded, isEncrypted, let nonce,
+                      let keyId, keyId == encKeyId else {
+                    await outputCh.send(mutableItem)
+                    continue
+                }
+                recordedNonce = nonce
             }
 
             // CryptoKit AES-GCM is one-shot in-memory (~2x file size held at once).
@@ -1219,7 +1239,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             await memoryBudget.acquire(encWeight)
             do {
                 let (nonce, encSize) = try EncryptionService.encryptFileWithKey(
-                    at: item.activeFileURL, to: encryptedURL, sha256: snap.sha256, key: encKey
+                    at: item.activeFileURL, to: encryptedURL, sha256: snap.sha256, key: encKey,
+                    nonce: recordedNonce
                 )
                 mutableItem.encryptedURL = encryptedURL
                 mutableItem.encryptionNonce = nonce
@@ -1227,8 +1248,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
                 let sha = snap.sha256
                 let fname = snap.filename
+                let isNew = snap.isNew
                 await MainActor.run {
-                    if let record = recordsBySHA[sha] {
+                    if isNew, let record = recordsBySHA[sha] {
                         record.isEncrypted = true
                         record.encryptionNonce = nonce
                         record.encryptionKeyId = encKeyId
@@ -1381,6 +1403,20 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 continue
             }
 
+            // An archived encrypted photo whose bytes this import could not
+            // reproduce (encryption off, or another key): its plaintext is not
+            // mirrored under a record that says encrypted. Its existing copies stay
+            // where they are, and the album still lists it.
+            let sha = snap.sha256
+            let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
+            if recordIsEncrypted && item.encryptionNonce == nil {
+                let message = "\(snap.filename) is archived encrypted, and this import can't encrypt it with "
+                    + "the same key, so it wasn't copied into this album's folder. Its other copies are unchanged."
+                await MainActor.run { progress.errors.append(message) }
+                await outputCh.send(mutableItem)
+                continue
+            }
+
             let sourceFile = item.activeFileURL
             var newLocations: [StorageLocation] = []
             var copyErrors: [String] = []
@@ -1434,7 +1470,6 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 mutableItem.copyError = copyErrors.joined(separator: "; ")
             }
 
-            let sha = snap.sha256
             let locsToAppend = newLocations
             let errsToAppend = copyErrors
             await MainActor.run {
@@ -1513,11 +1548,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 // An encrypted one there may be another import's bytes under another
                 // nonce, and an unencrypted photo must not take another Mac's
                 // ciphertext (16 bytes longer) as its own. Otherwise upload.
-                // An archived encrypted photo coming through again (a duplicate skips
-                // the encryption stage) has only its plaintext here: nothing of it is
-                // uploaded or adopted, since its record says it is encrypted under its
-                // nonce. (The copy stage still mirrors that plaintext to this album's
-                // path on the volumes — pre-existing, and a known limitation.)
+                // An archived encrypted photo coming through again is re-encrypted
+                // under its own nonce when this import has its key; without that,
+                // only its plaintext is here, and nothing of it is uploaded or
+                // adopted (nor copied, by the copy stage).
                 let sha = snap.sha256
                 let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
                 let hasFreshCiphertext = item.encryptionNonce != nil
