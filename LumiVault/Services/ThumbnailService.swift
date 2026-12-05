@@ -109,10 +109,11 @@ actor ThumbnailService {
         fromEncryptedFileAt fileURL: URL,
         nonce: Data,
         sha256: String,
+        keyId: String?,
         encryption: EncryptionService
     ) async throws {
         let ciphertext = try Data(contentsOf: fileURL)
-        let plaintext = try await encryption.decryptData(ciphertext, nonce: nonce, sha256: sha256)
+        let plaintext = try await encryption.decryptData(ciphertext, nonce: nonce, sha256: sha256, keyId: keyId)
         try generateThumbnail(from: plaintext, sha256: sha256)
     }
 
@@ -171,11 +172,12 @@ actor ThumbnailService {
         fromEncryptedFileAt fileURL: URL,
         nonce: Data,
         sha256: String,
+        keyId: String?,
         fileExtension: String,
         encryption: EncryptionService
     ) async throws -> VideoProbe {
         let ciphertext = try Data(contentsOf: fileURL)
-        let plaintext = try await encryption.decryptData(ciphertext, nonce: nonce, sha256: sha256)
+        let plaintext = try await encryption.decryptData(ciphertext, nonce: nonce, sha256: sha256, keyId: keyId)
         return try await generateVideoThumbnail(
             fromPlaintext: plaintext, sha256: sha256, fileExtension: fileExtension
         )

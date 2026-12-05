@@ -17,14 +17,21 @@ extension EnvironmentValues {
 }
 
 actor EncryptionService {
+    /// The key new files are encrypted with (this Mac's own).
     private(set) var cachedKey: SymmetricKey?
     private(set) var cachedKeyId: String?
+    /// Every unlocked key by id, the current one included. A photo is decrypted
+    /// with the key its record names: another Mac's, or this one's before a
+    /// passphrase change. With one key, those photos could not be opened.
+    private(set) var keys: [String: SymmetricKey] = [:]
 
     private static let pbkdf2Iterations: UInt32 = 600_000
     // Internal (not private): SyncedSettings reads/writes these keys directly so the
     // salt and keyId can travel to other Macs via settings.json.
     nonisolated static let saltDefaultsKey = "encryption.salt"
     nonisolated static let keyIdDefaultsKey = "encryption.keyId"
+    /// Every key identity known on this Mac (its own and other Macs'), as JSON.
+    nonisolated static let identitiesDefaultsKey = "encryption.identities"
     private static let infoString = "LumiVault-file-encryption-v1"
 
     var isKeyAvailable: Bool { cachedKey != nil }
@@ -61,14 +68,66 @@ actor EncryptionService {
         return (key, keyId)
     }
 
+    /// Make `key` the one new files are encrypted with (and unlock it).
     func setKey(_ key: SymmetricKey, keyId: String) {
         cachedKey = key
         cachedKeyId = keyId
+        keys[keyId] = key
+    }
+
+    /// Unlock a key for decrypting only (another Mac's, or an earlier one).
+    func addKey(_ key: SymmetricKey, keyId: String) {
+        keys[keyId] = key
     }
 
     func clearKey() {
         cachedKey = nil
         cachedKeyId = nil
+        keys = [:]
+    }
+
+    var unlockedKeyIds: Set<String> { Set(keys.keys) }
+
+    /// The key a record names, or the current one for a record that names none
+    /// (encrypted before key ids were recorded).
+    func key(forKeyId keyId: String?) throws -> SymmetricKey {
+        if let keyId {
+            guard let key = keys[keyId] else { throw EncryptionError.keyNotUnlocked(keyId) }
+            return key
+        }
+        guard let key = cachedKey else { throw EncryptionError.noKey }
+        return key
+    }
+
+    /// Unlock every key among `identities` that `passphrase` derives (this Mac's,
+    /// earlier ones, other Macs'), making `ownKeyId` — this Mac's — the one new
+    /// files are encrypted with. Returns the ids unlocked.
+    @discardableResult
+    func unlock(passphrase: String, among identities: [EncryptionIdentity], ownKeyId: String?) -> Set<String> {
+        let matches = keys(unlockedBy: passphrase, among: identities)
+        for match in matches {
+            if match.keyId == ownKeyId {
+                setKey(match.key, keyId: match.keyId)
+            } else {
+                addKey(match.key, keyId: match.keyId)
+            }
+        }
+        return Set(matches.map(\.keyId))
+    }
+
+    /// The keys `passphrase` unlocks among `identities`: each salt is derived
+    /// once (PBKDF2 is slow on purpose), and a key counts only if its id is one
+    /// of the identities for that salt.
+    nonisolated func keys(
+        unlockedBy passphrase: String, among identities: [EncryptionIdentity]
+    ) -> [(keyId: String, key: SymmetricKey)] {
+        var bySalt: [String: Set<String>] = [:]
+        for identity in identities { bySalt[identity.salt, default: []].insert(identity.keyId) }
+        return bySalt.keys.sorted().compactMap { saltB64 in
+            guard let salt = Data(base64Encoded: saltB64), !salt.isEmpty else { return nil }
+            let (key, keyId) = deriveKey(passphrase: passphrase, salt: salt)
+            return bySalt[saltB64]?.contains(keyId) == true ? (keyId, key) : nil
+        }
     }
 
     // MARK: - Salt Management
@@ -91,6 +150,31 @@ actor EncryptionService {
 
     nonisolated static func storeKeyId(_ keyId: String) {
         UserDefaults.standard.set(keyId, forKey: keyIdDefaultsKey)
+    }
+
+    /// Every key identity this Mac knows: those remembered (its own earlier keys,
+    /// other Macs'), and its current one.
+    nonisolated static func knownIdentities(defaults: UserDefaults = .standard) -> [EncryptionIdentity] {
+        var identities = Set<EncryptionIdentity>()
+        if let data = defaults.data(forKey: identitiesDefaultsKey),
+           let stored = try? JSONDecoder().decode([EncryptionIdentity].self, from: data) {
+            identities.formUnion(stored)
+        }
+        if let keyId = defaults.string(forKey: keyIdDefaultsKey), let salt = defaults.data(forKey: saltDefaultsKey) {
+            identities.insert(EncryptionIdentity(keyId: keyId, salt: salt.base64EncodedString()))
+        }
+        return identities.sorted { ($0.keyId, $0.salt) < ($1.keyId, $1.salt) }
+    }
+
+    /// Add identities to those this Mac knows. Never removes one: a photo may
+    /// still be encrypted with any of them.
+    nonisolated static func rememberIdentities(_ new: [EncryptionIdentity], defaults: UserDefaults = .standard) {
+        let all = Set(knownIdentities(defaults: defaults)).union(new)
+        guard !all.isEmpty else { return }
+        let sorted = all.sorted { ($0.keyId, $0.salt) < ($1.keyId, $1.salt) }
+        guard let data = try? JSONEncoder().encode(sorted),
+              data != defaults.data(forKey: identitiesDefaultsKey) else { return }
+        defaults.set(data, forKey: identitiesDefaultsKey)
     }
 
     // MARK: - Encrypt / Decrypt Data
@@ -116,8 +200,8 @@ actor EncryptionService {
         return (Data(ciphertextAndTag), nonce)
     }
 
-    func decrypt(ciphertext: Data, nonce: Data, associatedData: Data? = nil) throws -> Data {
-        guard let key = cachedKey else { throw EncryptionError.noKey }
+    func decrypt(ciphertext: Data, nonce: Data, associatedData: Data? = nil, keyId: String? = nil) throws -> Data {
+        let key = try key(forKeyId: keyId)
 
         // Reconstruct combined: nonce + ciphertext + tag
         let combined = nonce + ciphertext
@@ -165,18 +249,19 @@ actor EncryptionService {
         return (Data(nonce), Int64(ciphertextAndTag.count))
     }
 
-    func decryptFile(at source: URL, to destination: URL, nonce: Data, sha256: String) throws {
+    func decryptFile(at source: URL, to destination: URL, nonce: Data, sha256: String, keyId: String?) throws {
         let ciphertext = try Data(contentsOf: source)
         let associatedData = Data(sha256.utf8)
 
-        let plaintext = try decrypt(ciphertext: ciphertext, nonce: nonce, associatedData: associatedData)
+        let plaintext = try decrypt(ciphertext: ciphertext, nonce: nonce, associatedData: associatedData, keyId: keyId)
         try plaintext.write(to: destination, options: .atomic)
     }
 
-    /// Decrypt file data in memory (for display without temp file).
-    func decryptData(_ ciphertext: Data, nonce: Data, sha256: String) throws -> Data {
+    /// Decrypt file data in memory (for display without temp file), with the key
+    /// the record names (`keyId`, its `encryptionKeyId`).
+    func decryptData(_ ciphertext: Data, nonce: Data, sha256: String, keyId: String?) throws -> Data {
         let associatedData = Data(sha256.utf8)
-        return try decrypt(ciphertext: ciphertext, nonce: nonce, associatedData: associatedData)
+        return try decrypt(ciphertext: ciphertext, nonce: nonce, associatedData: associatedData, keyId: keyId)
     }
 
     /// Verify GCM tag integrity without actor hop. Returns true if the ciphertext
@@ -200,6 +285,7 @@ actor EncryptionService {
 
     enum EncryptionError: Error, LocalizedError {
         case noKey
+        case keyNotUnlocked(String)
         case sealFailed
         case decryptionFailed
 
@@ -207,6 +293,9 @@ actor EncryptionService {
             switch self {
             case .noKey:
                 "No encryption key available. Set up a passphrase in Settings > Encryption."
+            case .keyNotUnlocked(let keyId):
+                "This photo is encrypted with a key that isn't unlocked on this Mac (key ID \(keyId)). "
+                    + "Unlock it in Settings > Encryption with the passphrase it was encrypted with."
             case .sealFailed:
                 "Encryption failed. The file could not be sealed."
             case .decryptionFailed:
