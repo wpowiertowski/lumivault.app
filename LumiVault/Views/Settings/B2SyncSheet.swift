@@ -217,7 +217,6 @@ struct B2SyncSheet: View {
                 let nonce = image.encryptionNonce
                 let size = image.sizeBytes
                 let albumPath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
-                let recordedId = image.b2FileId
 
                 let remotePath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)/\(image.filename)"
 
@@ -254,7 +253,7 @@ struct B2SyncSheet: View {
                     // replacing it with this record's bytes.
                     if let listing = atPath, !isEncrypted, listing.contentLength == size {
                         fileIds.append(UploadedId(image: image, sha256: sha256, albumPath: albumPath, fileId: listing.fileId,
-                                                  replacing: recordedId, isEncrypted: isEncrypted, nonce: nonce))
+                                                  isEncrypted: isEncrypted, nonce: nonce))
                         alreadyInB2Count += 1
                     } else {
                         let fileId = try await b2Service.uploadImage(
@@ -264,7 +263,7 @@ struct B2SyncSheet: View {
                             credentials: credentials
                         )
                         fileIds.append(UploadedId(image: image, sha256: sha256, albumPath: albumPath, fileId: fileId,
-                                                  replacing: recordedId, isEncrypted: isEncrypted, nonce: nonce))
+                                                  isEncrypted: isEncrypted, nonce: nonce))
                         uploadedCount += 1
                     }
                 } catch {
@@ -289,8 +288,6 @@ struct B2SyncSheet: View {
         /// The album whose path the file is at (the photo's primary album).
         let albumPath: String
         let fileId: String
-        /// The id the record had, if any — dead or not, it's not this file.
-        let replacing: String?
         let isEncrypted: Bool
         let nonce: Data?
     }
@@ -310,7 +307,9 @@ struct B2SyncSheet: View {
                     $0.image.isLive && $0.image.isEncrypted == $0.isEncrypted && $0.image.encryptionNonce == $0.nonce
                 }
                 let updates = live.map {
-                    B2FileIdUpdate(sha256: $0.sha256, albumPath: $0.albumPath, fileId: $0.fileId, replacing: $0.replacing)
+                    // Replacing nothing: only a heal knows an id is dead, and a sync can
+                    // have brought this record another album's live id meanwhile.
+                    B2FileIdUpdate(sha256: $0.sha256, albumPath: $0.albumPath, fileId: $0.fileId)
                 }
                 let error = await SyncCoordinator.catalogNotUpdated(after: "The files are in B2") {
                     try await editor.recordB2FileIds(updates)
