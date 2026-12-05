@@ -1738,33 +1738,52 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // also set by stages running alongside it, and uploads run concurrently.
         let processedCount = OSAllocatedUnfairLock(initialState: 0)
 
-        await withTaskGroup(of: PipelineItem.self) { group in
+        // Items go on in the order they came in, though uploads finish in any order:
+        // the catalog stage counts a photo new to the album by the first of its
+        // copies to arrive, and a duplicate overtaking its new photo (adopting the
+        // file while the photo still uploaded its PAR2 companions) was counted as
+        // the new one — or dropped as "archived in another album" if it failed.
+        var nextSequence = 0
+        var nextToSend = 0
+        var finished: [Int: PipelineItem] = [:]
+        func send(_ item: PipelineItem, sequence: Int) async {
+            finished[sequence] = item
+            while let ready = finished.removeValue(forKey: nextToSend) {
+                await outputCh.send(ready)
+                nextToSend += 1
+            }
+        }
+
+        await withTaskGroup(of: (Int, PipelineItem).self) { group in
             var inFlight = 0
             for await item in inputCh.stream {
                 await inputCh.consumed()
                 if Task.isCancelled { break }
+                let sequence = nextSequence
+                nextSequence += 1
 
                 // A duplicate whose album slot another photo holds: that photo's file.
                 guard item.snapshot != nil, item.error == nil, !item.nameTakenInAlbum else {
-                    await outputCh.send(item)
+                    await send(item, sequence: sequence)
                     continue
                 }
 
-                if inFlight >= Constants.Media.b2UploadConcurrency, let done = await group.next() {
+                if inFlight >= Constants.Media.b2UploadConcurrency, let (doneSequence, done) = await group.next() {
                     inFlight -= 1
-                    await outputCh.send(done)
+                    await send(done, sequence: doneSequence)
                 }
                 group.addTask {
-                    await self.uploadItem(
+                    let uploaded = await self.uploadItem(
                         item, remoteBase: remoteBase, staging: staging, credentials: credentials,
                         index: index, recordsBySHA: recordsBySHA, albumB2Ids: albumB2Ids,
                         memoryBudget: memoryBudget, processedCount: processedCount, progress: progress
                     )
+                    return (sequence, uploaded)
                 }
                 inFlight += 1
             }
-            for await done in group {
-                await outputCh.send(done)
+            for await (doneSequence, done) in group {
+                await send(done, sequence: doneSequence)
             }
         }
         await MainActor.run { _ = progress.activeStages.remove(.uploading) }
@@ -1788,10 +1807,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         var mutableItem = item
         guard let snap = item.snapshot else { return item }
         let remotePath = "\(remoteBase)/\(snap.filename)"
-        let processed = processedCount.withLock { count -> Int in
-            count += 1
-            return count
-        }
+        // Counted when done: taken at the start, an earlier item finishing after a
+        // later one moved the shared counter backwards.
+        func done() -> Int { processedCount.withLock { $0 += 1; return $0 } }
 
         // A large file uploads in parallel parts, each a `b2PartSize` buffer —
         // reserve them against the same budget encryption and PAR2 use.
@@ -1805,6 +1823,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // a stored name, and two concurrent uploads of it would both see "absent".
         let known = await index.claim(remotePath)
         var settledAs: B2FileListing?
+        var pathFinished = false   // released exactly once, before the companions
         do {
             // What is at the path: the album listing's answer, or one lookup.
             let atPath: B2FileListing? = switch known {
@@ -1874,6 +1893,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 await MainActor.run { Self.keepB2FileId(adopted.fileId, of: recordsBySHA[sha], albumKey: albumKey) }
             }
             await index.finish(remotePath, now: settledAs)
+            pathFinished = true
 
             // Upload PAR2 companion files (index + vol)
             if !item.par2Filename.isEmpty {
@@ -1888,15 +1908,17 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             let fname = snap.filename
             // Nothing uploaded or adopted (an archived encrypted photo): not counted.
             let counted = adoptable != nil || mayUpload
+            let processed = done()
             await MainActor.run {
                 if counted { progress.filesUploaded += 1 }
                 progress.currentFile = processed
                 progress.currentFilename = fname
             }
         } catch {
-            await index.finish(remotePath, now: settledAs)
+            if !pathFinished { await index.finish(remotePath, now: settledAs) }
             let errMsg = error.localizedDescription
             mutableItem.error = errMsg
+            let processed = done()
             await MainActor.run {
                 progress.errors.append(errMsg)
                 progress.currentFile = processed
