@@ -17,6 +17,7 @@ actor ReconciliationService {
         b2Credentials: B2Credentials?,
         verifyHashes: Bool = false,
         scanOrphans: Bool = true,
+        knownB2FileIds: Set<String> = [],
         progress: ReconciliationProgress
     ) async -> ReconciliationReport {
         var discrepancies: [Discrepancy] = []
@@ -44,7 +45,7 @@ actor ReconciliationService {
                 )
                 scannedB2Files = b2Files.count
                 let b2Results = await Self.confirmingGone(
-                    Self.diffB2(snapshots: snapshots, b2Files: b2Files),
+                    Self.diffB2(snapshots: snapshots, b2Files: b2Files, knownB2FileIds: knownB2FileIds),
                     snapshots: snapshots, b2Files: b2Files
                 ) { [b2Service] fileId in
                     try? await b2Service.fileIdExists(fileId: fileId, credentials: credentials)
@@ -233,9 +234,24 @@ actor ReconciliationService {
 
     // MARK: - B2 Scanning (pure function for testability)
 
+    /// The catalog updates a heal pass's new B2 ids make: each in the entry of the
+    /// album whose path the heal used (the snapshot's), replacing the dead id.
+    nonisolated static func b2FileIdUpdates(for heals: [HealResult], snapshots: [ImageSnapshot]) -> [B2FileIdUpdate] {
+        let snapshotBySHA = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        return heals.compactMap { heal in
+            guard let fileId = heal.outcome.b2FileIdToRecord, let snapshot = snapshotBySHA[heal.sha256] else { return nil }
+            return B2FileIdUpdate(sha256: heal.sha256, albumPath: snapshot.albumPath, fileId: fileId,
+                                  replacing: snapshot.b2FileId)
+        }
+    }
+
+    /// `knownB2FileIds`: every id the catalog records, in any album. Each album's
+    /// upload is its own B2 object, but a record keeps one id, so the others were
+    /// reported untracked though the catalog lists them.
     nonisolated static func diffB2(
         snapshots: [ImageSnapshot],
-        b2Files: [B2FileListing]
+        b2Files: [B2FileListing],
+        knownB2FileIds: Set<String> = []
     ) -> [Discrepancy] {
         var discrepancies: [Discrepancy] = []
 
@@ -304,7 +320,7 @@ actor ReconciliationService {
             if b2File.fileName.hasSuffix(".par2") { continue }
             if catalogMetadataFiles.contains(b2File.fileName) { continue }
 
-            if !referencedB2Ids.contains(b2File.fileId) {
+            if !referencedB2Ids.contains(b2File.fileId), !knownB2FileIds.contains(b2File.fileId) {
                 discrepancies.append(Discrepancy(
                     sha256: "",
                     filename: b2File.fileName,

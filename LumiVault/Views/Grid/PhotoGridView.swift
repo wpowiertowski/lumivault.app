@@ -147,6 +147,9 @@ struct PhotoGridView: View {
                         selectedImage = nil
                     }
                     let recordDeleted = image.removeFromAlbum(album, context: modelContext)
+                    // Still in other albums, it may have kept this album's B2 file id,
+                    // deleted just now: it takes its next album's.
+                    if !recordDeleted { await editor.refreshLibraryB2FileIds(of: [image]) }
                     try? modelContext.save()
                     return (result, sha256, recordDeleted, catalogError)
                 }

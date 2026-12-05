@@ -479,3 +479,30 @@ nonisolated private extension Date {
     /// Whole seconds, as catalog.json stores dates.
     var floored: Date { Catalog.floorToSecond(self) }
 }
+
+extension Catalog {
+    /// The B2 file id each album's entry records for these photos (all when nil),
+    /// by sha256 and then album key `year/month/day/album`. Each album's upload is
+    /// its own B2 object, at that album's path, so each entry records its own.
+    nonisolated func b2FileIdsByAlbum(for shas: Set<String>? = nil) -> [String: [String: String]] {
+        var result: [String: [String: String]] = [:]
+        for (y, year) in years {
+            for (m, month) in year.months {
+                for (d, day) in month.days {
+                    for (name, album) in day.albums {
+                        for image in album.images {
+                            guard let id = image.b2FileId, shas?.contains(image.sha256) ?? true else { continue }
+                            result[image.sha256, default: [:]]["\(y)/\(m)/\(d)/\(name)"] = id
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /// Every B2 file id the catalog records, in any album.
+    nonisolated var allB2FileIds: Set<String> {
+        Set(b2FileIdsByAlbum().values.flatMap(\.values))
+    }
+}

@@ -1,5 +1,14 @@
 import Foundation
 
+/// A B2 file id to record: the file at `albumPath/filename` (album path
+/// `year/month/day/album`), and the dead id it replaces, if any.
+nonisolated struct B2FileIdUpdate: Sendable, Hashable {
+    let sha256: String
+    let albumPath: String
+    let fileId: String
+    var replacing: String?
+}
+
 actor CatalogService {
     private var catalog: Catalog
 
@@ -128,52 +137,82 @@ actor CatalogService {
         if catalog.deletions?.isEmpty == true { catalog.deletions = nil }
     }
 
-    /// Update the recorded B2 fileId for an image (matched by sha256) wherever it
-    /// appears in the catalog tree. Used after the heal pass re-uploads a file that
-    /// went missing from B2 and B2 assigns it a fresh fileId.
+    /// Record B2 file ids — each in the entry of the album whose path holds the
+    /// file — in one pass over the catalog (B2 Sync can record thousands).
     ///
-    /// Stamps the entry's `updatedAt`, so this version wins when a merge meets a
-    /// copy still holding the old fileId (another Mac's, or a backup's). Without
-    /// it the two were reconciled field by field and the old, dead fileId won
-    /// whenever it sorted higher. An unchanged fileId is left alone.
-    func updateImageB2FileId(sha256: String, b2FileId: String) {
-        updateImageB2FileIds([sha256: b2FileId])
+    /// The id `replacing` (a dead one a heal replaced) is cleared from the photo's
+    /// other entries: they recorded the same object, which is gone, and another
+    /// album's path holds none of theirs that is known. When no entry is at the
+    /// album path (an album the catalog doesn't list), every entry with no id or
+    /// the replaced one takes it, so the id is recorded somewhere.
+    ///
+    /// Each change stamps the entry's `updatedAt`, so this version wins when a
+    /// merge meets a copy still holding the old id; an unchanged id is left alone.
+    /// Until each entry recorded its own album's file, one id went into every
+    /// entry, and deleting the album holding that file broke the others.
+    func recordB2FileIds(_ updates: [B2FileIdUpdate]) {
+        guard !updates.isEmpty else { return }
+        let bySHA = Dictionary(updates.map { ($0.sha256, $0) }, uniquingKeysWith: { _, last in last })
+        var hasEntryAtPath = Set<String>()
+        forEachEntry { key, image in
+            if let update = bySHA[image.sha256], update.albumPath == key { hasEntryAtPath.insert(image.sha256) }
+        }
+        let now = Date.now
+        var didChange = false
+        mutateEntries { key, image in
+            guard let update = bySHA[image.sha256] else { return }
+            let newId: String?
+            if hasEntryAtPath.contains(image.sha256) {
+                if key == update.albumPath {
+                    newId = update.fileId
+                } else if let replaced = update.replacing, image.b2FileId == replaced {
+                    newId = nil
+                } else {
+                    return
+                }
+            } else if image.b2FileId == nil || image.b2FileId == update.replacing {
+                newId = update.fileId
+            } else {
+                return
+            }
+            guard image.b2FileId != newId else { return }
+            image.b2FileId = newId
+            image.updatedAt = now
+            didChange = true
+        }
+        if didChange { catalog.lastUpdated = .now }
     }
 
-    /// `updateImageB2FileId` for many images in one pass over the catalog — B2 Sync
-    /// can record thousands, and a pass per image is quadratic.
-    ///
-    /// Every album entry of the photo gets the id, as a heal always did: the
-    /// library keeps one B2 id per photo and hydration copies it from whichever
-    /// entry it reads last, so entries left disagreeing undid the write.
-    func updateImageB2FileIds(_ fileIds: [String: String]) {
-        guard !fileIds.isEmpty else { return }
-        var didChange = false
-        let now = Date.now
-        for (year, var yearEntry) in catalog.years {
-            for (month, var monthEntry) in yearEntry.months {
-                for (day, var dayEntry) in monthEntry.days {
-                    for (albumName, var album) in dayEntry.albums {
-                        var albumChanged = false
-                        for index in album.images.indices {
-                            guard let b2FileId = fileIds[album.images[index].sha256],
-                                  album.images[index].b2FileId != b2FileId else { continue }
-                            album.images[index].b2FileId = b2FileId
-                            album.images[index].updatedAt = now
-                            albumChanged = true
-                        }
-                        if albumChanged {
-                            dayEntry.albums[albumName] = album
-                            monthEntry.days[day] = dayEntry
-                            yearEntry.months[month] = monthEntry
-                            catalog.years[year] = yearEntry
-                            didChange = true
-                        }
+    private func forEachEntry(_ body: (String, CatalogImage) -> Void) {
+        for (y, year) in catalog.years {
+            for (m, month) in year.months {
+                for (d, day) in month.days {
+                    for (name, album) in day.albums {
+                        for image in album.images { body("\(y)/\(m)/\(d)/\(name)", image) }
                     }
                 }
             }
         }
-        if didChange { catalog.lastUpdated = .now }
+    }
+
+    /// Apply `body` to every entry, writing back only the albums it changed.
+    private func mutateEntries(_ body: (String, inout CatalogImage) -> Void) {
+        for (year, var yearEntry) in catalog.years {
+            for (month, var monthEntry) in yearEntry.months {
+                for (day, var dayEntry) in monthEntry.days {
+                    for (albumName, var album) in dayEntry.albums {
+                        let key = "\(year)/\(month)/\(day)/\(albumName)"
+                        let before = album.images
+                        for index in album.images.indices { body(key, &album.images[index]) }
+                        guard album.images != before else { continue }
+                        dayEntry.albums[albumName] = album
+                        monthEntry.days[day] = dayEntry
+                        yearEntry.months[month] = monthEntry
+                        catalog.years[year] = yearEntry
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Merge (iCloud Sync)
