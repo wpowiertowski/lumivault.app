@@ -3873,6 +3873,52 @@ struct ViewDerivedStateTests {
         s1.addedAt = base.addingTimeInterval(100)
         #expect(cache.ordered(album.images).map(\.sha256) == ["s0", "s2", "s1"])
     }
+
+    /// Photos imported together share an `addedAt` (and every photo of an album
+    /// hydrated from another Mac shares the album's). Their order must not depend
+    /// on the order SwiftData hands them over in, or a same-date run reshuffles
+    /// every time the album changes: ties go by filename as Finder orders it, then sha.
+    @Test func gridOrderBreaksDateTiesByFilenameThenSha() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let album = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "20")
+        context.insert(album)
+        // sha order (a, b, c, d) deliberately disagrees with filename order.
+        let records = [("c", "IMG_0001.heic"), ("a", "IMG_0003.heic"), ("d", "IMG_0002.heic"), ("b", "IMG_0002.heic")]
+            .map { sha, filename in
+                ImageRecord(sha256: sha, filename: filename, sizeBytes: 1, addedAt: base, albums: [album])
+            }
+        records.forEach(context.insert)
+        try context.save()
+
+        let expected = ["c", "b", "d", "a"]   // IMG_0001, IMG_0002 (b < d), IMG_0003
+        #expect(GridOrderCache().ordered(records).map(\.sha256) == expected)
+        #expect(GridOrderCache().ordered(records.reversed()).map(\.sha256) == expected)
+    }
+
+    /// Filenames compare as Finder shows them: numbers by value, case ignored, and
+    /// the app's own "~sha8" collision renames next to their originals — plain
+    /// code-point order put "Photo 10" before "Photo 2", "Photo 4" before
+    /// "photo 3", and "IMG_0001~…" after every IMG_ number. (No I/i pair: Turkish
+    /// collation treats those as different letters, as Finder there does too.)
+    @Test func gridOrderComparesFilenamesAsFinderDoes() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let album = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "20")
+        context.insert(album)
+        let names = ["Photo 10.jpg", "Photo 4.JPG", "IMG_0002.heic", "Photo 2.jpg", "IMG_0001~ab12cd34.heic", "photo 3.jpg"]
+        let records = names.enumerated().map { index, name in
+            ImageRecord(sha256: "s\(index)", filename: name, sizeBytes: 1, addedAt: base, albums: [album])
+        }
+        records.forEach(context.insert)
+        try context.save()
+
+        #expect(GridOrderCache().ordered(records).map(\.filename) == [
+            "IMG_0001~ab12cd34.heic", "IMG_0002.heic", "Photo 2.jpg", "photo 3.jpg", "Photo 4.JPG", "Photo 10.jpg",
+        ])
+    }
 }
 
 // MARK: - Legacy Catalog Migration & Storage Resolution (regression: 2f44cfb)
