@@ -1467,6 +1467,10 @@ struct PipelineB2UploadTests {
         #expect(state.uploadCounts.count == 3) // file + .par2 + .vol
         #expect(state.uploadCounts.values.allSatisfy { $0 == 1 }, "\(state.uploadCounts)")
         #expect(h.progress.errors.isEmpty, "\(h.progress.errors)")
+        // The new photo reaches the catalog first, so each copy is counted once,
+        // as added and as a duplicate — uploads finish in any order.
+        #expect(h.progress.filesCataloged == 1 && h.progress.filesDeduplicated == 1,
+                "cataloged \(h.progress.filesCataloged), duplicates \(h.progress.filesDeduplicated)")
     }
 
     /// If the album listing fails, the stage falls back to per-file existence
