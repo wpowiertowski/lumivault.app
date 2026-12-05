@@ -751,6 +751,26 @@ struct PipelineOrchestrationTests {
         #expect(progress.filesDropped == 1 && progress.filesDeduplicated == 0)
     }
 
+    /// Every input counted once: a duplicate already in the album as skipped, one
+    /// added to a new album as added — counted twice before (re-importing N photos
+    /// showed 2N skipped; one added to a second album, as both).
+    @Test func duplicatesAreCountedOnce() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 2)
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: PhotosImportProgress())
+        let again = PhotosImportProgress()
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: again)
+        #expect(again.filesDeduplicated == 2 && again.filesCataloged == 0)
+        let elsewhere = PhotosImportProgress()
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: elsewhere)
+        #expect(elsewhere.filesDeduplicated == 0 && elsewhere.filesCataloged == 2)
+    }
+
     @Test func anUnreadableSourceFileIsSkippedWithoutStoppingItsSiblings() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }

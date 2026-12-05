@@ -573,9 +573,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     let reason = if item.nameTakenInAlbum {
                         "it's already archived in another album under that name, and a different photo has the "
                             + "same name here."
-                    } else if record.isEncrypted && item.encryptionNonce == nil {
-                        "it's archived encrypted, and this import can't encrypt it with the same key. Unlock "
-                            + "that key and import it again."
+                    } else if record.isEncrypted, item.encryptionNonce == nil, item.error == nil {
+                        settings.encryptFiles
+                            ? "it's archived encrypted with a key that isn't the one unlocked. Unlock that key and "
+                                + "import it again."
+                            : "it's archived encrypted, and this import has encryption off. Turn it on (with that "
+                                + "key unlocked) and import it again."
                     } else {
                         "it couldn't be copied or uploaded there (see the errors above), and it's already "
                             + "archived in another album."
@@ -611,10 +614,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         day: settings.day
                     )
 
+                    // The hash stage counted every duplicate as skipped once. One new
+                    // to this album is added instead; one already listed stays counted
+                    // once (counting it again here showed twice the duplicates).
                     if isNewToAlbum {
                         catalogItemCount += 1
-                    } else {
-                        progress.filesDeduplicated += 1
+                        if !snap.isNew { progress.filesDeduplicated -= 1 }
                     }
                     progress.filesCataloged = catalogItemCount
                     progress.currentFilename = snap.filename
