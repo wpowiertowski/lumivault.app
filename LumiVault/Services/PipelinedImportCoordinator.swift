@@ -830,7 +830,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             // file just deleted (one id per photo, before) — relinked to the file
             // at their own album's path where it's plainly theirs.
             let survivors = delta.removed.filter { $0.isLive && $0.albums.count > 1 }
-            if let credentials = b2Credentials, !result.deletedB2FileIds.isEmpty {
+            if let credentials = b2Credentials {
                 let b2 = b2Service
                 let updates = await ReconciliationService.relinkUpdates(
                     after: result.deletedB2FileIds,
@@ -839,8 +839,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                                                              sizeBytes: $0.sizeBytes)
                     },
                     catalog: await catalogService.currentCatalog(), excludingAlbum: albumPath
-                ) { path in
-                    try? await b2.fileAtPath(fileName: path, bucketId: credentials.bucketId, credentials: credentials)
+                ) { album in
+                    guard let files = try? await b2.listAllFiles(bucketId: credentials.bucketId, credentials: credentials,
+                                                                 prefix: album + "/") else { return nil }
+                    return Dictionary(files.map { (String($0.fileName.dropFirst(album.count + 1)), $0) },
+                                      uniquingKeysWith: { first, _ in first })
                 }
                 await catalogService.recordB2FileIds(updates)
             }

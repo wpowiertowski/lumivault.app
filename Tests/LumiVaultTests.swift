@@ -1491,27 +1491,56 @@ struct ReconciliationDiffTests {
     /// when it's plainly the photo's — never to an encrypted photo's, a file of
     /// another size, or one the delete removed.
     @Test func entriesOnADeletedFileAreRelinkedToTheirOwnAlbumsFile() async {
-        let image = { (sha: String, id: String) in
-            CatalogImage(filename: "\(sha).heic", sha256: sha, sizeBytes: 10, par2Filename: "", b2FileId: id)
+        let image = { (sha: String, id: String?, name: String) in
+            CatalogImage(filename: name, sha256: sha, sizeBytes: 10, par2Filename: "", b2FileId: id)
         }
+        func album(_ images: [CatalogImage]) -> CatalogAlbum { CatalogAlbum(addedAt: .now, images: images) }
+        let shared = [image("aa", "X", "aa.heic"), image("ee", "E", "ee.heic"), image("ss", "S", "ss.heic")]
         let catalog = Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(days: ["28": CatalogDay(albums: [
-            "Trip": CatalogAlbum(addedAt: .now, images: [image("aa", "X"), image("ee", "E"), image("ss", "S")]),
-            "Copy": CatalogAlbum(addedAt: .now, images: [image("aa", "X"), image("ee", "E"), image("ss", "S")]),
+            "Trip": album(shared + [image("rr", "R", "rr.heic")]),
+            "Copy": album(shared),
+            "Also": album([image("aa", "X", "aa.heic")]),
+            // A different photo with the same name here: which file is whose isn't known.
+            "Same": album([image("aa", "X", "aa.heic"), image("zz", "Z", "AA.heic")]),
+            "Kept": album([image("rr", "R", "rr.heic")]),
         ])])])])
         let survivors = [
             ReconciliationService.SurvivingPhoto(sha256: "aa", isEncrypted: false, sizeBytes: 10),
             ReconciliationService.SurvivingPhoto(sha256: "ee", isEncrypted: true, sizeBytes: 10),
             ReconciliationService.SurvivingPhoto(sha256: "ss", isEncrypted: false, sizeBytes: 99),
+            ReconciliationService.SurvivingPhoto(sha256: "rr", isEncrypted: false, sizeBytes: 10),
         ]
-        let files: [String: B2FileListing] = [
-            "2026/07/28/Copy/aa.heic": B2FileListing(fileId: "copy-aa", fileName: "2026/07/28/Copy/aa.heic", contentLength: 10),
-            "2026/07/28/Copy/ee.heic": B2FileListing(fileId: "copy-ee", fileName: "2026/07/28/Copy/ee.heic", contentLength: 10),
-            "2026/07/28/Copy/ss.heic": B2FileListing(fileId: "copy-ss", fileName: "2026/07/28/Copy/ss.heic", contentLength: 10),
+        let listing = { (album: String, names: [String]) -> [String: B2FileListing] in
+            Dictionary(uniqueKeysWithValues: names.map {
+                ($0, B2FileListing(fileId: "\(album)-\($0)", fileName: "2026/07/28/\(album)/\($0)", contentLength: 10))
+            })
+        }
+        let albums: [String: [String: B2FileListing]] = [
+            "2026/07/28/Copy": listing("Copy", ["aa.heic", "ee.heic", "ss.heic"]),
+            "2026/07/28/Also": listing("Also", ["aa.heic"]),
+            "2026/07/28/Same": listing("Same", ["aa.heic"]),
+            "2026/07/28/Kept": listing("Kept", ["rr.heic"]),
         ]
+        // Nothing deleted in B2 this time (a repeat after a failed save): the ids the
+        // removed album records are dead all the same — "R" only through Trip's entry.
         let updates = await ReconciliationService.relinkUpdates(
-            after: ["X", "E", "S"], survivors: survivors, catalog: catalog, excludingAlbum: "2026/07/28/Trip"
-        ) { files[$0] }
-        #expect(updates == [B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Copy", fileId: "copy-aa", replacing: "X")])
+            after: ["X"], survivors: survivors, catalog: catalog, excludingAlbum: "2026/07/28/Trip"
+        ) { albums[$0] }
+        #expect(Set(updates) == [
+            B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Copy", fileId: "Copy-aa.heic", replacing: "X"),
+            B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Also", fileId: "Also-aa.heic", replacing: "X"),
+            B2FileIdUpdate(sha256: "rr", albumPath: "2026/07/28/Kept", fileId: "Kept-rr.heic", replacing: "R"),
+        ])
+
+        // Applied, each album gets its own file — not the last album's.
+        let service = CatalogService()
+        for (name, images) in [("Copy", shared), ("Also", [shared[0]])] {
+            for image in images { await service.addImage(image, toAlbum: name, year: "2026", month: "07", day: "28") }
+        }
+        await service.recordB2FileIds(updates)
+        let applied = await service.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums
+        #expect(applied?["Copy"]?.images.first { $0.sha256 == "aa" }?.b2FileId == "Copy-aa.heic")
+        #expect(applied?["Also"]?.images.first?.b2FileId == "Also-aa.heic")
     }
 
     /// A heal's new id goes to the album whose path the heal used, replacing the dead one.
