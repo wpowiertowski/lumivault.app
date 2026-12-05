@@ -16,6 +16,11 @@ struct ImageSnapshot: Sendable {
     /// Size of the stored (unencrypted) file, when known — lets a B2 listing under
     /// the photo's path be told apart from another upload of the same name.
     let sizeBytes: Int64?
+    /// For an encrypted photo: the nonce and the id of the key it was sealed
+    /// with, so a stored copy can be checked by decrypting it (its bytes never
+    /// hash to `sha256`).
+    let encryptionNonce: Data?
+    let encryptionKeyId: String?
 
     /// `isEncrypted` and `sizeBytes` default so existing callers/tests stay source-compatible.
     /// Explicitly `nonisolated` to match the synthesized memberwise init it replaces
@@ -28,7 +33,9 @@ struct ImageSnapshot: Sendable {
         storageLocations: [StorageLocation],
         albumPath: String,
         isEncrypted: Bool = false,
-        sizeBytes: Int64? = nil
+        sizeBytes: Int64? = nil,
+        encryptionNonce: Data? = nil,
+        encryptionKeyId: String? = nil
     ) {
         self.sha256 = sha256
         self.filename = filename
@@ -38,13 +45,16 @@ struct ImageSnapshot: Sendable {
         self.albumPath = albumPath
         self.isEncrypted = isEncrypted
         self.sizeBytes = sizeBytes
+        self.encryptionNonce = encryptionNonce
+        self.encryptionKeyId = encryptionKeyId
     }
 
     /// This snapshot with another B2 fileId.
     nonisolated func with(b2FileId: String?) -> ImageSnapshot {
         ImageSnapshot(sha256: sha256, filename: filename, par2Filename: par2Filename, b2FileId: b2FileId,
                       storageLocations: storageLocations, albumPath: albumPath,
-                      isEncrypted: isEncrypted, sizeBytes: sizeBytes)
+                      isEncrypted: isEncrypted, sizeBytes: sizeBytes,
+                      encryptionNonce: encryptionNonce, encryptionKeyId: encryptionKeyId)
     }
 }
 
@@ -68,6 +78,11 @@ enum DiscrepancyKind: Sendable, Hashable {
     case orphanInB2(fileId: String, fileName: String)   // In B2, not in DB
     case missingFromVolume(volumeID: String)            // On other volumes but not this one
     case hashMismatch(volumeID: String, expected: String, actual: String) // File exists but hash differs
+    /// The B2 copy of an encrypted photo doesn't decrypt with the photo's key and
+    /// nonce (an entry the old field-by-field merge left with one import's id and
+    /// another's nonce, or a damaged upload). Healed by re-uploading a volume copy
+    /// that does decrypt.
+    case b2Undecryptable
 }
 
 struct Discrepancy: Sendable, Identifiable {
@@ -91,12 +106,16 @@ struct ReconciliationReport: Sendable {
     let scannedImages: Int
     let scannedVolumes: Int
     let scannedB2Files: Int
+    /// Encrypted photos whose copies couldn't be checked: their key isn't unlocked.
+    let unverifiedEncrypted: Int
 
-    nonisolated init(discrepancies: [Discrepancy], scannedImages: Int, scannedVolumes: Int, scannedB2Files: Int) {
+    nonisolated init(discrepancies: [Discrepancy], scannedImages: Int, scannedVolumes: Int, scannedB2Files: Int,
+                     unverifiedEncrypted: Int = 0) {
         self.discrepancies = discrepancies
         self.scannedImages = scannedImages
         self.scannedVolumes = scannedVolumes
         self.scannedB2Files = scannedB2Files
+        self.unverifiedEncrypted = unverifiedEncrypted
     }
 }
 
@@ -106,6 +125,7 @@ enum ReconciliationPhase: String, Sendable {
     case idle = "Idle"
     case scanningVolumes = "Scanning volumes"
     case verifyingHashes = "Verifying file integrity"
+    case verifyingB2 = "Checking encrypted B2 copies"
     case scanningB2 = "Scanning B2"
     case repairing = "Repairing corrupted files"
     case healing = "Restoring missing replicas"
