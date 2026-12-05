@@ -281,9 +281,7 @@ actor ReconciliationService {
 
                 let fileURL = volume.mountURL.appendingPathComponent(location.relativePath)
                 if snapshot.isEncrypted, FileManager.default.fileExists(atPath: fileURL.path) {
-                    // Mapped: a video can be gigabytes, and the check holds copies of it.
-                    if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
-                       let ok = keyring.verifies(data, for: snapshot) {
+                    if let data = try? Data(contentsOf: fileURL), let ok = keyring.verifies(data, for: snapshot) {
                         if !ok {
                             discrepancies.append(Discrepancy(
                                 sha256: snapshot.sha256,
