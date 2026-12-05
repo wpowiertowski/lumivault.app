@@ -117,15 +117,19 @@ struct IntegritySheet: View {
     private var completeView: some View {
         Group {
             if let report, report.discrepancies.isEmpty && repairResults.isEmpty && healResults.isEmpty {
+                // Encrypted photos it couldn't check (key locked) aren't "all clear".
+                let unverified = report.unverifiedEncrypted
                 VStack(spacing: 12) {
                     Spacer()
-                    Image(systemName: "checkmark.circle")
+                    Image(systemName: unverified > 0 ? "lock.circle" : "checkmark.circle")
                         .font(.system(size: 32))
-                        .foregroundStyle(.green)
-                    Text("All clear")
+                        .foregroundStyle(unverified > 0 ? .orange : .green)
+                    Text(unverified > 0 ? "No corruption found" : "All clear")
                         .font(Constants.Design.monoHeadline)
                         .foregroundStyle(.secondary)
-                    Text("No corruption detected across\n\(report.scannedImages) images, \(report.scannedVolumes) volumes.")
+                    Text(unverified > 0
+                         ? "\(unverified) encrypted photo(s) weren't verified: unlock the encryption key in Settings > Encryption and verify again."
+                         : "No corruption detected across\n\(report.scannedImages) images, \(report.scannedVolumes) volumes.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)

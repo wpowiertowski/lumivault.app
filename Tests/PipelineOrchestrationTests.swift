@@ -1069,6 +1069,9 @@ final class FakeB2Bucket: @unchecked Sendable {
     private var latest: [String: File] = [:]
     /// Stored bytes by file id, for downloads (uploads and `put(_:data:)`).
     private var bytes: [String: Data] = [:]
+    /// Every version not deleted, the superseded ones included (B2 keeps them;
+    /// the name listing shows only the newest).
+    private var versions: Set<String> = []
     private var nextId = 0
     private(set) var uploadedNames: [String] = []
     let key = UUID().uuidString
@@ -1103,6 +1106,7 @@ final class FakeB2Bucket: @unchecked Sendable {
             nextId += 1
             let file = File(id: "fake-\(nextId)", size: size)
             latest[name] = file
+            versions.insert(file.id)
             return file.id
         }
     }
@@ -1128,14 +1132,15 @@ final class FakeB2Bucket: @unchecked Sendable {
             let id = body["fileId"] as? String ?? ""
             let name = body["fileName"] as? String ?? ""
             let deleted: Bool = lock.withLock {
-                guard latest[name]?.id == id else { return false }
-                latest[name] = nil
+                guard versions.contains(id) else { return false }
+                versions.remove(id)
+                if latest[name]?.id == id { latest[name] = nil }
                 return true
             }
             return deleted ? (200, ["fileId": id, "fileName": name]) : (400, ["code": "file_not_present"])
         case let p where p.hasSuffix("/b2_get_file_info"):
             let id = body["fileId"] as? String ?? ""
-            let exists = lock.withLock { latest.values.contains { $0.id == id } }
+            let exists = lock.withLock { versions.contains(id) }
             return exists ? (200, ["fileId": id]) : (404, ["code": "not_found"])
         case let p where p.hasSuffix("/up"):
             let name = request.value(forHTTPHeaderField: "X-Bz-File-Name")?.removingPercentEncoding ?? ""
