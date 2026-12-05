@@ -38,6 +38,12 @@ actor CatalogService {
         catalog
     }
 
+    /// Forget the in-memory catalog without saving anything — for starting over
+    /// where no catalog.json exists.
+    func clear() {
+        catalog = Catalog(version: 1, lastUpdated: .now, years: [:])
+    }
+
     // MARK: - Album Operations
 
     func addImage(_ image: CatalogImage, toAlbum name: String, year: String, month: String, day: String) {
@@ -129,8 +135,8 @@ actor CatalogService {
         updateImageB2FileIds([sha256: b2FileId])
     }
 
-    /// `updateImageB2FileId` for many images in one pass over the catalog, saved once —
-    /// a heal can re-upload many files, and a pass per image is quadratic.
+    /// `updateImageB2FileId` for many images in one pass over the catalog — B2 Sync
+    /// can record thousands, and a pass per image is quadratic.
     func updateImageB2FileIds(_ fileIds: [String: String]) {
         guard !fileIds.isEmpty else { return }
         var didChange = false

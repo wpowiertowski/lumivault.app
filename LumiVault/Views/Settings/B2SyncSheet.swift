@@ -16,6 +16,15 @@ struct B2SyncSheet: View {
     @State private var skippedCount = 0
     @State private var alreadyInB2Count = 0
     @State private var errors: [String] = []
+    /// Why the uploaded files' IDs were not recorded in catalog.json, if they were not.
+    @State private var catalogError: String?
+    /// Waiting for an import, sync or restore to finish before recording the IDs.
+    @State private var waitingForCatalog = false
+    /// The running sync. Cancel stops it, cutting off the upload in flight (B2
+    /// keeps nothing partial, and a later run finds whatever did finish); what was
+    /// already uploaded is still recorded. The sheet closes on Cancel, so a failure
+    /// to record those IDs is not shown — the next run records them.
+    @State private var syncTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 16) {
@@ -45,18 +54,21 @@ struct B2SyncSheet: View {
                     Button("Done") { dismiss() }
                         .keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        syncTask?.cancel()
+                        dismiss()
+                    }
                         .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button("Start Sync") { startSync() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(phase == .syncing || pendingImages.isEmpty)
+                        .disabled(phase == .syncing || pendingImages.isEmpty || syncCoordinator.isCatalogPaused)
                 }
             }
             .padding(.horizontal)
             .padding(.bottom)
         }
-        .frame(width: 400, height: 320)
+        .frame(width: 400, height: catalogError == nil ? 320 : 420)
     }
 
     private var pendingImages: [ImageRecord] {
@@ -77,6 +89,13 @@ struct B2SyncSheet: View {
                 Text("All images are already in B2")
                     .font(Constants.Design.monoBody)
                     .foregroundStyle(.secondary)
+            } else if syncCoordinator.isCatalogPaused {
+                // Uploads would work, but their B2 IDs could not be recorded.
+                Text(SyncCoordinator.catalogUnavailableMessage)
+                    .font(Constants.Design.monoCaption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
             } else {
                 Text("\(pendingImages.count) images not yet in B2")
                     .font(Constants.Design.monoBody)
@@ -95,7 +114,9 @@ struct B2SyncSheet: View {
             Spacer()
             ProgressView(value: fraction)
                 .padding(.horizontal, 32)
-            Text("Uploading \(processedImages)/\(totalImages)")
+            Text(waitingForCatalog
+                 ? "Waiting for other catalog work to finish..."
+                 : "Uploading \(processedImages)/\(totalImages)")
                 .font(Constants.Design.monoBody)
                 .foregroundStyle(.secondary)
             HStack(spacing: 20) {
@@ -110,10 +131,11 @@ struct B2SyncSheet: View {
     private var completeView: some View {
         VStack(spacing: 12) {
             Spacer()
-            Image(systemName: "checkmark.circle")
+            // Not a success when the uploads could not be recorded in catalog.json.
+            Image(systemName: catalogError == nil ? "checkmark.circle" : "exclamationmark.triangle")
                 .font(.system(size: 32))
-                .foregroundStyle(.green)
-            Text("Sync Complete")
+                .foregroundStyle(catalogError == nil ? .green : .orange)
+            Text(catalogError == nil ? "Sync Complete" : "Uploaded, Not Recorded")
                 .font(Constants.Design.monoHeadline)
             HStack(spacing: 20) {
                 B2SyncStat(label: "Uploaded", value: uploadedCount)
@@ -124,6 +146,14 @@ struct B2SyncSheet: View {
                 Text("\(errors.count) errors")
                     .font(Constants.Design.monoCaption)
                     .foregroundStyle(.red)
+            }
+            if let catalogError {
+                Text(catalogError)
+                    .font(Constants.Design.monoCaption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal)
             }
             Spacer()
         }
@@ -143,6 +173,7 @@ struct B2SyncSheet: View {
         skippedCount = 0
         alreadyInB2Count = 0
         errors = []
+        catalogError = nil
 
         // Resolve volume bookmarks, plus the local library as a source for files that live
         // only in ~/Pictures/LumiVault (the primary copy).
@@ -156,19 +187,32 @@ struct B2SyncSheet: View {
 
         let b2Service = B2Service()
 
-        Task { @MainActor in
+        syncTask = Task { @MainActor in
             defer {
                 for (volumeID, url) in resolvedVolumes where volumeID != Constants.Storage.libraryVolumeID {
                     url.stopAccessingSecurityScopedResource()
                 }
             }
 
+            // Recorded together at the end, in SwiftData and catalog.json at once:
+            // set on the records alone, as before, the IDs never reached the
+            // catalog, and the next hydration from it erased them again.
+            var fileIds: [(image: ImageRecord, fileId: String)] = []
+
             for image in pending {
-                guard let album = image.primaryAlbum else {
+                // Cancelled: stop before the next upload. Cancel used to only close
+                // the sheet, and the uploads (and now the catalog edit) ran on.
+                if Task.isCancelled { break }
+                // Captured before the uploads began: a sync may have deleted the
+                // record since (a peer's deletion), and reading a deleted model traps.
+                guard image.isLive, let album = image.primaryAlbum else {
                     skippedCount += 1
                     processedImages += 1
                     continue
                 }
+                // Read before the network calls below: a sync can delete the
+                // record while they run, and reading it then traps.
+                let sha256 = image.sha256
 
                 let remotePath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)/\(image.filename)"
 
@@ -204,17 +248,17 @@ struct B2SyncSheet: View {
                             prefix: remotePath
                         )
                         if let listing = listings.first(where: { $0.fileName == remotePath }) {
-                            image.b2FileId = listing.fileId
+                            fileIds.append((image, listing.fileId))
                         }
                         alreadyInB2Count += 1
                     } else {
                         let fileId = try await b2Service.uploadImage(
                             fileURL: source,
                             remotePath: remotePath,
-                            sha256: image.sha256,
+                            sha256: sha256,
                             credentials: credentials
                         )
-                        image.b2FileId = fileId
+                        fileIds.append((image, fileId))
                         uploadedCount += 1
                     }
                 } catch {
@@ -225,9 +269,43 @@ struct B2SyncSheet: View {
                 processedImages += 1
             }
 
-            try? modelContext.save()
-            await syncCoordinator.pushAfterLocalChange()
+            // In its own task: a cancelled sync still records what it uploaded.
+            await Task { await recordFileIds(fileIds) }.value
             phase = .complete
+        }
+    }
+
+    /// Record B2 fileIds in SwiftData and catalog.json in one catalog session, then
+    /// distribute the catalog. A record deleted while the uploads ran is skipped.
+    private func recordFileIds(_ fileIds: [(image: ImageRecord, fileId: String)]) async {
+        guard !fileIds.isEmpty else { return }
+        do {
+            catalogError = try await syncCoordinator.performCatalogEdit(onWait: {
+                waitingForCatalog = true
+            }) { editor in
+                waitingForCatalog = false
+                let live = fileIds.filter { $0.image.isLive }
+                let bySHA = Dictionary(live.map { ($0.image.sha256, $0.fileId) }, uniquingKeysWith: { _, last in last })
+                let error = await SyncCoordinator.catalogNotUpdated(after: "The files are in B2") {
+                    try await editor.updateImageB2FileIds(bySHA)
+                }
+                // The records only once catalog.json has the IDs: ahead of it, they
+                // disagreed with the catalog, and the sheet called those photos
+                // uploaded until the next hydration erased the IDs again.
+                if error == nil {
+                    for (image, fileId) in live { image.b2FileId = fileId }
+                    try? modelContext.save()
+                }
+                return error
+            }
+        } catch {
+            // Paused while the uploads ran: the files are in B2, unrecorded.
+            catalogError = "The files are in B2, but catalog.json was not updated. \(error.localizedDescription)"
+        }
+        waitingForCatalog = false
+        // Not distributed when the save failed: it would disagree with the catalog on disk.
+        if catalogError == nil {
+            await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false)
         }
     }
 

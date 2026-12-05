@@ -53,9 +53,11 @@ struct SyncCoordinatorTests {
             try? FileManager.default.removeItem(at: root)
         }
 
-        func makeCoordinator(catalogReady: Bool = true) -> SyncCoordinator {
+        /// Pass a fresh `catalogService` to model a relaunch: a new process starts
+        /// with nothing loaded, while defaults and files carry over.
+        func makeCoordinator(catalogReady: Bool = true, catalogService: CatalogService? = nil) -> SyncCoordinator {
             let coordinator = SyncCoordinator(
-                catalogService: catalogService,
+                catalogService: catalogService ?? self.catalogService,
                 backupService: backupService,
                 settingsSyncService: SettingsSyncService(
                     syncURL: root.appendingPathComponent("settings.json"),
@@ -816,6 +818,387 @@ struct SyncCoordinatorTests {
         #expect(coordinator.isCatalogPaused)
     }
 
+    // MARK: - Catalog deleted between launches
+
+    /// The catalog folder was deleted while the app was quit. That looked exactly
+    /// like a fresh install: launch went on from an empty catalog, and the first
+    /// import saved one holding only its own files, which the push then copied
+    /// over every backup. The catalog having been seen at that path before must
+    /// pause launch instead.
+    @Test(.timeLimit(.minutes(1)))
+    func aCatalogDeletedWhileQuitPausesTheNextLaunch() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let first = f.makeCoordinator(catalogReady: false)
+        try await finishes { await first.loadCatalogAtLaunch() }
+        #expect(!first.isCatalogPaused)
+        #expect(try f.container.mainContext.fetchCount(FetchDescriptor<ImageRecord>()) == 1)
+
+        try removeCatalogFiles(at: f.catalogURL)
+        let relaunched = f.makeCoordinator(catalogReady: false, catalogService: CatalogService())
+        try await finishes { await relaunched.loadCatalogAtLaunch() }
+
+        #expect(relaunched.isCatalogPaused)
+        #expect(relaunched.takeCatalogNotice() == .unavailable)
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            try await relaunched.loadCatalogForImport(into: CatalogService())
+        }
+    }
+
+    /// A test process — unit tests hosted in the app by `xcodebuild test`, or a UI
+    /// test — works on a temporary library but the app's real defaults domain. It
+    /// must not record that temporary path as where the catalog lives: that
+    /// replaced the real marker, and a real catalog deleted while the app was quit
+    /// then read as a fresh install again.
+    @Test func aTestProcessDoesNotRememberWhereItsCatalogWas() {
+        #expect(!SyncCoordinator.remembersCatalogInThisProcess)
+    }
+
+    /// The way out with no backup to restore: rebuild catalog.json from this
+    /// Mac's library, which still lists what the lost catalog did. Clears the
+    /// pause; the rebuilt catalog holds the albums, not nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func rebuildingFromTheLibraryEndsAPauseForAMissingCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let first = f.makeCoordinator(catalogReady: false)
+        try await finishes { await first.loadCatalogAtLaunch() }   // hydrates the library
+        try removeCatalogFiles(at: f.catalogURL)
+        let relaunched = f.makeCoordinator(catalogReady: false, catalogService: CatalogService())
+        try await finishes { await relaunched.loadCatalogAtLaunch() }
+        #expect(relaunched.canRebuildCatalog)
+
+        _ = try await finishes { try await relaunched.rebuildCatalogFromLibrary() }
+
+        #expect(!relaunched.isCatalogPaused)
+        #expect(!relaunched.canRebuildCatalog)
+        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
+        #expect(try f.container.mainContext.fetchCount(FetchDescriptor<ImageRecord>()) == 1)
+    }
+
+    /// An empty library — its store reset at the same time catalog.json went
+    /// missing — would rebuild an empty catalog, which the next push copies over
+    /// every backup. Refused; nothing is written.
+    @Test(.timeLimit(.minutes(1)))
+    func anEmptyLibraryIsNotRebuiltIntoAnEmptyCatalog() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)  // seen before, now gone
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.canRebuildCatalog)
+
+        await #expect(throws: SyncCoordinator.NothingToRebuildError.self) {
+            _ = try await finishes { try await coordinator.rebuildCatalogFromLibrary() }
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+        #expect(coordinator.isCatalogPaused)
+    }
+
+    /// Albums left with no photos (deleting an album's last photo keeps its
+    /// record) are not written into a rebuilt catalog, and a library holding only
+    /// such albums is as empty as one holding nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func emptyAlbumsAreLeftOutOfARebuildAndDoNotCountAsContent() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)
+        let context = f.container.mainContext
+        context.insert(AlbumRecord(name: "Emptied", year: "2026", month: "07", day: "28"))
+        try context.save()
+        #expect(SyncCoordinator.catalogFromLibrary(context).years.isEmpty)
+
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        await #expect(throws: SyncCoordinator.NothingToRebuildError.self) {
+            try await finishes { try await coordinator.rebuildCatalogFromLibrary() }
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+    }
+
+    /// The way out when the catalog is missing and the library has nothing to
+    /// rebuild it from: start over as a first install would. Forgets the marker
+    /// and the sidecars left behind (both kept the catalog "expected"), leaves
+    /// the pause, writes no catalog — and a later relaunch is not paused again.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshEndsThePauseWhenTheLibraryIsEmpty() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)
+        try Data("stale".utf8).write(to: Catalog.checksumURL(for: f.catalogURL))
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogPaused)
+        #expect(coordinator.libraryIsEmpty)
+        // What an empty library may still hold: an album with no photos. It does
+        // not outlive the fresh start.
+        let context = f.container.mainContext
+        context.insert(AlbumRecord(name: "Emptied", year: "2026", month: "07", day: "28"))
+        try context.save()
+        // A loaded catalog that lists photos (gone missing mid-session) holds the
+        // only copy of their entries: no fresh start over it.
+        await f.catalogService.addImage(
+            CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
+            toAlbum: "Old", year: "2026", month: "07", day: "28"
+        )
+        await #expect(throws: SyncCoordinator.LoadedCatalogNotEmptyError.self) {
+            try await finishes { try await coordinator.startFreshWithoutCatalog() }
+        }
+        // Only deletion markers left (everything deleted before it went missing):
+        // not the new start's content either, so it is cleared.
+        await f.catalogService.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
+
+        #expect(try await finishes { try await coordinator.startFreshWithoutCatalog() })
+
+        let left = await f.catalogService.currentCatalog()
+        #expect(left.years.isEmpty && left.deletions == nil, "the old catalog would be saved as the new one")
+        #expect(try context.fetchCount(FetchDescriptor<ImageRecord>()) == 0)
+        #expect(try context.fetchCount(FetchDescriptor<AlbumRecord>()) == 0)
+        #expect(!coordinator.isCatalogPaused)
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == nil)
+        #expect(!FileManager.default.fileExists(atPath: Catalog.checksumURL(for: f.catalogURL).path))
+        #expect(!FileManager.default.fileExists(atPath: f.catalogURL.path))
+        let relaunched = f.makeCoordinator(catalogReady: false, catalogService: CatalogService())
+        try await finishes { await relaunched.loadCatalogAtLaunch() }
+        #expect(!relaunched.isCatalogPaused)
+    }
+
+    /// Photos that lost their album memberships (the documented failed migration
+    /// drops every one, records intact) are never "nothing": any record may hold
+    /// the only copy of an encryption nonce, even one with no stored location or
+    /// B2 id (a store rebuilt from a catalog has no locations). A rebuild keeps
+    /// every one — under the album its stored path names, or else under a
+    /// recovery album dated by its import — and the library is empty only with
+    /// no records at all.
+    @Test func everyAlbumLessPhotoIsRebuiltAndNoneCountsAsEmpty() throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let coordinator = f.makeCoordinator()
+        let context = f.container.mainContext
+        #expect(coordinator.libraryIsEmpty)
+
+        let bare = ImageRecord(sha256: "or00", filename: "orphan.heic", sizeBytes: 1)
+        bare.isEncrypted = true
+        bare.encryptionNonce = Data(repeating: 7, count: 12)
+        bare.addedAt = Date(timeIntervalSince1970: 1_785_196_800)   // 2026-07-28 UTC
+        let stored = ImageRecord(sha256: "st00", filename: "kept.heic", sizeBytes: 1)
+        stored.storageLocations = [StorageLocation(volumeID: "vol", relativePath: "2026/07/28/Trip/kept.heic")]
+        context.insert(bare); context.insert(stored)
+        try context.save()
+        #expect(!coordinator.libraryIsEmpty)
+
+        let day = SyncCoordinator.catalogFromLibrary(context).years["2026"]?.months["07"]?.days["28"]
+        #expect(day?.albums["Trip"]?.images.map(\.sha256) == ["st00"])
+        let recovered = day?.albums[SyncCoordinator.recoveredAlbumName]?.images.first
+        #expect(recovered?.sha256 == "or00")
+        #expect(recovered?.encryptionNonce == Data(repeating: 7, count: 12).base64EncodedString())
+    }
+
+    /// Leftover checksum files that cannot be removed keep the catalog "expected",
+    /// and so changes paused. Starting fresh says so rather than report success.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshReportsSidecarsItCannotRemove() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(f.catalogURL.path, forKey: SyncCoordinator.catalogSeenAtPathKey)
+        try Data("stale".utf8).write(to: Catalog.checksumURL(for: f.catalogURL))
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: f.root.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.root.path) }
+
+        await f.catalogService.addImage(
+            CatalogImage(filename: "old.heic", sha256: "ol00", sizeBytes: 1, par2Filename: ""),
+            toAlbum: "Old", year: "2026", month: "07", day: "28"
+        )
+        await f.catalogService.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
+
+        await #expect(throws: SyncCoordinator.StartFreshIncompleteError.self) {
+            try await finishes { try await coordinator.startFreshWithoutCatalog() }
+        }
+        // Nothing else was reset: a half reset let a catalog.json that came back be
+        // overwritten by the next sync from an empty start.
+        #expect(coordinator.isCatalogPaused)
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == f.catalogURL.path)
+        #expect(await f.catalogService.currentCatalog().deletions != nil)
+    }
+
+    /// A test process runs against a temporary library in the real defaults
+    /// domain. Starting fresh there must not clear the marker that protects the
+    /// real catalog: only a marker naming this catalog's path is removed.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshLeavesAnotherCatalogsMarkerAlone() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set("/Users/someone/Pictures/LumiVault/catalog.json", forKey: SyncCoordinator.catalogSeenAtPathKey)
+        try Data("stale".utf8).write(to: Catalog.checksumURL(for: f.catalogURL))   // paused by this
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogPaused)
+
+        #expect(try await finishes { try await coordinator.startFreshWithoutCatalog() })
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == "/Users/someone/Pictures/LumiVault/catalog.json")
+    }
+
+    /// Paused over a stale shared catalog (a refused save), with catalog.json back
+    /// after a remount: rebuilding is not offered — it would only be refused.
+    @Test(.timeLimit(.minutes(1)))
+    func aRebuildIsNotOfferedOnceCatalogJsonIsBack() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        _ = try? await coordinator.performCatalogEdit { editor in
+            try self.removeCatalogFiles(at: f.catalogURL)
+            try await editor.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
+        }
+        #expect(coordinator.canRebuildCatalog)
+
+        try f.seedCatalogOnDisk()
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.isCatalogPaused)
+        #expect(!coordinator.canRebuildCatalog)
+    }
+
+    /// Starting fresh would throw away what the library still lists: refused
+    /// when it holds photos (rebuild instead), and when catalog.json is back.
+    @Test(.timeLimit(.minutes(1)))
+    func startingFreshIsRefusedWithPhotosInTheLibraryOrTheCatalogBack() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        let first = f.makeCoordinator(catalogReady: false)
+        try await finishes { await first.loadCatalogAtLaunch() }      // hydrates one photo
+        try removeCatalogFiles(at: f.catalogURL)
+        let relaunched = f.makeCoordinator(catalogReady: false, catalogService: CatalogService())
+        try await finishes { await relaunched.loadCatalogAtLaunch() }
+
+        await #expect(throws: SyncCoordinator.LibraryNotEmptyError.self) {
+            try await finishes { try await relaunched.startFreshWithoutCatalog() }
+        }
+        #expect(relaunched.isCatalogPaused)
+        #expect(f.defaults.string(forKey: SyncCoordinator.catalogSeenAtPathKey) == f.catalogURL.path)
+
+        try f.seedCatalogOnDisk()                                       // back before a rebuild
+        await #expect(throws: SyncCoordinator.CatalogReturnedError.self) {
+            try await finishes { try await relaunched.rebuildCatalogFromLibrary() }
+        }
+    }
+
+    /// A catalog that went missing mid-session is still loaded, deletion markers
+    /// and all. The rebuild keeps the markers for what the library no longer
+    /// holds, so a merge with another Mac's copy cannot bring back what this Mac
+    /// deleted. A rebuild that finds the catalog back reports it did nothing.
+    @Test(.timeLimit(.minutes(1)))
+    func aRebuildKeepsDeletionMarkersForWhatTheLibraryNoLongerHolds() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try catalog(albums: ["Trip": "aa11", "Old": "oo00"]).save(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }   // hydrates both albums
+
+        // Delete Old: the catalog records a marker, the library drops the records.
+        try await coordinator.performCatalogEdit {
+            try await $0.removeAlbum(name: "Old", year: "2026", month: "07", day: "28")
+        }
+        let context = f.container.mainContext
+        for album in try context.fetch(FetchDescriptor<AlbumRecord>()) where album.name == "Old" {
+            for image in album.images { context.delete(image) }
+            context.delete(album)
+        }
+        try context.save()
+
+        try removeCatalogFiles(at: f.catalogURL)       // gone mid-session
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.canRebuildCatalog)
+        #expect(try await finishes { try await coordinator.rebuildCatalogFromLibrary() })
+
+        let rebuilt = try Catalog.load(from: f.catalogURL)
+        #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
+        #expect(rebuilt.deletions?.map(\.album) == ["Old"])
+
+        // Already back: nothing to rebuild.
+        #expect(try await finishes { try await coordinator.rebuildCatalogFromLibrary() } == false)
+    }
+
+    /// Only markers for items the catalog does not hold survive: one for an item
+    /// it lists would contradict it.
+    @Test func onlyDeletionMarkersForAbsentItemsAreKept() {
+        let catalog = catalog(albums: ["Trip": "aa11"])
+        let marker = { (album: String, sha: String?) in
+            CatalogTombstone(year: "2026", month: "07", day: "28", album: album, sha256: sha, deletedAt: .now)
+        }
+        let kept = SyncCoordinator.tombstones(
+            [marker("Trip", nil), marker("Trip", "aa11"), marker("Trip", "zz99"), marker("Gone", nil)],
+            absentFrom: catalog
+        )
+        #expect(kept?.map { "\($0.album)/\($0.sha256 ?? "*")" } == ["Trip/zz99", "Gone/*"])
+        #expect(SyncCoordinator.tombstones([marker("Trip", nil)], absentFrom: catalog) == nil)
+    }
+
+    /// A catalog rebuilt from the library is the catalog hydration read it from:
+    /// every field the library keeps comes back unchanged. (A photo's own date is
+    /// not one: the library keeps one date per photo, which hydration takes from
+    /// its album, so that is what a rebuilt entry carries.)
+    @Test func aCatalogRebuiltFromTheLibraryMatchesTheOneItWasHydratedFrom() throws {
+        let container = try ModelContainer(
+            for: ImageRecord.self, AlbumRecord.self, VolumeRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let added = Date(timeIntervalSince1970: 1_700_000_000)
+        let plain = CatalogImage(filename: "a.heic", sha256: "aa11", sizeBytes: 10, par2Filename: "a.par2",
+                                 b2FileId: "4_za", addedAt: added)
+        let encrypted = CatalogImage(filename: "b.mov", sha256: "bb22", sizeBytes: 20, par2Filename: "b.par2",
+                                     encryptionAlgorithm: "AES-256-GCM", encryptionKeyId: "key-1",
+                                     encryptionNonce: Data(repeating: 7, count: 12).base64EncodedString(),
+                                     addedAt: added, mediaType: "video", durationSeconds: 3.5)
+        let original = Catalog(version: 1, lastUpdated: added, years: [
+            "2026": CatalogYear(months: ["07": CatalogMonth(days: ["28": CatalogDay(albums: [
+                "Trip": CatalogAlbum(addedAt: added, images: [plain, encrypted]),
+                "Also": CatalogAlbum(addedAt: added, images: [plain]),
+            ])])]),
+            "2025": CatalogYear(months: ["01": CatalogMonth(days: ["02": CatalogDay(albums: [
+                "Old": CatalogAlbum(addedAt: added, images: [encrypted]),
+            ])])]),
+        ])
+        SyncCoordinator.hydrate(catalog: original, into: container.mainContext)
+
+        var rebuilt = SyncCoordinator.catalogFromLibrary(container.mainContext)
+        rebuilt.lastUpdated = original.lastUpdated
+        #expect(rebuilt == original)
+    }
+
+    /// Over a catalog that exists but cannot be decoded, a rebuild would throw
+    /// away what a repair or a newer build might read. Restore is the way out.
+    @Test(.timeLimit(.minutes(1)))
+    func theCatalogIsNotRebuiltOverAnUnreadableOne() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        try f.seedCatalogOnDisk()
+        try breakCatalogBeyondRepair(f)
+        let untouched = try Data(contentsOf: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        #expect(coordinator.isCatalogPaused)
+        #expect(!coordinator.canRebuildCatalog)
+
+        await #expect(throws: SyncCoordinator.CatalogUnavailableError.self) {
+            _ = try await finishes { try await coordinator.rebuildCatalogFromLibrary() }
+        }
+        #expect(try Data(contentsOf: f.catalogURL) == untouched)
+        #expect(coordinator.isCatalogPaused)
+
+        // Deleted after launch: now it is simply missing, and rebuilding applies.
+        try removeCatalogFiles(at: f.catalogURL)
+        coordinator.refreshCatalogPaused()
+        #expect(coordinator.isCatalogPaused)
+        #expect(coordinator.canRebuildCatalog, "a deleted undecodable catalog still blocked the way out")
+    }
+
     /// A restore decides whether it is leaving the paused state — and so whether
     /// to catch iCloud up — once it holds the session. Read before its wait, it
     /// missed a catalog that vanished while it waited, and iCloud never caught up.
@@ -843,6 +1226,49 @@ struct SyncCoordinatorTests {
         // Leaving the (now) paused state catches iCloud up with the restored catalog.
         try await eventually { coordinator.syncStatus == .synced }
         #expect(try albums(at: remoteURL) == ["Restored", "Trip"])
+    }
+
+    /// Two records for one album slot are combined into the rebuilt catalog, not
+    /// one dropped from a catalog that goes on to every backup.
+    @Test func duplicateAlbumRecordsAreCombinedInARebuild() throws {
+        let container = try ModelContainer(
+            for: ImageRecord.self, AlbumRecord.self, VolumeRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let first = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "28")
+        let second = AlbumRecord(name: "Trip", year: "2026", month: "07", day: "28")
+        context.insert(first); context.insert(second)
+        context.insert(ImageRecord(sha256: "aa11", filename: "a.heic", sizeBytes: 1, albums: [first]))
+        context.insert(ImageRecord(sha256: "bb22", filename: "b.heic", sizeBytes: 1, albums: [second]))
+        try context.save()
+
+        let images = SyncCoordinator.catalogFromLibrary(context)
+            .years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.map(\.sha256) ?? []
+        #expect(Set(images) == ["aa11", "bb22"])
+    }
+
+    /// An ordinary restore — not leaving a pause — is a rollback. The next push
+    /// must not merge iCloud's catalog back in and undo it: only leaving a pause
+    /// makes the first push merge again.
+    @Test(.timeLimit(.minutes(1)))
+    func anOrdinaryRestoreIsNotMergedUndoneByTheNextPush() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        f.defaults.set(true, forKey: "iCloudSyncEnabled")
+        let (coordinator, localURL, remoteURL) = try makeSyncingCoordinator(f)
+        try catalog(albums: ["Trip": "aa11", "BadImport": "bb22"]).save(to: localURL)
+        try catalog(albums: ["Trip": "aa11", "BadImport": "bb22"]).save(to: remoteURL)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        try await finishes { await coordinator.performSync() }
+        #expect(!coordinator.isCatalogPaused)
+
+        let backup = f.root.appendingPathComponent("before-bad-import.json")
+        try catalog(albums: ["Trip": "aa11"]).save(to: backup)
+        _ = try await finishes { try await coordinator.restoreCatalog(from: .file(backup)) }
+        try await finishes { await coordinator.pushAfterLocalChange() }
+
+        #expect(try albums(at: remoteURL) == ["Trip"], "the push merged the rolled-back album back in")
     }
 
     /// Several new B2 fileIds are recorded with one save; ids that did not change
