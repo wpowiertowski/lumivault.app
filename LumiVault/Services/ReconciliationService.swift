@@ -244,40 +244,58 @@ actor ReconciliationService {
     /// After a delete removed B2 files: other albums' entries for the surviving
     /// photos that recorded one of them (catalogs written before each entry
     /// recorded its own album's file), relinked to the file at their own album's
-    /// path when it is plainly the photo's — unencrypted and the same size, as a
-    /// stale-id relink requires. Anything else is left for the integrity heal.
+    /// path when it is plainly the photo's — unencrypted, the same size, and no
+    /// other photo of that album has its name — as a stale-id relink requires.
+    /// Anything else is left for the integrity heal.
+    ///
+    /// Dead: what the delete removed, and what the removed album's entries record
+    /// (its files, removed now or by an earlier attempt whose catalog save failed
+    /// — repeated, that delete finds nothing left in B2 to remove).
+    /// `listAlbum` lists one album's files by name: one call per album, not per
+    /// photo — a large album's delete holds the catalog session meanwhile.
     nonisolated static func relinkUpdates(
         after deletedB2FileIds: Set<String>,
         survivors: [SurvivingPhoto],
         catalog: Catalog,
         excludingAlbum removedAlbum: String,
-        lookUp: @Sendable (String) async -> B2FileListing?
+        listAlbum: @Sendable (String) async -> [String: B2FileListing]?
     ) async -> [B2FileIdUpdate] {
-        guard !deletedB2FileIds.isEmpty, !survivors.isEmpty else { return [] }
+        guard !survivors.isEmpty else { return [] }
         let bySHA = Dictionary(survivors.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
-        var targets: [(sha: String, album: String, filename: String, dead: String)] = []
+        var albums: [String: CatalogAlbum] = [:]
         for (y, year) in catalog.years {
             for (m, month) in year.months {
                 for (d, day) in month.days {
-                    for (name, album) in day.albums {
-                        let key = "\(y)/\(m)/\(d)/\(name)"
-                        guard key != removedAlbum else { continue }
-                        for image in album.images {
-                            guard let id = image.b2FileId, deletedB2FileIds.contains(id),
-                                  let photo = bySHA[image.sha256], !photo.isEncrypted else { continue }
-                            targets.append((image.sha256, key, image.filename, id))
-                        }
-                    }
+                    for (name, album) in day.albums { albums["\(y)/\(m)/\(d)/\(name)"] = album }
                 }
             }
         }
+        var dead = deletedB2FileIds
+        for image in albums[removedAlbum]?.images ?? [] where bySHA[image.sha256] != nil {
+            if let id = image.b2FileId { dead.insert(id) }
+        }
+        guard !dead.isEmpty else { return [] }
+
+        var targets: [String: [(sha: String, filename: String, dead: String)]] = [:]
+        for (key, album) in albums where key != removedAlbum {
+            let shasByName = Dictionary(grouping: album.images, by: { $0.filename.lowercased() })
+                .mapValues { Set($0.map(\.sha256)) }
+            for image in album.images {
+                guard let id = image.b2FileId, dead.contains(id),
+                      let photo = bySHA[image.sha256], !photo.isEncrypted,
+                      shasByName[image.filename.lowercased()]?.count == 1 else { continue }
+                targets[key, default: []].append((image.sha256, image.filename, id))
+            }
+        }
         var updates: [B2FileIdUpdate] = []
-        for target in targets.sorted(by: { ($0.sha, $0.album) < ($1.sha, $1.album) }) {
-            guard let file = await lookUp("\(target.album)/\(target.filename)"),
-                  !deletedB2FileIds.contains(file.fileId),
-                  file.contentLength == bySHA[target.sha]?.sizeBytes else { continue }
-            updates.append(B2FileIdUpdate(sha256: target.sha, albumPath: target.album, fileId: file.fileId,
-                                          replacing: target.dead))
+        for album in targets.keys.sorted() {
+            guard let files = await listAlbum(album) else { continue }
+            for target in targets[album] ?? [] {
+                guard let file = files[target.filename], !dead.contains(file.fileId),
+                      file.contentLength == bySHA[target.sha]?.sizeBytes else { continue }
+                updates.append(B2FileIdUpdate(sha256: target.sha, albumPath: album, fileId: file.fileId,
+                                              replacing: target.dead))
+            }
         }
         return updates
     }

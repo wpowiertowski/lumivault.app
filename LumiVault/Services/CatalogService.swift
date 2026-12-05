@@ -153,22 +153,34 @@ actor CatalogService {
     /// entry, and deleting the album holding that file broke the others.
     func recordB2FileIds(_ updates: [B2FileIdUpdate]) {
         guard !updates.isEmpty else { return }
-        let bySHA = Dictionary(updates.map { ($0.sha256, $0) }, uniquingKeysWith: { _, last in last })
-        var hasEntryAtPath = Set<String>()
-        forEachEntry { key, image in
-            if let update = bySHA[image.sha256], update.albumPath == key { hasEntryAtPath.insert(image.sha256) }
+        // Keyed by photo and album: a photo can have an update for each of several
+        // albums (a delete relinking them each to its own file).
+        func key(_ sha: String, _ album: String) -> String { sha + "\u{0}" + album }
+        let exact = Dictionary(updates.map { (key($0.sha256, $0.albumPath), $0) }, uniquingKeysWith: { _, last in last })
+        let bySHA = Dictionary(grouping: updates, by: \.sha256)
+        var hasEntry = Set<String>()
+        forEachEntry { album, image in
+            let k = key(image.sha256, album)
+            if exact[k] != nil { hasEntry.insert(k) }
         }
         let now = Date.now
         var didChange = false
-        mutateEntries { key, image in
-            guard let update = bySHA[image.sha256] else { return }
+        mutateEntries { album, image in
             let newId: String
-            if key == update.albumPath {
+            if let update = exact[key(image.sha256, album)] {
                 newId = update.fileId
-            } else if let replaced = update.replacing, image.b2FileId == replaced {
-                newId = update.fileId
-            } else if !hasEntryAtPath.contains(image.sha256), image.b2FileId == nil {
-                newId = update.fileId
+            } else if let others = bySHA[image.sha256] {
+                // An entry with no update of its own: one holding a replaced (dead)
+                // id takes a live one; with none, one whose album the catalog
+                // doesn't list records it.
+                if let update = others.first(where: { $0.replacing != nil && image.b2FileId == $0.replacing }) {
+                    newId = update.fileId
+                } else if image.b2FileId == nil,
+                          let update = others.first(where: { !hasEntry.contains(key($0.sha256, $0.albumPath)) }) {
+                    newId = update.fileId
+                } else {
+                    return
+                }
             } else {
                 return
             }

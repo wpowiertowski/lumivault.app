@@ -531,7 +531,7 @@ final class SyncCoordinator: @unchecked Sendable {
         func stageRelinks(
             of records: [ImageRecord], deletedB2FileIds: Set<String>, excludingAlbum albumPath: String
         ) async {
-            guard !deletedB2FileIds.isEmpty, let credentials = B2Credentials.load() else { return }
+            guard let credentials = B2Credentials.load() else { return }
             let survivors = records.filter(\.isLive).map {
                 ReconciliationService.SurvivingPhoto(sha256: $0.sha256, isEncrypted: $0.isEncrypted, sizeBytes: $0.sizeBytes)
             }
@@ -539,8 +539,11 @@ final class SyncCoordinator: @unchecked Sendable {
             let updates = await ReconciliationService.relinkUpdates(
                 after: deletedB2FileIds, survivors: survivors,
                 catalog: await coordinator.catalogService.currentCatalog(), excludingAlbum: albumPath
-            ) { path in
-                try? await b2.fileAtPath(fileName: path, bucketId: credentials.bucketId, credentials: credentials)
+            ) { album in
+                guard let files = try? await b2.listAllFiles(bucketId: credentials.bucketId, credentials: credentials,
+                                                             prefix: album + "/") else { return nil }
+                return Dictionary(files.map { (String($0.fileName.dropFirst(album.count + 1)), $0) },
+                                  uniquingKeysWith: { first, _ in first })
             }
             await coordinator.catalogService.recordB2FileIds(updates)
         }
