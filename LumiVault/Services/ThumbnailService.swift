@@ -216,17 +216,23 @@ actor ThumbnailService {
     // MARK: - Private
 
     private func writeThumbnails(from source: CGImageSource, sha256: String) throws {
-        for size in [ThumbnailSize.grid, .list] {
-            let options: [CFString: Any] = [
-                kCGImageSourceThumbnailMaxPixelSize: size.rawValue,
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true
-            ]
+        // Decode the source once, for the grid size; the list size is downscaled
+        // from that. Asking ImageIO for each size separately decoded the full
+        // original twice per photo during import.
+        let options: [CFString: Any] = [
+            kCGImageSourceThumbnailMaxPixelSize: ThumbnailSize.grid.rawValue,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let gridImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw ThumbnailError.generationFailed
+        }
+        let gridOpaque = Self.strippingAlpha(gridImage) ?? gridImage
+        guard let listImage = Self.downscaled(gridOpaque, maxPixelSize: ThumbnailSize.list.rawValue) else {
+            throw ThumbnailError.generationFailed
+        }
 
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                throw ThumbnailError.generationFailed
-            }
-
+        for (size, image) in [(ThumbnailSize.grid, gridOpaque), (.list, listImage)] {
             let destURL = storageURL(for: sha256, size: size)
             try FileManager.default.createDirectory(
                 at: destURL.deletingLastPathComponent(),
@@ -237,9 +243,8 @@ actor ThumbnailService {
                 throw ThumbnailError.writeFailed
             }
 
-            let opaqueImage = Self.strippingAlpha(cgImage) ?? cgImage
             let destOptions: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.65]
-            CGImageDestinationAddImage(dest, opaqueImage, destOptions as CFDictionary)
+            CGImageDestinationAddImage(dest, image, destOptions as CFDictionary)
 
             guard CGImageDestinationFinalize(dest) else {
                 throw ThumbnailError.writeFailed
@@ -248,6 +253,27 @@ actor ThumbnailService {
             let key = NSString(string: "\(size.rawValue)/\(sha256)")
             memoryCache.removeObject(forKey: key)
         }
+    }
+
+    /// `image` scaled so its longer side is `maxPixelSize` (never upscaled), opaque
+    /// RGB — the same bounds rule ImageIO's thumbnail size option applies.
+    nonisolated static func downscaled(_ image: CGImage, maxPixelSize: Int) -> CGImage? {
+        let longest = max(image.width, image.height)
+        let scale = longest > maxPixelSize ? Double(maxPixelSize) / Double(longest) : 1
+        let width = max(1, Int((Double(image.width) * scale).rounded()))
+        let height = max(1, Int((Double(image.height) * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 
     private func storageURL(for sha256: String, size: ThumbnailSize) -> URL {
