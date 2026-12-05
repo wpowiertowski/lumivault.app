@@ -466,6 +466,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             }
         }
 
+        // The B2 file ids this album's catalog entries record, by sha256: a photo
+        // in several albums has a file at each album's path, and the record keeps
+        // one id — not necessarily this album's.
+        let albumB2Ids: [String: String] = needsUpload
+            ? await Self.b2FileIds(inAlbum: settings, of: catalogService.currentCatalog())
+            : [:]
         var uploadTask: Task<Void, Never>?
         if needsUpload, let credentials = settings.b2Credentials {
             uploadTask = Task.detached(priority: .userInitiated) { [self] in
@@ -476,6 +482,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     settings: settings,
                     credentials: credentials,
                     recordsBySHA: recordsBySHA,
+                    albumB2Ids: albumB2Ids,
                     progress: progress
                 )
             }
@@ -543,15 +550,6 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     if item.error == nil {
                         progress.errors.append("Import failed: \(item.originalFilename) — unable to process file")
                     }
-                    continue
-                }
-
-                if item.nameTakenInAlbum {
-                    progress.filesDropped += 1
-                    progress.errors.append(
-                        "\(snap.filename) wasn't added to \(settings.albumName): it's already archived in another "
-                        + "album under that name, and a different photo in this import has the same name here."
-                    )
                     continue
                 }
 
@@ -975,6 +973,14 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         return filename
     }
 
+    nonisolated static func b2FileIds(inAlbum settings: ImportSettings, of catalog: Catalog) -> [String: String] {
+        let images = catalog.years[settings.year]?.months[settings.month]?.days[settings.day]?
+            .albums[settings.albumName]?.images ?? []
+        var ids: [String: String] = [:]
+        for image in images { if let id = image.b2FileId { ids[image.sha256] = id } }
+        return ids
+    }
+
     /// Claim `filename` in the target album for a photo that already has it (a
     /// duplicate keeps its record's name). False when a different photo holds it.
     @MainActor
@@ -1271,15 +1277,17 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 continue
             }
 
-            // Named by content: a duplicate keeps its record's name, which a different
-            // photo in this import may share — named by file, one overwrote the other's
-            // ciphertext before it was copied and uploaded.
-            let encryptedURL = staging.appendingPathComponent(snap.sha256 + ".enc")
+            // In a folder named by content: a duplicate keeps its record's name, which
+            // a different photo in this import may share — side by side, one
+            // overwrote the other's ciphertext before it was copied and uploaded.
+            let encryptedDir = staging.appendingPathComponent(snap.sha256, isDirectory: true)
+            let encryptedURL = encryptedDir.appendingPathComponent(snap.filename + ".enc")
             // Reserve budget for the one-shot seal's peak (~3x file size) so a
             // batch of large videos can't stack their buffers all at once.
             let encWeight = snap.sizeBytes * Constants.Media.encryptionMemoryFactor
             await memoryBudget.acquire(encWeight)
             do {
+                try FileManager.default.createDirectory(at: encryptedDir, withIntermediateDirectories: true)
                 let (nonce, encSize) = try EncryptionService.encryptFileWithKey(
                     at: item.activeFileURL, to: encryptedURL, sha256: snap.sha256, key: encKey,
                     nonce: recordedNonce
@@ -1445,14 +1453,16 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 continue
             }
 
+            // A duplicate whose name another photo holds in this album: that path
+            // is the other photo's.
+            if item.nameTakenInAlbum {
+                await outputCh.send(mutableItem)
+                continue
+            }
             // An archived encrypted photo whose bytes this import could not
             // reproduce (encryption off, or another key): its plaintext is not
             // mirrored under a record that says encrypted. Its existing copies stay
             // where they are, and the album still lists it.
-            if item.nameTakenInAlbum {   // reported by the catalog stage
-                await outputCh.send(mutableItem)
-                continue
-            }
             let sha = snap.sha256
             let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
             if recordIsEncrypted && item.encryptionNonce == nil {
@@ -1557,6 +1567,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         settings: ImportSettings,
         credentials: B2Credentials,
         recordsBySHA: RecordLookup,
+        albumB2Ids: [String: String],
         progress: PhotosImportProgress
     ) async {
         defer { outputCh.finish() }
@@ -1609,10 +1620,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 if let atPath, !recordIsEncrypted, !hasFreshCiphertext {
                     let size = (try? FileManager.default.attributesOfItem(atPath: item.activeFileURL.path)[.size] as? NSNumber)?.int64Value
                     adoptable = atPath.contentLength == size ? atPath : nil
-                } else if let atPath, recordIsEncrypted, !snap.isNew, atPath.fileId == recordedId {
+                } else if let atPath, recordIsEncrypted, !snap.isNew,
+                          atPath.fileId == recordedId || atPath.fileId == albumB2Ids[sha] {
                     // Re-encrypted under its recorded nonce, it is the archived file
-                    // byte for byte — and that file is at the path under its recorded
-                    // id: nothing to upload. (Re-importing an encrypted album used to
+                    // byte for byte — and that file is at the path under an id the
+                    // catalog records for it (this album's entry's, or the record's):
+                    // nothing to upload. (Re-importing an encrypted album used to
                     // upload every photo again.)
                     adoptable = atPath
                 }

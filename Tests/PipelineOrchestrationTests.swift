@@ -351,11 +351,35 @@ struct PipelineOrchestrationTests {
         #expect(Set(try h.records().compactMap(\.b2FileId)) == ids)
     }
 
+    /// The same with the photos in two albums: each album has its own file, and the
+    /// record's one id is one of them — so the other album's re-import compared
+    /// against it, found a different id at its path and uploaded again.
+    @Test func reimportingEncryptedPhotosInTwoAlbumsUploadsNothingAgain() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let b2 = FakeB2Bucket()
+        let urls = try h.makeImages(count: 1)
+        var trip = h.settings(albumName: "Trip", b2: b2)
+        trip.encryptFiles = true
+        var beach = h.settings(albumName: "Beach", b2: b2)
+        beach.encryptFiles = true
+        for settings in [trip, beach, trip, beach] {
+            try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: settings,
+                                                            modelContext: h.context, progress: h.progress)
+        }
+        #expect(b2.uploads.count == 2, "re-imports uploaded \(b2.uploads.count - 2) more")
+    }
+
     /// A duplicate keeps its record's name in every album. In an import where a
     /// different photo has the same name, the two used to share one path on the
     /// volumes and in B2, each overwriting the other. Claimed first, the duplicate
-    /// keeps the name and the other photo is renamed; claimed second, it isn't
-    /// added to the album, which already lists the other photo there.
+    /// keeps the name and the other photo is renamed; claimed second, it joins the
+    /// album without a file at that path, which stays the other photo's — and a
+    /// delete of it from the album leaves that file (`holdsAnotherPhoto`).
     @Test(arguments: [true, false])
     func aDuplicateAndADifferentPhotoWithItsNameDontShareAPath(duplicateFirst: Bool) async throws {
         let h = try PipelineHarness()
@@ -387,8 +411,13 @@ struct PipelineOrchestrationTests {
             #expect(names == ["IMG_1.jpg"])
             #expect(try Data(contentsOf: beach.appendingPathComponent("IMG_1.jpg")) == Data(contentsOf: different),
                     "the duplicate overwrote the other photo's file")
-            #expect(archivedRecord.albums.map(\.name) == ["Trip"], "listed twice under one name in Beach")
-            #expect(progress.errors.contains { $0.contains("wasn't added to Beach") })
+            #expect(Set(archivedRecord.albums.map(\.name)) == ["Trip", "Beach"])
+            #expect(!archivedRecord.storageLocations.contains { $0.relativePath.contains("/Beach/") })
+            let beachAlbum = try #require(archivedRecord.albums.first { $0.name == "Beach" })
+            // Either one's delete from Beach leaves the file there while the other
+            // is listed; the second's removes it.
+            #expect(beachAlbum.holdsAnotherPhoto(named: archivedRecord.filename, besides: archivedRecord))
+            #expect(beachAlbum.holdsAnotherPhoto(named: newRecord.filename, besides: newRecord))
         }
     }
 
