@@ -232,8 +232,9 @@ struct ReconciliationView: View {
     }
 
     private func statusText(_ report: ReconciliationReport) -> String {
+        // Not verified: key not unlocked, a download or read failed, or no nonce recorded.
         let unverified = report.unverifiedEncrypted > 0
-            ? " · \(report.unverifiedEncrypted) encrypted not verified (key locked)" : ""
+            ? " · \(report.unverifiedEncrypted) encrypted not verified" : ""
         if repairResults.isEmpty {
             return "\(report.discrepancies.count) issues found" + unverified
         }
@@ -247,7 +248,7 @@ struct ReconciliationView: View {
         var parts = ["\(report.discrepancies.count) issues found"]
         if repaired > 0 { parts.append("\(repaired) repaired") }
         if failed > 0 { parts.append("\(failed) unrecoverable") }
-        return parts.joined(separator: ", ")
+        return parts.joined(separator: ", ") + unverified
     }
 
     private func repairResultFor(_ discrepancy: Discrepancy) -> RepairResult? {
@@ -573,7 +574,7 @@ struct DiscrepancyRow: View {
 
     /// Like `description`, but without abbreviations — full hashes for mismatches.
     private var detailDescription: String {
-        if case .hashMismatch(let vid, let expected, let actual) = discrepancy.kind {
+        if case .hashMismatch(let vid, let expected, let actual) = discrepancy.kind, actual.count == expected.count {
             return "Hash mismatch on \(volumeName(vid)).\nExpected: \(expected)\nActual: \(actual)"
         }
         return description

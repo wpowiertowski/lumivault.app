@@ -64,10 +64,19 @@ actor ReconciliationService {
                 await MainActor.run { progress.discrepanciesFound = discrepancies.count }
 
                 // Phase 4: Decrypt-check encrypted B2 copies (optional: downloads each).
+                // Every encrypted photo whose recorded id the scan didn't already find
+                // missing or out of date — an older version at its path included: the
+                // name listing shows only the newest, and the old merge could leave a
+                // record on either import's upload.
                 if verifyEncryptedB2 {
-                    let live = Set(b2Files.map(\.fileId))
+                    let alreadyFound = Set(b2Results.compactMap { finding -> String? in
+                        switch finding.kind {
+                        case .danglingB2FileId, .staleB2FileId: finding.sha256
+                        default: nil
+                        }
+                    })
                     let (b2Bad, unverified) = await verifyEncryptedB2Copies(
-                        snapshots.filter { $0.b2FileId.map(live.contains) == true },
+                        snapshots.filter { $0.b2FileId != nil && !alreadyFound.contains($0.sha256) },
                         keyring: keyring, credentials: credentials, progress: progress
                     )
                     discrepancies.append(contentsOf: b2Bad)
@@ -118,6 +127,7 @@ actor ReconciliationService {
                       let data = try? await b2Service.downloadFile(fileId: fileId, credentials: credentials) {
                 if keyring.verifies(data, for: snapshot) == false {
                     found.append(Discrepancy(sha256: snapshot.sha256, filename: snapshot.filename, kind: .b2Undecryptable))
+                    await MainActor.run { progress.discrepanciesFound += 1 }
                 }
             } else {
                 unverified.insert(snapshot.sha256)   // download failed: not known bad
@@ -271,7 +281,9 @@ actor ReconciliationService {
 
                 let fileURL = volume.mountURL.appendingPathComponent(location.relativePath)
                 if snapshot.isEncrypted, FileManager.default.fileExists(atPath: fileURL.path) {
-                    if let data = try? Data(contentsOf: fileURL), let ok = keyring.verifies(data, for: snapshot) {
+                    // Mapped: a video can be gigabytes, and the check holds copies of it.
+                    if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
+                       let ok = keyring.verifies(data, for: snapshot) {
                         if !ok {
                             discrepancies.append(Discrepancy(
                                 sha256: snapshot.sha256,
