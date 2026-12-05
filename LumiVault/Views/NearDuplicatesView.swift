@@ -235,6 +235,12 @@ struct NearDuplicatesView: View {
                     // save is reported, not thrown. The record stays, matching
                     // catalog.json (which still lists the photo), so the delete can
                     // be repeated: dropped, the next reload brought the entry back.
+                    // Also in other albums: an entry of theirs may have recorded the file
+                    // just deleted (one id per photo, before), relinked first.
+                    if image.isLive, image.albums.count > 1 {
+                        await editor.stageRelinks(of: [image], deletedB2FileIds: result.deletedB2FileIds,
+                                                  excludingAlbum: input.albumPath)
+                    }
                     let catalogError = await SyncCoordinator.catalogNotUpdated(then: SyncCoordinator.deleteCanBeRepeated) {
                         try await editor.removeImage(sha256: sha256, albumName: album.name,
                                                      year: album.year, month: album.month, day: album.day)

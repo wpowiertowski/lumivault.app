@@ -140,11 +140,12 @@ actor CatalogService {
     /// Record B2 file ids — each in the entry of the album whose path holds the
     /// file — in one pass over the catalog (B2 Sync can record thousands).
     ///
-    /// The id `replacing` (a dead one a heal replaced) is cleared from the photo's
-    /// other entries: they recorded the same object, which is gone, and another
-    /// album's path holds none of theirs that is known. When no entry is at the
-    /// album path (an album the catalog doesn't list), every entry with no id or
-    /// the replaced one takes it, so the id is recorded somewhere.
+    /// Other entries holding `replacing` (a dead id a heal replaced) take the new,
+    /// live id too — a copy of the same bytes. Cleared instead, the first merge
+    /// with a copy that hadn't seen the heal brought the dead id back (a newer
+    /// entry with no id borrows the older one's). When no entry is at the album
+    /// path (an album the catalog doesn't list), entries with no id take it, so
+    /// it's recorded somewhere.
     ///
     /// Each change stamps the entry's `updatedAt`, so this version wins when a
     /// merge meets a copy still holding the old id; an unchanged id is left alone.
@@ -161,16 +162,12 @@ actor CatalogService {
         var didChange = false
         mutateEntries { key, image in
             guard let update = bySHA[image.sha256] else { return }
-            let newId: String?
-            if hasEntryAtPath.contains(image.sha256) {
-                if key == update.albumPath {
-                    newId = update.fileId
-                } else if let replaced = update.replacing, image.b2FileId == replaced {
-                    newId = nil
-                } else {
-                    return
-                }
-            } else if image.b2FileId == nil || image.b2FileId == update.replacing {
+            let newId: String
+            if key == update.albumPath {
+                newId = update.fileId
+            } else if let replaced = update.replacing, image.b2FileId == replaced {
+                newId = update.fileId
+            } else if !hasEntryAtPath.contains(image.sha256), image.b2FileId == nil {
                 newId = update.fileId
             } else {
                 return

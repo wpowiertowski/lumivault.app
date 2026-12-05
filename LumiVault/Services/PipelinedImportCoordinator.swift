@@ -798,7 +798,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 )
             }
 
-            let delService = DeletionService()
+            let delService = DeletionService(b2Service: b2Service)
             let delProgress = DeletionProgress()
             let result = await delService.deleteImageFiles(
                 images: inputs,
@@ -826,6 +826,25 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             // This is the same cardinality rule the photo-grid, near-duplicate and
             // whole-album delete paths apply via `removeFromAlbum`; this fourth path
             // was missed when membership became many-to-many.
+            // Photos also in other albums: an entry of theirs may have recorded a
+            // file just deleted (one id per photo, before) — relinked to the file
+            // at their own album's path where it's plainly theirs.
+            let survivors = delta.removed.filter { $0.isLive && $0.albums.count > 1 }
+            if let credentials = b2Credentials, !result.deletedB2FileIds.isEmpty {
+                let b2 = b2Service
+                let updates = await ReconciliationService.relinkUpdates(
+                    after: result.deletedB2FileIds,
+                    survivors: survivors.map {
+                        ReconciliationService.SurvivingPhoto(sha256: $0.sha256, isEncrypted: $0.isEncrypted,
+                                                             sizeBytes: $0.sizeBytes)
+                    },
+                    catalog: await catalogService.currentCatalog(), excludingAlbum: albumPath
+                ) { path in
+                    try? await b2.fileAtPath(fileName: path, bucketId: credentials.bucketId, credentials: credentials)
+                }
+                await catalogService.recordB2FileIds(updates)
+            }
+
             var deletedSHAs: [String] = []
             for image in delta.removed {
                 let sha = image.sha256
@@ -840,6 +859,16 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     deletedSHAs.append(sha)
                 }
                 await MainActor.run { progress.currentFile += 1 }
+            }
+            // Survivors may have kept this album's (now deleted) file id: they take
+            // their next album's, by the library's rule.
+            let liveSurvivors = survivors.filter(\.isLive)
+            if !liveSurvivors.isEmpty {
+                let ids = await catalogService.currentCatalog().b2FileIdsByAlbum(for: Set(liveSurvivors.map(\.sha256)))
+                for record in liveSurvivors where record.isLive {
+                    let id = record.libraryB2FileId(from: ids[record.sha256] ?? [:])
+                    if record.b2FileId != id { record.b2FileId = id }
+                }
             }
             try? modelContext.save()
 

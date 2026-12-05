@@ -229,6 +229,11 @@ struct SidebarView: View {
                     // save is reported, not thrown. The album stays, matching
                     // catalog.json (which still lists it), so the delete can be
                     // repeated: dropped, the next reload brought the entry back.
+                    // Photos also in other albums: an entry of theirs may have recorded
+                    // a file just deleted (one id per photo, before), relinked first.
+                    let alsoElsewhere = album.images.filter { $0.isLive && $0.albums.count > 1 }
+                    await editor.stageRelinks(of: alsoElsewhere, deletedB2FileIds: result.deletedB2FileIds,
+                                              excludingAlbum: albumPath)
                     let catalogError = await SyncCoordinator.catalogNotUpdated(then: SyncCoordinator.deleteCanBeRepeated) {
                         try await editor.removeAlbum(name: album.name, year: album.year, month: album.month, day: album.day)
                     }

@@ -234,6 +234,54 @@ actor ReconciliationService {
 
     // MARK: - B2 Scanning (pure function for testability)
 
+    /// A photo the delete keeps (in other albums), as the relink needs it.
+    struct SurvivingPhoto: Sendable {
+        let sha256: String
+        let isEncrypted: Bool
+        let sizeBytes: Int64
+    }
+
+    /// After a delete removed B2 files: other albums' entries for the surviving
+    /// photos that recorded one of them (catalogs written before each entry
+    /// recorded its own album's file), relinked to the file at their own album's
+    /// path when it is plainly the photo's — unencrypted and the same size, as a
+    /// stale-id relink requires. Anything else is left for the integrity heal.
+    nonisolated static func relinkUpdates(
+        after deletedB2FileIds: Set<String>,
+        survivors: [SurvivingPhoto],
+        catalog: Catalog,
+        excludingAlbum removedAlbum: String,
+        lookUp: @Sendable (String) async -> B2FileListing?
+    ) async -> [B2FileIdUpdate] {
+        guard !deletedB2FileIds.isEmpty, !survivors.isEmpty else { return [] }
+        let bySHA = Dictionary(survivors.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        var targets: [(sha: String, album: String, filename: String, dead: String)] = []
+        for (y, year) in catalog.years {
+            for (m, month) in year.months {
+                for (d, day) in month.days {
+                    for (name, album) in day.albums {
+                        let key = "\(y)/\(m)/\(d)/\(name)"
+                        guard key != removedAlbum else { continue }
+                        for image in album.images {
+                            guard let id = image.b2FileId, deletedB2FileIds.contains(id),
+                                  let photo = bySHA[image.sha256], !photo.isEncrypted else { continue }
+                            targets.append((image.sha256, key, image.filename, id))
+                        }
+                    }
+                }
+            }
+        }
+        var updates: [B2FileIdUpdate] = []
+        for target in targets.sorted(by: { ($0.sha, $0.album) < ($1.sha, $1.album) }) {
+            guard let file = await lookUp("\(target.album)/\(target.filename)"),
+                  !deletedB2FileIds.contains(file.fileId),
+                  file.contentLength == bySHA[target.sha]?.sizeBytes else { continue }
+            updates.append(B2FileIdUpdate(sha256: target.sha, albumPath: target.album, fileId: file.fileId,
+                                          replacing: target.dead))
+        }
+        return updates
+    }
+
     /// The catalog updates a heal pass's new B2 ids make: each in the entry of the
     /// album whose path the heal used (the snapshot's), replacing the dead id.
     nonisolated static func b2FileIdUpdates(for heals: [HealResult], snapshots: [ImageSnapshot]) -> [B2FileIdUpdate] {

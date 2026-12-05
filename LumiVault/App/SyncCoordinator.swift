@@ -523,6 +523,28 @@ final class SyncCoordinator: @unchecked Sendable {
             try await coordinator.saveSharedCatalog()
         }
 
+        /// Before a delete's catalog edit: other albums' entries for `records` that
+        /// recorded a B2 file the delete removed are relinked to the file at their
+        /// own album's path (`ReconciliationService.relinkUpdates`). Staged in the
+        /// shared catalog only: the delete's edit saves it, and a failed save
+        /// reloads the catalog from disk, dropping it with the rest.
+        func stageRelinks(
+            of records: [ImageRecord], deletedB2FileIds: Set<String>, excludingAlbum albumPath: String
+        ) async {
+            guard !deletedB2FileIds.isEmpty, let credentials = B2Credentials.load() else { return }
+            let survivors = records.filter(\.isLive).map {
+                ReconciliationService.SurvivingPhoto(sha256: $0.sha256, isEncrypted: $0.isEncrypted, sizeBytes: $0.sizeBytes)
+            }
+            let b2 = B2Service()
+            let updates = await ReconciliationService.relinkUpdates(
+                after: deletedB2FileIds, survivors: survivors,
+                catalog: await coordinator.catalogService.currentCatalog(), excludingAlbum: albumPath
+            ) { path in
+                try? await b2.fileAtPath(fileName: path, bucketId: credentials.bucketId, credentials: credentials)
+            }
+            await coordinator.catalogService.recordB2FileIds(updates)
+        }
+
         /// Set these records' B2 ids from the catalog by the library's rule
         /// (`ImageRecord.libraryB2FileId`) — after a delete, say: a photo still in
         /// other albums may have kept the deleted album's (now dead) file id.
