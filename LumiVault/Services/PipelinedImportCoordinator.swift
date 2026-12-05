@@ -171,6 +171,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         modelContext: ModelContext,
         progress: PhotosImportProgress
     ) async throws {
+        // Before any export from Photos (an iCloud download, maybe), not after.
+        if settings.encryptFiles, await !encryptionService.isKeyAvailable { throw EncryptionKeyLockedError() }
         let staging = try makeStagingDirectory()
         defer { try? FileManager.default.removeItem(at: staging) }
 

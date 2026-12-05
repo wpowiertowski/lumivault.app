@@ -684,7 +684,11 @@ struct PhotosImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
-                    if selectedAlbumIds.count > 1 {
+                    if settings.encryptFiles, await !encryptionService.isKeyAvailable {
+                        // Refused once, before any album starts (each album refused it alike).
+                        progress.phase = .failed
+                        progress.errors.append(PipelinedImportCoordinator.EncryptionKeyLockedError().localizedDescription)
+                    } else if selectedAlbumIds.count > 1 {
                         // Multi-album import — use the user-confirmed values from pendingImports.
                         totalImportAlbums = pendingImports.count
                         progress.beginRun(globalTotalFiles: pendingImports.reduce(0) { $0 + $1.assetCount })
