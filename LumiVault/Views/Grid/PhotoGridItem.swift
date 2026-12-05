@@ -210,6 +210,10 @@ struct PhotoGridItem: View {
         guard recordIsLive, let fileId = image.b2FileId,
               let credentials = B2Credentials.load() else { return false }
 
+        // Not decryptable here (its key isn't unlocked): don't download the whole
+        // original only to fail — every appearance of the cell did, for each photo
+        // synced from a Mac whose key this one hadn't unlocked.
+        if isEncrypted, (try? await encryptionService.key(forKeyId: keyId)) == nil { return false }
         guard let raw = await B2ThumbnailFetcher.shared.fetchOriginal(fileId: fileId, credentials: credentials) else {
             return false
         }
