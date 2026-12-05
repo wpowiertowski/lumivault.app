@@ -2,8 +2,12 @@ import Foundation
 import CryptoKit
 
 actor ReconciliationService {
-    private let b2Service = B2Service()
+    private let b2Service: B2Service
     private let hasher = HasherService()
+
+    init(b2Service: B2Service = B2Service()) {
+        self.b2Service = b2Service
+    }
 
     // The local library is included as a `VolumeSnapshot` by the production call sites (the
     // Integrity views) via `StorageResolver.librarySnapshot()`, so this service stays a pure
@@ -18,10 +22,13 @@ actor ReconciliationService {
         verifyHashes: Bool = false,
         scanOrphans: Bool = true,
         knownB2FileIds: Set<String> = [],
+        keyring: EncryptionKeyring = .empty,
+        verifyEncryptedB2: Bool = false,
         progress: ReconciliationProgress
     ) async -> ReconciliationReport {
         var discrepancies: [Discrepancy] = []
         var scannedB2Files = 0
+        var unverifiedEncrypted = Set<String>()
 
         // Phase 1: Scan volumes (existence check)
         await MainActor.run { progress.phase = .scanningVolumes }
@@ -31,8 +38,11 @@ actor ReconciliationService {
         // Phase 2: Verify file hashes on volumes (optional, slow)
         if verifyHashes {
             await MainActor.run { progress.phase = .verifyingHashes }
-            let hashResults = await verifyFileHashes(snapshots: snapshots, volumes: volumes, progress: progress)
+            let (hashResults, unverified) = await verifyFileHashes(
+                snapshots: snapshots, volumes: volumes, keyring: keyring, progress: progress
+            )
             discrepancies.append(contentsOf: hashResults)
+            unverifiedEncrypted.formUnion(unverified)
         }
 
         // Phase 3: Scan B2
@@ -52,6 +62,26 @@ actor ReconciliationService {
                 }
                 discrepancies.append(contentsOf: b2Results)
                 await MainActor.run { progress.discrepanciesFound = discrepancies.count }
+
+                // Phase 4: Decrypt-check encrypted B2 copies (optional: downloads each).
+                // Every encrypted photo whose recorded id the scan didn't already find
+                // missing or out of date — an older version at its path included: the
+                // name listing shows only the newest, and the old merge could leave a
+                // record on either import's upload.
+                if verifyEncryptedB2 {
+                    let alreadyFound = Set(b2Results.compactMap { finding -> String? in
+                        switch finding.kind {
+                        case .danglingB2FileId, .staleB2FileId: finding.sha256
+                        default: nil
+                        }
+                    })
+                    let (b2Bad, unverified) = await verifyEncryptedB2Copies(
+                        snapshots.filter { $0.b2FileId != nil && !alreadyFound.contains($0.sha256) },
+                        keyring: keyring, credentials: credentials, progress: progress
+                    )
+                    discrepancies.append(contentsOf: b2Bad)
+                    unverifiedEncrypted.formUnion(unverified)
+                }
             } catch {
                 // B2 scan failure is non-fatal — report volume results only
             }
@@ -66,8 +96,46 @@ actor ReconciliationService {
             discrepancies: discrepancies,
             scannedImages: snapshots.count,
             scannedVolumes: volumes.count,
-            scannedB2Files: scannedB2Files
+            scannedB2Files: scannedB2Files,
+            unverifiedEncrypted: unverifiedEncrypted.count
         )
+    }
+
+    /// Download each encrypted photo's B2 copy and check it decrypts with the
+    /// photo's key and nonce. The old field-by-field merge could leave an entry
+    /// with one import's B2 id and another's nonce: the id exists, so the scan
+    /// passed it, yet the photo never decrypted. Photos whose key isn't unlocked
+    /// are returned as unverified, not reported.
+    private func verifyEncryptedB2Copies(
+        _ snapshots: [ImageSnapshot],
+        keyring: EncryptionKeyring,
+        credentials: B2Credentials,
+        progress: ReconciliationProgress
+    ) async -> ([Discrepancy], Set<String>) {
+        let encrypted = snapshots.filter(\.isEncrypted)
+        await MainActor.run {
+            progress.phase = .verifyingB2
+            progress.totalItems = encrypted.count
+            progress.processedItems = 0
+        }
+        var found: [Discrepancy] = []
+        var unverified = Set<String>()
+        for (index, snapshot) in encrypted.enumerated() {
+            if keyring.key(for: snapshot.encryptionKeyId) == nil || snapshot.encryptionNonce == nil {
+                unverified.insert(snapshot.sha256)
+            } else if let fileId = snapshot.b2FileId,
+                      let data = try? await b2Service.downloadFile(fileId: fileId, credentials: credentials) {
+                if keyring.verifies(data, for: snapshot) == false {
+                    found.append(Discrepancy(sha256: snapshot.sha256, filename: snapshot.filename, kind: .b2Undecryptable))
+                    await MainActor.run { progress.discrepanciesFound += 1 }
+                }
+            } else {
+                unverified.insert(snapshot.sha256)   // download failed: not known bad
+            }
+            let done = index + 1
+            await MainActor.run { progress.processedItems = done }
+        }
+        return (found, unverified)
     }
 
     // MARK: - Volume Scanning
@@ -182,12 +250,18 @@ actor ReconciliationService {
 
     // MARK: - Hash Verification
 
+    /// An encrypted photo's copies hold ciphertext, which never hashes to its
+    /// sha256: they're checked by decrypting with its key instead (every one was
+    /// reported corrupted, and auto-repair found no "healthy" copy for any).
+    /// Without its key unlocked, a copy is returned as unverified.
     private func verifyFileHashes(
         snapshots: [ImageSnapshot],
         volumes: [VolumeSnapshot],
+        keyring: EncryptionKeyring,
         progress: ReconciliationProgress
-    ) async -> [Discrepancy] {
+    ) async -> ([Discrepancy], Set<String>) {
         var discrepancies: [Discrepancy] = []
+        var unverified = Set<String>()
         let volumeMap = Dictionary(uniqueKeysWithValues: volumes.map { ($0.volumeID, $0) })
 
         // Count total files to verify for progress
@@ -206,7 +280,24 @@ actor ReconciliationService {
                 }
 
                 let fileURL = volume.mountURL.appendingPathComponent(location.relativePath)
-                if FileManager.default.fileExists(atPath: fileURL.path) {
+                if snapshot.isEncrypted, FileManager.default.fileExists(atPath: fileURL.path) {
+                    // No key or nonce to check with (locked after every launch): not read
+                    // at all — a video is gigabytes, read for nothing.
+                    if keyring.key(for: snapshot.encryptionKeyId) == nil || snapshot.encryptionNonce == nil {
+                        unverified.insert(snapshot.sha256)
+                    } else if let data = try? Data(contentsOf: fileURL), let ok = keyring.verifies(data, for: snapshot) {
+                        if !ok {
+                            discrepancies.append(Discrepancy(
+                                sha256: snapshot.sha256,
+                                filename: snapshot.filename,
+                                kind: .hashMismatch(volumeID: location.volumeID, expected: snapshot.sha256,
+                                                    actual: "doesn't decrypt with its key")
+                            ))
+                        }
+                    } else {
+                        unverified.insert(snapshot.sha256)
+                    }
+                } else if FileManager.default.fileExists(atPath: fileURL.path) {
                     if let actualHash = try? await hasher.sha256(of: fileURL),
                        actualHash != snapshot.sha256 {
                         discrepancies.append(Discrepancy(
@@ -229,7 +320,7 @@ actor ReconciliationService {
             }
         }
 
-        return discrepancies
+        return (discrepancies, unverified)
     }
 
     // MARK: - B2 Scanning (pure function for testability)
@@ -490,6 +581,7 @@ actor ReconciliationService {
         discrepancies: [Discrepancy],
         snapshots: [ImageSnapshot],
         volumes: [VolumeSnapshot],
+        keyring: EncryptionKeyring = .empty,
         progress: ReconciliationProgress
     ) async -> [RepairResult] {
         let hashMismatches = discrepancies.filter {
@@ -559,9 +651,15 @@ actor ReconciliationService {
                 let sourceURL = sourceVolume.mountURL.appendingPathComponent(location.relativePath)
                 guard FileManager.default.fileExists(atPath: sourceURL.path) else { continue }
 
-                // Verify the source is actually healthy
-                guard let sourceHash = try? await hasher.sha256(of: sourceURL),
-                      sourceHash == expectedHash else { continue }
+                // Verify the source is actually healthy: an encrypted photo's by
+                // decrypting it (its ciphertext never hashes to `expectedHash`).
+                if snapshot.isEncrypted {
+                    guard let data = try? Data(contentsOf: sourceURL),
+                          keyring.verifies(data, for: snapshot) == true else { continue }
+                } else {
+                    guard let sourceHash = try? await hasher.sha256(of: sourceURL),
+                          sourceHash == expectedHash else { continue }
+                }
 
                 // Replace corrupted file with healthy copy
                 do {
@@ -590,7 +688,7 @@ actor ReconciliationService {
                         if let repairedData = try redundancy.repair(
                             par2URL: par2URL,
                             corruptedFileURL: corruptedURL
-                        ) {
+                        ), !snapshot.isEncrypted || keyring.verifies(repairedData, for: snapshot) == true {
                             try repairedData.write(to: corruptedURL, options: .atomic)
                             results.append(RepairResult(
                                 sha256: discrepancy.sha256,
@@ -628,7 +726,7 @@ actor ReconciliationService {
     /// session for a heal.
     nonisolated static func isHealable(_ discrepancy: Discrepancy) -> Bool {
         switch discrepancy.kind {
-        case .danglingLocation, .danglingB2FileId, .staleB2FileId: return true
+        case .danglingLocation, .danglingB2FileId, .staleB2FileId, .b2Undecryptable: return true
         default: return false
         }
     }
@@ -644,6 +742,7 @@ actor ReconciliationService {
         snapshots: [ImageSnapshot],
         volumes: [VolumeSnapshot],
         b2Credentials: B2Credentials?,
+        keyring: EncryptionKeyring = .empty,
         progress: ReconciliationProgress
     ) async -> [HealResult] {
         let healable = discrepancies.filter(Self.isHealable)
@@ -684,9 +783,11 @@ actor ReconciliationService {
             if let snapshot = snapshotsByHash[discrepancy.sha256] {
                 switch discrepancy.kind {
                 case .danglingLocation(let volumeID):
-                    results.append(await healVolume(volumeID: volumeID, snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
-                case .danglingB2FileId:
-                    results.append(await healB2(snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
+                    results.append(await healVolume(volumeID: volumeID, snapshot: snapshot, volumeMap: volumeMap,
+                                                    b2Credentials: b2Credentials, keyring: keyring))
+                case .danglingB2FileId, .b2Undecryptable:
+                    results.append(await healB2(snapshot: snapshot, volumeMap: volumeMap,
+                                                b2Credentials: b2Credentials, keyring: keyring))
                 case .staleB2FileId(let currentFileId, let recorded):
                     // Already in B2: record the live id, upload nothing.
                     let outcome: HealResult.Outcome = stillStale(discrepancy, recorded: recorded)
@@ -711,7 +812,8 @@ actor ReconciliationService {
         volumeID targetVolumeID: String,
         snapshot: ImageSnapshot,
         volumeMap: [String: VolumeSnapshot],
-        b2Credentials: B2Credentials?
+        b2Credentials: B2Credentials?,
+        keyring: EncryptionKeyring
     ) async -> HealResult {
         func fail(_ reason: String) -> HealResult {
             HealResult(sha256: snapshot.sha256, filename: snapshot.filename, outcome: .failed(reason))
@@ -738,6 +840,8 @@ actor ReconciliationService {
             if !snapshot.isEncrypted {
                 guard let sourceHash = try? await hasher.sha256(of: sourceURL),
                       sourceHash == snapshot.sha256 else { continue }
+            } else if let data = try? Data(contentsOf: sourceURL), keyring.verifies(data, for: snapshot) == false {
+                continue   // doesn't decrypt with the photo's key: not its bytes
             }
             do {
                 try Self.writeAtomicCopy(from: sourceURL, to: targetURL)
@@ -753,6 +857,9 @@ actor ReconciliationService {
                 let data = try await b2Service.downloadFile(fileId: fileId, credentials: credentials)
                 if !snapshot.isEncrypted, Self.hexSHA256(data) != snapshot.sha256 {
                     return fail("B2 copy failed integrity check")
+                }
+                if keyring.verifies(data, for: snapshot) == false {
+                    return fail("B2 copy doesn't decrypt with the photo's key")
                 }
                 try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
                 try data.write(to: targetURL, options: .atomic)
@@ -770,7 +877,8 @@ actor ReconciliationService {
     private func healB2(
         snapshot: ImageSnapshot,
         volumeMap: [String: VolumeSnapshot],
-        b2Credentials: B2Credentials?
+        b2Credentials: B2Credentials?,
+        keyring: EncryptionKeyring
     ) async -> HealResult {
         func fail(_ reason: String) -> HealResult {
             HealResult(sha256: snapshot.sha256, filename: snapshot.filename, outcome: .failed(reason))
@@ -784,6 +892,8 @@ actor ReconciliationService {
             if !snapshot.isEncrypted {
                 guard let sourceHash = try? await hasher.sha256(of: sourceURL),
                       sourceHash == snapshot.sha256 else { continue }
+            } else if let data = try? Data(contentsOf: sourceURL), keyring.verifies(data, for: snapshot) == false {
+                continue   // doesn't decrypt with the photo's key: re-uploading it would not help
             }
             do {
                 let remotePath = "\(snapshot.albumPath)/\(snapshot.filename)"

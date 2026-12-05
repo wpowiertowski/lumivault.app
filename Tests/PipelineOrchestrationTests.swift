@@ -1067,6 +1067,11 @@ final class FakeB2Bucket: @unchecked Sendable {
     struct File: Equatable { let id: String; let size: Int64 }
     private let lock = NSLock()
     private var latest: [String: File] = [:]
+    /// Stored bytes by file id, for downloads (uploads and `put(_:data:)`).
+    private var bytes: [String: Data] = [:]
+    /// Every version not deleted, the superseded ones included (B2 keeps them;
+    /// the name listing shows only the newest), in upload order.
+    private var versions: [(id: String, name: String, size: Int64)] = []
     private var nextId = 0
     private(set) var uploadedNames: [String] = []
     let key = UUID().uuidString
@@ -1083,6 +1088,17 @@ final class FakeB2Bucket: @unchecked Sendable {
     func file(at name: String) -> File? { lock.withLock { latest[name] } }
     var uploads: [String] { lock.withLock { uploadedNames } }
 
+    /// Put a file with these bytes there directly, as another Mac's upload would.
+    @discardableResult
+    func put(_ name: String, data: Data) -> String {
+        let id = put(name, size: Int64(data.count))
+        lock.withLock { bytes[id] = data }
+        return id
+    }
+
+    /// A file version's bytes, as b2_download_file_by_id serves them.
+    func download(_ id: String) -> Data? { lock.withLock { bytes[id] } }
+
     /// Put a file there directly, as another Mac's upload would.
     @discardableResult
     func put(_ name: String, size: Int64) -> String {
@@ -1090,6 +1106,7 @@ final class FakeB2Bucket: @unchecked Sendable {
             nextId += 1
             let file = File(id: "fake-\(nextId)", size: size)
             latest[name] = file
+            versions.append((file.id, name, size))
             return file.id
         }
     }
@@ -1115,20 +1132,28 @@ final class FakeB2Bucket: @unchecked Sendable {
             let id = body["fileId"] as? String ?? ""
             let name = body["fileName"] as? String ?? ""
             let deleted: Bool = lock.withLock {
-                guard latest[name]?.id == id else { return false }
-                latest[name] = nil
+                // B2 rejects a name that isn't the version's; deleting the newest
+                // brings back the next-newest at that name.
+                guard let index = versions.firstIndex(where: { $0.id == id && $0.name == name }) else { return false }
+                versions.remove(at: index)
+                if latest[name]?.id == id {
+                    latest[name] = versions.last { $0.name == name }.map { File(id: $0.id, size: $0.size) }
+                }
                 return true
             }
             return deleted ? (200, ["fileId": id, "fileName": name]) : (400, ["code": "file_not_present"])
         case let p where p.hasSuffix("/b2_get_file_info"):
             let id = body["fileId"] as? String ?? ""
-            let exists = lock.withLock { latest.values.contains { $0.id == id } }
+            let exists = lock.withLock { versions.contains { $0.id == id } }
             return exists ? (200, ["fileId": id]) : (404, ["code": "not_found"])
         case let p where p.hasSuffix("/up"):
             let name = request.value(forHTTPHeaderField: "X-Bz-File-Name")?.removingPercentEncoding ?? ""
             let size = Int64(request.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
             let id = put(name, size: size)
-            lock.withLock { uploadedNames.append(name) }
+            lock.withLock {
+                uploadedNames.append(name)
+                if let body = request.httpBody { bytes[id] = body }
+            }
             return (200, ["fileId": id, "fileName": name, "contentSha1": "none"])
         default:
             return (400, ["code": "bad_request"])
@@ -1163,6 +1188,17 @@ final class FakeB2Protocol: URLProtocol, @unchecked Sendable {
             }
             stream.close()
             withBody.httpBody = data
+        }
+        if withBody.url?.path.hasSuffix("/b2_download_file_by_id") == true {
+            let id = URLComponents(url: withBody.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "fileId" }?.value ?? ""
+            let data = bucket.download(id)
+            let response = HTTPURLResponse(url: request.url!, statusCode: data == nil ? 404 : 200,
+                                           httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data ?? Data(#"{"code":"not_found"}"#.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
         }
         let (status, json) = bucket.handle(withBody)
         let data = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()

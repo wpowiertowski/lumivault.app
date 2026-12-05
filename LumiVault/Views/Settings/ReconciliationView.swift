@@ -16,6 +16,8 @@ struct ReconciliationView: View {
     @State private var verifyHashes = false
     @State private var repairCorrupted = false
     @State private var healMissing = false
+    @State private var verifyEncryptedB2 = false
+    @Environment(\.encryptionService) private var encryptionService
     /// Set when healing is skipped because catalog changes are paused.
     @State private var healErrorMessage: String?
     /// The heal's catalog session. Cancelled when the view goes away: a heal still
@@ -97,6 +99,13 @@ struct ReconciliationView: View {
                         .disabled(isScanning)
                         .help("When a file is missing from one storage but present in another (another volume or B2), copy it back so every storage target holds it.")
                         .accessibilityIdentifier("integrity.healMissing")
+                    if b2Enabled {
+                        Toggle("Verify encrypted B2 copies", isOn: $verifyEncryptedB2)
+                            .font(Constants.Design.monoCaption)
+                            .toggleStyle(.checkbox)
+                            .disabled(isScanning)
+                            .help("Download each encrypted photo from B2 and check it decrypts with its key. Finds copies paired with the wrong nonce by older versions' merges. Downloads every encrypted photo.")
+                    }
                 }
                 Spacer()
                 Button(isScanning ? "Scanning..." : "Scan") { startScan() }
@@ -223,8 +232,11 @@ struct ReconciliationView: View {
     }
 
     private func statusText(_ report: ReconciliationReport) -> String {
+        // Not verified: key not unlocked, a download or read failed, or no nonce recorded.
+        let unverified = report.unverifiedEncrypted > 0
+            ? " · \(report.unverifiedEncrypted) encrypted not verified" : ""
         if repairResults.isEmpty {
-            return "\(report.discrepancies.count) issues found"
+            return "\(report.discrepancies.count) issues found" + unverified
         }
         let repaired = repairResults.filter {
             switch $0.outcome {
@@ -236,7 +248,7 @@ struct ReconciliationView: View {
         var parts = ["\(report.discrepancies.count) issues found"]
         if repaired > 0 { parts.append("\(repaired) repaired") }
         if failed > 0 { parts.append("\(failed) unrecoverable") }
-        return parts.joined(separator: ", ")
+        return parts.joined(separator: ", ") + unverified
     }
 
     private func repairResultFor(_ discrepancy: Discrepancy) -> RepairResult? {
@@ -262,7 +274,9 @@ struct ReconciliationView: View {
                 storageLocations: image.storageLocations,
                 albumPath: image.primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" } ?? "",
                 isEncrypted: image.isEncrypted,
-                sizeBytes: image.sizeBytes
+                sizeBytes: image.sizeBytes,
+                encryptionNonce: image.encryptionNonce,
+                encryptionKeyId: image.encryptionKeyId
             )
         }
 
@@ -279,14 +293,19 @@ struct ReconciliationView: View {
         let verifyHashes = self.verifyHashes
         let shouldRepair = self.repairCorrupted
         let shouldHeal = self.healMissing
+        let verifyEncryptedB2 = self.verifyEncryptedB2 && b2Creds != nil
 
         Task { @MainActor in
+            // Each photo's copies are checked with the key it names.
+            let keyring = await encryptionService.keyring()
             var result = await reconciliationService.reconcile(
                 snapshots: snapshots,
                 volumes: allTargets,
                 b2Credentials: b2Creds,
                 verifyHashes: verifyHashes,
                 knownB2FileIds: await syncCoordinator.catalogB2FileIds(),
+                keyring: keyring,
+                verifyEncryptedB2: verifyEncryptedB2,
                 progress: progress
             )
 
@@ -296,6 +315,7 @@ struct ReconciliationView: View {
                     discrepancies: result.discrepancies,
                     snapshots: snapshots,
                     volumes: allTargets,
+                    keyring: keyring,
                     progress: progress
                 )
                 self.repairResults = repairs
@@ -332,6 +352,7 @@ struct ReconciliationView: View {
                                 snapshots: liveSnapshots,
                                 volumes: allTargets,
                                 b2Credentials: b2Creds,
+                                keyring: keyring,
                                 progress: progress
                             )
                         }.value
@@ -365,6 +386,8 @@ struct ReconciliationView: View {
                         b2Credentials: b2Creds,
                         verifyHashes: verifyHashes,
                         knownB2FileIds: await syncCoordinator.catalogB2FileIds(),
+                        keyring: keyring,
+                        verifyEncryptedB2: verifyEncryptedB2,
                         progress: progress
                     )
                 }
@@ -416,7 +439,9 @@ struct ReconciliationView: View {
                 storageLocations: image.storageLocations,
                 albumPath: image.primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" } ?? "",
                 isEncrypted: image.isEncrypted,
-                sizeBytes: image.sizeBytes
+                sizeBytes: image.sizeBytes,
+                encryptionNonce: image.encryptionNonce,
+                encryptionKeyId: image.encryptionKeyId
             )
         }
     }
@@ -436,6 +461,7 @@ struct ReconciliationView: View {
         var orphansB2: [Discrepancy] = []
         var missing: [Discrepancy] = []
         var hashMismatches: [Discrepancy] = []
+        var undecryptableB2: [Discrepancy] = []
 
         for d in discrepancies {
             switch d.kind {
@@ -446,6 +472,7 @@ struct ReconciliationView: View {
             case .orphanInB2: orphansB2.append(d)
             case .missingFromVolume: missing.append(d)
             case .hashMismatch: hashMismatches.append(d)
+            case .b2Undecryptable: undecryptableB2.append(d)
             }
         }
 
@@ -455,6 +482,7 @@ struct ReconciliationView: View {
         if !orphansVolume.isEmpty { groups.append(.init(title: "Untracked on Volume", items: orphansVolume)) }
         if !danglingB2.isEmpty { groups.append(.init(title: "Missing from B2", items: danglingB2)) }
         if !staleB2.isEmpty { groups.append(.init(title: "Out-of-Date B2 File ID", items: staleB2)) }
+        if !undecryptableB2.isEmpty { groups.append(.init(title: "Doesn't Decrypt in B2", items: undecryptableB2)) }
         if !orphansB2.isEmpty { groups.append(.init(title: "Untracked in B2", items: orphansB2)) }
         if !missing.isEmpty { groups.append(.init(title: "Not Mirrored", items: missing)) }
         return groups
@@ -546,7 +574,7 @@ struct DiscrepancyRow: View {
 
     /// Like `description`, but without abbreviations — full hashes for mismatches.
     private var detailDescription: String {
-        if case .hashMismatch(let vid, let expected, let actual) = discrepancy.kind {
+        if case .hashMismatch(let vid, let expected, let actual) = discrepancy.kind, actual.count == expected.count {
             return "Hash mismatch on \(volumeName(vid)).\nExpected: \(expected)\nActual: \(actual)"
         }
         return description
@@ -563,7 +591,7 @@ struct DiscrepancyRow: View {
         case .danglingLocation, .danglingB2FileId, .staleB2FileId: return "exclamationmark.triangle"
         case .orphanOnVolume, .orphanInB2: return "questionmark.circle"
         case .missingFromVolume: return "arrow.right.circle"
-        case .hashMismatch: return "xmark.shield"
+        case .hashMismatch, .b2Undecryptable: return "xmark.shield"
         }
     }
 
@@ -578,7 +606,7 @@ struct DiscrepancyRow: View {
         case .danglingLocation, .danglingB2FileId, .staleB2FileId: return .orange
         case .orphanOnVolume, .orphanInB2: return .yellow
         case .missingFromVolume: return .blue
-        case .hashMismatch: return .red
+        case .hashMismatch, .b2Undecryptable: return .red
         }
     }
 
@@ -590,7 +618,10 @@ struct DiscrepancyRow: View {
         case .staleB2FileId: "Recorded B2 file ID is gone; the file is in the bucket under a new ID"
         case .orphanInB2(_, let name): "In B2 as \(name), not tracked in catalog"
         case .missingFromVolume(let vid): "Not mirrored to \(volumeName(vid))"
+        case .hashMismatch(let vid, let expected, let actual) where actual.count != expected.count:
+            "Corrupted on \(volumeName(vid)): \(actual)"
         case .hashMismatch(let vid, let expected, let actual): "Hash mismatch on \(volumeName(vid)): expected \(String(expected.prefix(8)))… got \(String(actual.prefix(8)))…"
+        case .b2Undecryptable: "The B2 copy doesn't decrypt with this photo's key"
         }
     }
 
