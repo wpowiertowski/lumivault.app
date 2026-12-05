@@ -2130,6 +2130,7 @@ struct SyncCoordinatorTests {
         func d(_ kind: DiscrepancyKind) -> Discrepancy { Discrepancy(sha256: "s", filename: "f", kind: kind) }
         #expect(ReconciliationService.isHealable(d(.danglingLocation(volumeID: "v"))))
         #expect(ReconciliationService.isHealable(d(.danglingB2FileId)))
+        #expect(ReconciliationService.isHealable(d(.staleB2FileId(currentFileId: "live"))))
         #expect(!ReconciliationService.isHealable(d(.orphanOnVolume(volumeID: "v", path: "p"))))
         #expect(!ReconciliationService.isHealable(d(.orphanInB2(fileId: "i", fileName: "n"))))
         #expect(!ReconciliationService.isHealable(d(.missingFromVolume(volumeID: "v"))))

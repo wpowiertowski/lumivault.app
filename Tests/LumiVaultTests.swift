@@ -227,6 +227,192 @@ struct CatalogServiceMergeTests {
         let images = catalog.years["2025"]?.months["01"]?.days["01"]?.albums["Album"]?.images ?? []
         #expect(images.count == 1)
     }
+
+    // MARK: Newest version wins
+
+    private func oneAlbum(_ images: [CatalogImage], albumAdded: Date, deletions: [CatalogTombstone]? = nil) -> Catalog {
+        var catalog = Catalog(version: 1, lastUpdated: albumAdded, years: ["2026": CatalogYear(months: ["07": CatalogMonth(
+            days: ["28": CatalogDay(albums: ["Trip": CatalogAlbum(addedAt: albumAdded, images: images)])]
+        )])])
+        catalog.deletions = deletions
+        return catalog
+    }
+
+    private func tripImages(_ catalog: Catalog) -> [String: CatalogImage] {
+        let images = catalog.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images ?? []
+        return Dictionary(uniqueKeysWithValues: images.map { ($0.sha256, $0) })
+    }
+
+    /// The reported bug: an album deleted and re-imported on one Mac, then merged
+    /// on a Mac still holding the album from before the delete. Field-by-field
+    /// reconciling kept whichever b2FileId sorted higher — often the deleted
+    /// object's, so the photo could not load from B2 — and pushed that back to
+    /// every Mac. The re-imported entries are the newer version and win whole, in
+    /// either merge direction, whichever way the ids happen to sort.
+    @Test func aReimportedAlbumKeepsItsNewB2FileIdsWhicheverWayTheySort() async throws {
+        let before = Date(timeIntervalSince1970: 1_700_000_000)
+        let deletedAt = before.addingTimeInterval(100)
+        let readdedAt = before.addingTimeInterval(200)
+        let ids = [("4_z_f001_old", "4_z_f999_new"), ("4_z_f999_old", "4_z_f001_new"), ("4_z_fAAA_old", "4_z_fAAB_new")]
+        let old = ids.enumerated().map { i, pair in
+            CatalogImage(filename: "p\(i).heic", sha256: "s\(i)", sizeBytes: 10, par2Filename: "p\(i).par2",
+                         b2FileId: pair.0, addedAt: before)
+        }
+        let readded = ids.enumerated().map { i, pair in
+            CatalogImage(filename: "p\(i).heic", sha256: "s\(i)", sizeBytes: 10, par2Filename: "p\(i).par2",
+                         b2FileId: pair.1, addedAt: readdedAt)
+        }
+        let tombstone = CatalogTombstone(year: "2026", month: "07", day: "28", album: "Trip", sha256: nil, deletedAt: deletedAt)
+        let stale = oneAlbum(old, albumAdded: before)
+        let current = oneAlbum(readded, albumAdded: readdedAt, deletions: [tombstone])
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("merge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func merged(local: Catalog, remote: Catalog) async throws -> Catalog {
+            let url = dir.appendingPathComponent("\(UUID().uuidString).json")
+            try local.save(to: url)
+            let service = CatalogService()
+            try await service.load(from: url)
+            return await service.merge(remote: remote)
+        }
+
+        for result in [try await merged(local: stale, remote: current), try await merged(local: current, remote: stale)] {
+            let images = tripImages(result)
+            #expect(images.count == ids.count, "the re-imported album lost photos")
+            for (i, pair) in ids.enumerated() {
+                #expect(images["s\(i)"]?.b2FileId == pair.1, "kept the deleted object's id \(pair.0)")
+            }
+        }
+    }
+
+    /// A heal records a new fileId on an entry whose `addedAt` every copy shares.
+    /// Its `updatedAt` stamp makes it the newer version, so it beats a copy still
+    /// holding the old, dead id — even one that sorts higher.
+    @Test func aHealedB2FileIdWinsOverAStaleCopy() async throws {
+        let added = Date(timeIntervalSince1970: 1_700_000_000)
+        let original = CatalogImage(filename: "a.heic", sha256: "aa", sizeBytes: 1, par2Filename: "",
+                                    b2FileId: "4_z_zzz_dead", addedAt: added)
+        let service = CatalogService()
+        await service.addImage(original, toAlbum: "Trip", year: "2026", month: "07", day: "28")
+        await service.updateImageB2FileId(sha256: "aa", b2FileId: "4_z_aaa_live")
+
+        let merged = await service.merge(remote: oneAlbum([original], albumAdded: added))
+
+        let image = tripImages(merged)["aa"]
+        #expect(image?.b2FileId == "4_z_aaa_live")
+        #expect(image?.updatedAt != nil)
+        // Every album entry of the photo gets it: the library keeps one id per
+        // photo, and entries left disagreeing were undone by the next hydration.
+        await service.addImage(original, toAlbum: "Beach", year: "2026", month: "07", day: "29")
+        await service.updateImageB2FileIds(["aa": "4_z_new"])
+        let all = await service.currentCatalog()
+        #expect(all.years["2026"]?.months["07"]?.days["29"]?.albums["Beach"]?.images.first?.b2FileId == "4_z_new")
+        #expect(tripImages(all)["aa"]?.b2FileId == "4_z_new")
+        // Re-recording the same id is no change, and no new stamp.
+        let stamp = tripImages(all)["aa"]?.updatedAt
+        await service.updateImageB2FileId(sha256: "aa", b2FileId: "4_z_new")
+        #expect(tripImages(await service.currentCatalog())["aa"]?.updatedAt == stamp)
+    }
+
+    /// Copies of one version (equal dates, or legacy entries with none) still
+    /// reconcile field by field, commutatively — the rule that stops two Macs
+    /// re-pushing their own copy forever. Different versions reconcile the same
+    /// whichever side is `self`, with each date at its latest.
+    @Test func reconcilingStaysCommutativeAcrossAndWithinVersions() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let legacyA = CatalogImage(filename: "a.heic", sha256: "s", sizeBytes: 1, par2Filename: "", b2FileId: "id-a")
+        let legacyB = CatalogImage(filename: "a.heic", sha256: "s", sizeBytes: 1, par2Filename: "", b2FileId: "id-b")
+        #expect(legacyA.reconciled(with: legacyB) == legacyB.reconciled(with: legacyA))
+        #expect(legacyA.reconciled(with: legacyB).b2FileId == "id-b")
+
+        // Same version, sub-second precision lost in a round trip: field by field.
+        var sameA = legacyA; sameA.addedAt = t0.addingTimeInterval(0.4)
+        var sameB = legacyB; sameB.addedAt = t0
+        #expect(sameA.reconciled(with: sameB).b2FileId == "id-b")
+
+        var older = legacyB; older.addedAt = t0
+        var newer = legacyA; newer.addedAt = t0; newer.updatedAt = t0.addingTimeInterval(60)
+        let ab = older.reconciled(with: newer), ba = newer.reconciled(with: older)
+        #expect(ab == ba)
+        #expect(ab.b2FileId == "id-a")
+        #expect(ab.addedAt == t0 && ab.updatedAt == t0.addingTimeInterval(60))
+
+        // An independent later import of the same photo with no B2 id (B2 off on
+        // that Mac) does not undo the other Mac's upload.
+        var uploaded = legacyA; uploaded.addedAt = t0
+        var laterNoB2 = legacyA; laterNoB2.addedAt = t0.addingTimeInterval(120); laterNoB2.b2FileId = nil
+        #expect(uploaded.reconciled(with: laterNoB2).b2FileId == "id-a")
+        #expect(laterNoB2.reconciled(with: uploaded) == uploaded.reconciled(with: laterNoB2))
+
+        // But an id never moves without its encryption: an object encrypted with
+        // one nonce does not decrypt with another copy's fields.
+        var encryptedUpload = uploaded
+        encryptedUpload.encryptionAlgorithm = "AES-256-GCM"; encryptedUpload.encryptionKeyId = "k"
+        encryptedUpload.encryptionNonce = "nonce-a"
+        var laterOtherNonce = laterNoB2
+        laterOtherNonce.encryptionAlgorithm = "AES-256-GCM"; laterOtherNonce.encryptionKeyId = "k"
+        laterOtherNonce.encryptionNonce = "nonce-b"
+        let mixed = encryptedUpload.reconciled(with: laterOtherNonce)
+        #expect(mixed.b2FileId == nil && mixed.encryptionNonce == "nonce-b")
+        #expect(laterOtherNonce.reconciled(with: encryptedUpload) == mixed)
+        #expect(encryptedUpload.reconciled(with: laterNoB2).b2FileId == nil, "unencrypted later copy took an encrypted object's id")
+
+        // A dated copy (a re-import, a heal) is newer than an undated legacy one.
+        var dated = legacyA; dated.addedAt = t0
+        #expect(legacyB.reconciled(with: dated).b2FileId == "id-a")
+        #expect(dated.reconciled(with: legacyB) == legacyB.reconciled(with: dated))
+        var healedLegacy = legacyA; healedLegacy.updatedAt = t0
+        #expect(legacyB.reconciled(with: healedLegacy).b2FileId == "id-a")
+
+        // A later import beats a heal stamped later on a copy of an earlier one:
+        // the stale copy, healed after the album was deleted and re-imported
+        // elsewhere, must not displace the re-import (or its encryption).
+        var staleHealed = legacyB; staleHealed.addedAt = t0; staleHealed.updatedAt = t0.addingTimeInterval(500)
+        staleHealed.encryptionNonce = "nonce-old"
+        var reimport = legacyA; reimport.addedAt = t0.addingTimeInterval(300); reimport.encryptionNonce = "nonce-new"
+        let winner = staleHealed.reconciled(with: reimport)
+        #expect(winner.b2FileId == "id-a" && winner.encryptionNonce == "nonce-new")
+        #expect(reimport.reconciled(with: staleHealed) == winner)
+
+        // Merge order does not matter across three versions: the newer copy keeps
+        // its own dates, so the version picked is a plain maximum. (It took the
+        // older copy's later updatedAt, and two Macs merging these in different
+        // orders ended on equal versions with different ids.)
+        var a = legacyA; a.addedAt = t0; a.updatedAt = t0.addingTimeInterval(500); a.b2FileId = "X"
+        var b = legacyA; b.addedAt = t0.addingTimeInterval(300); b.b2FileId = "R"
+        var c = legacyA; c.addedAt = t0.addingTimeInterval(300); c.updatedAt = t0.addingTimeInterval(450); c.b2FileId = "R2"
+        #expect(a.reconciled(with: b).reconciled(with: c) == a.reconciled(with: b.reconciled(with: c)))
+        #expect(a.reconciled(with: b).reconciled(with: c).b2FileId == "R2")
+    }
+
+    /// `updated_at` is optional: omitted when nil (a catalog with no heals keeps
+    /// its exact pre-change shape), round-tripped when set, and a catalog written
+    /// before it existed still decodes.
+    @Test func updatedAtIsAnOptionalBackwardsCompatibleKey() throws {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let plain = CatalogImage(filename: "a.heic", sha256: "s", sizeBytes: 1, par2Filename: "", addedAt: t0)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let plainJSON = String(decoding: try encoder.encode(plain), as: UTF8.self)
+        #expect(!plainJSON.contains("updated_at"))
+
+        var healed = plain; healed.updatedAt = t0.addingTimeInterval(60)
+        #expect(try decoder.decode(CatalogImage.self, from: encoder.encode(healed)).updatedAt == healed.updatedAt)
+
+        // Sync compares content at the second precision catalog.json stores: an
+        // in-memory stamp and its round trip are the same content, or every sync
+        // after a heal would see a change and rewrite iCloud forever.
+        var stamped = oneAlbum([plain], albumAdded: t0)
+        stamped.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images[0].updatedAt = t0.addingTimeInterval(60.7)
+        let roundTripped = try decoder.decode(Catalog.self, from: encoder.encode(stamped))
+        #expect(stamped.contentEquals(roundTripped))
+
+        let older = #"{"filename":"a.heic","sha256":"s","size_bytes":1,"par2_filename":"","b2_file_id":"x"}"#
+        let decoded = try decoder.decode(CatalogImage.self, from: Data(older.utf8))
+        #expect(decoded.updatedAt == nil && decoded.b2FileId == "x")
+    }
+
 }
 
 // MARK: - HasherService Tests
@@ -1293,6 +1479,93 @@ struct ReconciliationDiffTests {
         #expect(danglingCount == 1)
         #expect(orphanCount == 1)
     }
+
+    /// A recorded fileId that B2 no longer has, with the photo's file in B2 under
+    /// another id (a re-upload whose id the catalog lost). It used to pass as
+    /// fine — loads from B2 kept failing on the dead id, and the live file was
+    /// listed as untracked. It is a stale id, healed by relinking, and the live
+    /// file is the photo's, not an orphan.
+    @Test func diffB2FlagsAStaleIdWhoseFileIsInB2UnderANewOne() async {
+        let spec = TestFixtures.files[0]
+        let snapshot = ImageSnapshot(sha256: spec.sha256, filename: spec.name, par2Filename: "", b2FileId: "b2-dead",
+                                     storageLocations: [], albumPath: spec.albumPath, sizeBytes: Int64(spec.size))
+        let b2Files = [B2FileListing(fileId: "b2-live", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))]
+
+        let result = ReconciliationService.diffB2(snapshots: [snapshot], b2Files: b2Files)
+        #expect(result.count == 1, "\(result.map(\.kind))")
+        guard case .staleB2FileId(let current) = result.first?.kind else {
+            Issue.record("Expected .staleB2FileId, got \(String(describing: result.first?.kind))")
+            return
+        }
+        #expect(current == "b2-live")
+
+        // The heal records the live id, uploading nothing (no credentials needed).
+        let heals = await ReconciliationService().healReplicas(
+            discrepancies: result, snapshots: [snapshot], volumes: [], b2Credentials: nil,
+            progress: ReconciliationProgress()
+        )
+        #expect(heals.first?.outcome.b2FileIdToRecord == "b2-live")
+        if case .relinkedB2 = heals.first?.outcome {} else {
+            Issue.record("Expected .relinkedB2, got \(String(describing: heals.first?.outcome))")
+        }
+    }
+
+    /// The name listing shows only each name's latest version, so a recorded id
+    /// missing from it may be a live older version. A finding is dropped only when
+    /// B2 says the recorded id exists (then the newest file at the path is reported
+    /// untracked); confirmed gone, or could not tell, it stands — a scan must not
+    /// come back clean because B2 did not answer.
+    @Test func b2FindingsNeedTheRecordedIdConfirmedGone() async {
+        let spec = TestFixtures.files[0]
+        let listedSnap = ImageSnapshot(sha256: "listed", filename: spec.name, par2Filename: "", b2FileId: "old-version",
+                                       storageLocations: [], albumPath: spec.albumPath, sizeBytes: Int64(spec.size))
+        let unlistedSnap = ImageSnapshot(sha256: "unlisted", filename: "other.heic", par2Filename: "", b2FileId: "gone",
+                                         storageLocations: [], albumPath: spec.albumPath)
+        let listing = B2FileListing(fileId: "latest", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))
+        let found = ReconciliationService.diffB2(snapshots: [listedSnap, unlistedSnap], b2Files: [listing])
+            .filter { $0.sha256 != "" }
+        #expect(found.count == 2)
+
+        func kept(_ answer: Bool?) async -> Set<String> {
+            Set(await ReconciliationService.confirmingGone(found, snapshots: [listedSnap, unlistedSnap], b2Files: [listing]) { _ in answer }
+                .map(\.sha256))
+        }
+        // Old version still exists: the finding goes, and the newest file at the
+        // path is reported untracked (sha256 ""), as before.
+        #expect(await kept(true) == ["unlisted", ""])
+        // Confirmed gone, or could not tell (B2 unreachable): the finding stays —
+        // a repair scan must not come back clean because B2 did not answer.
+        #expect(await kept(false) == ["listed", "unlisted"])
+        // Could not tell: the newest file at the path, not relinked, is reported
+        // untracked too — once a heal re-uploads over it, no scan lists it again.
+        #expect(await kept(nil) == ["listed", "unlisted", ""])
+        // Unconfirmed, a stale finding is not relinked: it becomes "missing", for
+        // the heal to re-upload the local replica.
+        let unconfirmed = await ReconciliationService.confirmingGone(found, snapshots: [listedSnap, unlistedSnap], b2Files: [listing]) { _ in nil }
+        #expect(unconfirmed.first { $0.sha256 == "listed" }?.kind == .danglingB2FileId)
+        #expect(unconfirmed.contains { $0.kind == .orphanInB2(fileId: "latest", fileName: listing.fileName) })
+    }
+
+    /// B2's listing shows only a name's latest version, so a file at the path
+    /// may be another upload. Relinked only when it is plainly the photo's: not
+    /// encrypted (another upload may use another nonce) and the same size.
+    /// Otherwise the recorded id is reported missing, for the heal to re-upload
+    /// the local replica — not passed as fine, which left the photo unloadable.
+    @Test func diffB2RelinksOnlyAnUnencryptedFileOfTheRightSize() {
+        let spec = TestFixtures.files[0]
+        let listing = B2FileListing(fileId: "b2-live", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))
+        func snapshot(encrypted: Bool, size: Int64?) -> ImageSnapshot {
+            ImageSnapshot(sha256: spec.sha256, filename: spec.name, par2Filename: "", b2FileId: "b2-dead",
+                          storageLocations: [], albumPath: spec.albumPath, isEncrypted: encrypted, sizeBytes: size)
+        }
+        for s in [snapshot(encrypted: true, size: Int64(spec.size)), snapshot(encrypted: false, size: Int64(spec.size) + 1),
+                  snapshot(encrypted: false, size: nil)] {
+            let kinds = ReconciliationService.diffB2(snapshots: [s], b2Files: [listing]).map(\.kind)
+            #expect(!kinds.contains { if case .staleB2FileId = $0 { true } else { false } }, "\(kinds)")
+            #expect(kinds.contains(.danglingB2FileId), "\(kinds)")
+        }
+    }
+
 }
 
 // MARK: - Volume Scan Tests

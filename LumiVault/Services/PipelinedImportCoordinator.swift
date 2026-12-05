@@ -1484,6 +1484,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             progress.currentFile = 0
             progress.activeStages.insert(.uploading)
         }
+        var uploadsProcessed = 0
 
         for await item in inputCh.stream {
             await inputCh.consumed()
@@ -1497,14 +1498,36 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
             let remotePath = "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)/\(snap.filename)"
 
+            uploadsProcessed += 1
+            let processed = uploadsProcessed
             do {
-                let alreadyExists = try await self.b2Service.fileExists(
+                // One lookup answers both "is something at the path" and its size.
+                let atPath = try await self.b2Service.fileAtPath(
                     fileName: remotePath,
                     bucketId: credentials.bucketId,
                     credentials: credentials
                 )
 
-                if !alreadyExists {
+                // Adopt what is already at the path only when it is plainly this
+                // file: unencrypted, and the size of the bytes about to be uploaded.
+                // An encrypted one there may be another import's bytes under another
+                // nonce, and an unencrypted photo must not take another Mac's
+                // ciphertext (16 bytes longer) as its own. Otherwise upload.
+                // An archived encrypted photo coming through again (a duplicate skips
+                // the encryption stage) has only its plaintext here: nothing of it is
+                // uploaded or adopted, since its record says it is encrypted under its
+                // nonce. (The copy stage still mirrors that plaintext to this album's
+                // path on the volumes — pre-existing, and a known limitation.)
+                let sha = snap.sha256
+                let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
+                let hasFreshCiphertext = item.encryptionNonce != nil
+                let mayUpload = !recordIsEncrypted || hasFreshCiphertext
+                var adoptable: B2FileListing?
+                if let atPath, !recordIsEncrypted, !hasFreshCiphertext {
+                    let size = (try? FileManager.default.attributesOfItem(atPath: item.activeFileURL.path)[.size] as? NSNumber)?.int64Value
+                    adoptable = atPath.contentLength == size ? atPath : nil
+                }
+                if adoptable == nil, mayUpload {
                     let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in
                         Task { @MainActor in
                             if attempt == 0 {
@@ -1522,32 +1545,22 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         onAttempt: uploadOnAttempt
                     )
                     mutableItem.b2FileId = fileId
-                    let sha = snap.sha256
                     await MainActor.run {
                         if let record = recordsBySHA[sha] {
                             record.b2FileId = fileId
                         }
                     }
-                } else {
-                    let sha = snap.sha256
+                } else if adoptable != nil {
                     let needsBackfill: Bool = await MainActor.run {
                         if let record = recordsBySHA[sha], record.b2FileId == nil {
                             return true
                         }
                         return false
                     }
-                    if needsBackfill {
-                        let listings = try await self.b2Service.listAllFiles(
-                            bucketId: credentials.bucketId,
-                            credentials: credentials,
-                            prefix: remotePath
-                        )
-                        if let listing = listings.first(where: { $0.fileName == remotePath }) {
-                            let fileId = listing.fileId
-                            await MainActor.run {
-                                if let record = recordsBySHA[sha] {
-                                    record.b2FileId = fileId
-                                }
+                    if needsBackfill, let fileId = adoptable?.fileId {
+                        await MainActor.run {
+                            if let record = recordsBySHA[sha] {
+                                record.b2FileId = fileId
                             }
                         }
                     }
@@ -1578,15 +1591,22 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 }
 
                 let fname = snap.filename
+                // Nothing uploaded or adopted (an archived encrypted photo): not counted.
+                let counted = adoptable != nil || mayUpload
                 await MainActor.run {
-                    progress.filesUploaded += 1
-                    progress.currentFile = progress.filesUploaded
+                    if counted { progress.filesUploaded += 1 }
+                    // This stage's own count of items, uploaded or not: the shared
+                    // counter is also set by stages running alongside it.
+                    progress.currentFile = processed
                     progress.currentFilename = fname
                 }
             } catch {
                 let errMsg = error.localizedDescription
                 mutableItem.error = errMsg
-                await MainActor.run { progress.errors.append(errMsg) }
+                await MainActor.run {
+                    progress.errors.append(errMsg)
+                    progress.currentFile = processed
+                }
             }
 
             await outputCh.send(mutableItem)

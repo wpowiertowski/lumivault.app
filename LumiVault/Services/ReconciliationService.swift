@@ -43,7 +43,12 @@ actor ReconciliationService {
                     credentials: credentials
                 )
                 scannedB2Files = b2Files.count
-                let b2Results = Self.diffB2(snapshots: snapshots, b2Files: b2Files)
+                let b2Results = await Self.confirmingGone(
+                    Self.diffB2(snapshots: snapshots, b2Files: b2Files),
+                    snapshots: snapshots, b2Files: b2Files
+                ) { [b2Service] fileId in
+                    try? await b2Service.fileIdExists(fileId: fileId, credentials: credentials)
+                }
                 discrepancies.append(contentsOf: b2Results)
                 await MainActor.run { progress.discrepanciesFound = discrepancies.count }
             } catch {
@@ -246,17 +251,40 @@ actor ReconciliationService {
         }
 
         // Build set of all B2 file IDs referenced by snapshots
-        let referencedB2Ids = Set(snapshots.compactMap(\.b2FileId))
+        var referencedB2Ids = Set(snapshots.compactMap(\.b2FileId))
+        let b2FileIds = Set(b2Files.map(\.fileId))
 
         // Check: snapshots with b2FileId that B2 doesn't have
         for snapshot in snapshots {
             guard let b2Id = snapshot.b2FileId else { continue }
-            let b2HasById = b2Files.contains { $0.fileId == b2Id }
-            if !b2HasById {
+            if !b2FileIds.contains(b2Id) {
                 // Also check by path in case fileId changed
                 // B2 stores decoded file names, so use the raw unencoded path
                 let expectedPath = "\(snapshot.albumPath)/\(snapshot.filename)"
-                if b2ByName[expectedPath] == nil {
+                if let current = b2ByName[expectedPath] {
+                    // The path is there under another id, and the recorded id is gone
+                    // (it used to pass as fine, leaving B2 loads failing on the dead
+                    // id). For an unencrypted photo whose size matches, it is the
+                    // photo's file: relink it. Anything else may be another upload —
+                    // the listing shows only a name's latest version — or, encrypted,
+                    // another import's bytes under another nonce, so it is reported
+                    // missing and the heal re-uploads the local replica, whose bytes
+                    // match this record.
+                    if !snapshot.isEncrypted, let size = snapshot.sizeBytes, current.contentLength == size {
+                        referencedB2Ids.insert(current.fileId)
+                        discrepancies.append(Discrepancy(
+                            sha256: snapshot.sha256,
+                            filename: snapshot.filename,
+                            kind: .staleB2FileId(currentFileId: current.fileId)
+                        ))
+                    } else {
+                        discrepancies.append(Discrepancy(
+                            sha256: snapshot.sha256,
+                            filename: snapshot.filename,
+                            kind: .danglingB2FileId
+                        ))
+                    }
+                } else {
                     discrepancies.append(Discrepancy(
                         sha256: snapshot.sha256,
                         filename: snapshot.filename,
@@ -285,6 +313,81 @@ actor ReconciliationService {
         }
 
         return discrepancies
+    }
+
+    /// Drop B2 findings whose recorded id still exists. `diffB2` works from the
+    /// name listing, which shows only each name's latest version, so a recorded
+    /// id missing from it — while its path is listed — may be a live older
+    /// version, and re-uploading or relinking it would be needless. `exists`
+    /// asks B2 (nil: could not tell). A finding is dropped only when B2 says the
+    /// recorded id exists; could-not-tell keeps it (a stale one downgraded to
+    /// missing, not relinked), so a scan run while B2 is unreachable does not
+    /// come back clean. Either way a stale finding's newest file at the path,
+    /// not relinked, is reported untracked. With no file at the path the
+    /// finding stands.
+    nonisolated static func confirmingGone(
+        _ discrepancies: [Discrepancy],
+        snapshots: [ImageSnapshot],
+        b2Files: [B2FileListing],
+        exists: @escaping @Sendable (String) async -> Bool?
+    ) async -> [Discrepancy] {
+        let snapshotBySHA = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        let listedPaths = Set(b2Files.map(\.fileName))
+        // Which findings need asking: those whose path is listed.
+        var toAsk: [(index: Int, id: String)] = []
+        for (index, discrepancy) in discrepancies.enumerated() {
+            switch discrepancy.kind {
+            case .danglingB2FileId, .staleB2FileId:
+                if let snapshot = snapshotBySHA[discrepancy.sha256], let id = snapshot.b2FileId,
+                   listedPaths.contains("\(snapshot.albumPath)/\(snapshot.filename)") {
+                    toAsk.append((index, id))
+                }
+            default: break
+            }
+        }
+        // A few at a time: after a large album is re-imported there can be
+        // thousands, and one at a time took minutes.
+        var answers: [Int: Bool?] = [:]
+        var next = 0
+        while next < toAsk.count {
+            let batch = toAsk[next..<min(next + 8, toAsk.count)]
+            next += batch.count
+            await withTaskGroup(of: (Int, Bool?).self) { group in
+                for item in batch { group.addTask { (item.index, await exists(item.id)) } }
+                for await (index, answer) in group { answers[index] = answer }
+            }
+        }
+        var kept: [Discrepancy] = []
+        for (index, discrepancy) in discrepancies.enumerated() {
+            guard let answer = answers[index] else { kept.append(discrepancy); continue }
+            // The newest file at the path, which a stale finding would relink: in the
+            // catalog nowhere unless that relink happens, so reported as untracked
+            // whenever it does not (as before) — else, once a heal re-uploads over
+            // it, it is a hidden older version no later scan lists.
+            func untrackedCurrent() {
+                guard case .staleB2FileId(let current) = discrepancy.kind else { return }
+                let path = snapshotBySHA[discrepancy.sha256].map { "\($0.albumPath)/\($0.filename)" } ?? ""
+                kept.append(Discrepancy(sha256: "", filename: path,
+                                        kind: .orphanInB2(fileId: current, fileName: path)))
+            }
+            // Kept unless B2 says the recorded id exists: "could not tell" (B2 not
+            // reachable) used to drop it silently, and a repair scan came back
+            // clean while the photo still would not load.
+            if answer == nil, case .staleB2FileId = discrepancy.kind {
+                // Could not tell: not confirmed stale, so no relink to whatever is at
+                // the path — reported missing instead, for the heal to re-upload the
+                // local replica, whose bytes match the record.
+                kept.append(Discrepancy(sha256: discrepancy.sha256, filename: discrepancy.filename,
+                                        kind: .danglingB2FileId))
+                untrackedCurrent()
+            } else if answer != true {
+                kept.append(discrepancy)
+            } else {
+                // Not stale after all.
+                untrackedCurrent()
+            }
+        }
+        return kept
     }
 
     // MARK: - Repair
@@ -427,10 +530,11 @@ actor ReconciliationService {
     // MARK: - Heal (restore missing replicas across storage targets)
 
     /// Discrepancies `healReplicas` acts on: a replica that should exist and does
-    /// not. Callers check for any before taking the catalog session for a heal.
+    /// not, or a B2 id to relink. Callers check for any before taking the catalog
+    /// session for a heal.
     nonisolated static func isHealable(_ discrepancy: Discrepancy) -> Bool {
         switch discrepancy.kind {
-        case .danglingLocation, .danglingB2FileId: return true
+        case .danglingLocation, .danglingB2FileId, .staleB2FileId: return true
         default: return false
         }
     }
@@ -457,7 +561,16 @@ actor ReconciliationService {
             progress.processedItems = 0
         }
 
-        let snapshotsByHash = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        // A stale B2 fileId is replaced by the live one for the rest of the pass, so
+        // a volume restored from B2 in it downloads the file that exists.
+        var liveB2Ids: [String: String] = [:]
+        for discrepancy in healable {
+            if case .staleB2FileId(let current) = discrepancy.kind { liveB2Ids[discrepancy.sha256] = current }
+        }
+        let snapshotsByHash = Dictionary(
+            snapshots.map { snapshot in (snapshot.sha256, liveB2Ids[snapshot.sha256].map(snapshot.with(b2FileId:)) ?? snapshot) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let volumeMap = Dictionary(uniqueKeysWithValues: volumes.map { ($0.volumeID, $0) })
         var results: [HealResult] = []
 
@@ -468,6 +581,9 @@ actor ReconciliationService {
                     results.append(await healVolume(volumeID: volumeID, snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
                 case .danglingB2FileId:
                     results.append(await healB2(snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
+                case .staleB2FileId(let currentFileId):
+                    // Already in B2: record the live id, upload nothing.
+                    results.append(HealResult(sha256: snapshot.sha256, filename: snapshot.filename, outcome: .relinkedB2(fileId: currentFileId)))
                 default:
                     break
                 }
