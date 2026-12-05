@@ -101,14 +101,18 @@ actor EncryptionService {
 
     /// Unlock every key among `identities` that `passphrase` derives (this Mac's,
     /// earlier ones, other Macs'), making `ownKeyId` — this Mac's — the one new
-    /// files are encrypted with. With no key to encrypt with otherwise (this Mac's
-    /// isn't among them: the passphrase is another Mac's, or the one set after a
-    /// change elsewhere), one of those unlocked becomes this Mac's own — every
-    /// identity is published, so photos encrypted with it open on the other Macs
-    /// too. Left decrypt-only, imports here ran unencrypted.
+    /// files are encrypted with; the others decrypt only.
+    ///
+    /// `adoptingIfNoOwn` (setting up a Mac with no key of its own yet): one of
+    /// those unlocked becomes its own — every identity is published, so photos
+    /// encrypted with it open on the other Macs too. Never otherwise: this Mac's
+    /// key is merely locked after every launch, and an old or another Mac's
+    /// passphrase typed first silently replaced it (undoing a passphrase change).
+    /// Switching keys is `makeCurrent`, asked for explicitly.
     @discardableResult
     func unlock(
-        passphrase: String, among identities: [EncryptionIdentity], ownKeyId: String?
+        passphrase: String, among identities: [EncryptionIdentity], ownKeyId: String?,
+        adoptingIfNoOwn: Bool = false
     ) -> (unlocked: Set<String>, adoptedOwn: EncryptionIdentity?) {
         let matches = keys(unlockedBy: passphrase, among: identities)
         for match in matches {
@@ -119,12 +123,22 @@ actor EncryptionService {
             }
         }
         var adopted: EncryptionIdentity?
-        if cachedKey == nil, let pick = matches.min(by: { $0.keyId < $1.keyId }),
+        if adoptingIfNoOwn, cachedKey == nil, let pick = matches.min(by: { $0.keyId < $1.keyId }),
            let identity = identities.first(where: { $0.keyId == pick.keyId }) {
             setKey(pick.key, keyId: pick.keyId)
             adopted = identity
         }
         return (Set(matches.map(\.keyId)), adopted)
+    }
+
+    /// Encrypt new files with an unlocked key (the user chose to): false if it
+    /// isn't unlocked.
+    @discardableResult
+    func makeCurrent(keyId: String) -> Bool {
+        guard let key = keys[keyId] else { return false }
+        cachedKey = key
+        cachedKeyId = keyId
+        return true
     }
 
     /// Make `identity` this Mac's own key (the one new files use).
