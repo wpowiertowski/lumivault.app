@@ -169,7 +169,7 @@ struct HealResult: Sendable {
         case failed(String)
 
         /// The B2 fileId a heal produced, to write back to the catalog and record.
-        var b2FileIdToRecord: String? {
+        nonisolated var b2FileIdToRecord: String? {
             switch self {
             case .restoredToB2(let newFileId, _): newFileId
             case .relinkedB2(let fileId): fileId

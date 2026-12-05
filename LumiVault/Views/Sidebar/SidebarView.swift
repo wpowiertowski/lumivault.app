@@ -249,12 +249,18 @@ struct SidebarView: View {
                         selectedAlbum = nil
                     }
                     var deletedSHAs: [String] = []
+                    var survivors: [ImageRecord] = []
                     for image in album.images {
                         if image.removeFromAlbum(album, context: modelContext) {
                             deletedSHAs.append(image.sha256)
+                        } else {
+                            survivors.append(image)
                         }
                     }
                     modelContext.delete(album)
+                    // A photo still in other albums may have kept this album's B2 file
+                    // id, deleted just now: it takes its next album's.
+                    await editor.refreshLibraryB2FileIds(of: survivors)
                     try? modelContext.save()
                     return (result, deletedSHAs, catalogError)
                 }

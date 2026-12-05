@@ -216,6 +216,8 @@ struct B2SyncSheet: View {
                 let isEncrypted = image.isEncrypted
                 let nonce = image.encryptionNonce
                 let size = image.sizeBytes
+                let albumPath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)"
+                let recordedId = image.b2FileId
 
                 let remotePath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)/\(image.filename)"
 
@@ -251,7 +253,8 @@ struct B2SyncSheet: View {
                     // ciphertext (16 bytes longer) as its own. Otherwise upload,
                     // replacing it with this record's bytes.
                     if let listing = atPath, !isEncrypted, listing.contentLength == size {
-                        fileIds.append(UploadedId(image: image, fileId: listing.fileId, isEncrypted: isEncrypted, nonce: nonce))
+                        fileIds.append(UploadedId(image: image, sha256: sha256, albumPath: albumPath, fileId: listing.fileId,
+                                                  replacing: recordedId, isEncrypted: isEncrypted, nonce: nonce))
                         alreadyInB2Count += 1
                     } else {
                         let fileId = try await b2Service.uploadImage(
@@ -260,7 +263,8 @@ struct B2SyncSheet: View {
                             sha256: sha256,
                             credentials: credentials
                         )
-                        fileIds.append(UploadedId(image: image, fileId: fileId, isEncrypted: isEncrypted, nonce: nonce))
+                        fileIds.append(UploadedId(image: image, sha256: sha256, albumPath: albumPath, fileId: fileId,
+                                                  replacing: recordedId, isEncrypted: isEncrypted, nonce: nonce))
                         uploadedCount += 1
                     }
                 } catch {
@@ -281,7 +285,12 @@ struct B2SyncSheet: View {
     /// then — the bytes in B2 are what that encryption describes.
     private struct UploadedId {
         let image: ImageRecord
+        let sha256: String
+        /// The album whose path the file is at (the photo's primary album).
+        let albumPath: String
         let fileId: String
+        /// The id the record had, if any — dead or not, it's not this file.
+        let replacing: String?
         let isEncrypted: Bool
         let nonce: Data?
     }
@@ -300,9 +309,11 @@ struct B2SyncSheet: View {
                 let live = fileIds.filter {
                     $0.image.isLive && $0.image.isEncrypted == $0.isEncrypted && $0.image.encryptionNonce == $0.nonce
                 }
-                let bySHA = Dictionary(live.map { ($0.image.sha256, $0.fileId) }, uniquingKeysWith: { _, last in last })
+                let updates = live.map {
+                    B2FileIdUpdate(sha256: $0.sha256, albumPath: $0.albumPath, fileId: $0.fileId, replacing: $0.replacing)
+                }
                 let error = await SyncCoordinator.catalogNotUpdated(after: "The files are in B2") {
-                    try await editor.updateImageB2FileIds(bySHA)
+                    try await editor.recordB2FileIds(updates)
                 }
                 // The records only once catalog.json has the IDs: ahead of it, they
                 // disagreed with the catalog, and the sheet called those photos

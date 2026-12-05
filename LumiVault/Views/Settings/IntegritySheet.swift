@@ -297,19 +297,15 @@ struct IntegritySheet: View {
 
                 // Persist any new B2 fileIds (re-uploads) to catalog.json, then — once
                 // it has them — to SwiftData, so the two never disagree.
-                var fileIds: [String: String] = [:]
-                for heal in heals {
-                    guard let newFileId = heal.outcome.b2FileIdToRecord else { continue }
-                    fileIds[heal.sha256] = newFileId
-                }
+                let updates = ReconciliationService.b2FileIdUpdates(for: heals, snapshots: snapshots)
                 let catalogError = await SyncCoordinator.catalogNotUpdated(after: "B2 files were re-uploaded or relinked") {
-                    try await editor.updateImageB2FileIds(fileIds)
+                    try await editor.recordB2FileIds(updates)
                 }
                 if catalogError == nil {
                     // Looked up once, not per heal: a relink pass can be thousands.
                     let recordsBySHA = Dictionary(images.filter(\.isLive).map { ($0.sha256, $0) },
                                                   uniquingKeysWith: { first, _ in first })
-                    for (sha, newFileId) in fileIds { recordsBySHA[sha]?.b2FileId = newFileId }
+                    for update in updates { recordsBySHA[update.sha256]?.b2FileId = update.fileId }
                     try? modelContext.save()
                 }
                 return (heals, catalogError)

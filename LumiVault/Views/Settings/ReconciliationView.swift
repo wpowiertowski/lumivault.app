@@ -286,6 +286,7 @@ struct ReconciliationView: View {
                 volumes: allTargets,
                 b2Credentials: b2Creds,
                 verifyHashes: verifyHashes,
+                knownB2FileIds: await syncCoordinator.catalogB2FileIds(),
                 progress: progress
             )
 
@@ -334,7 +335,7 @@ struct ReconciliationView: View {
                                 progress: progress
                             )
                         }.value
-                        let catalogError = await applyB2WriteBacks(heals, editor: editor)
+                        let catalogError = await applyB2WriteBacks(heals, snapshots: liveSnapshots, editor: editor)
                         return (heals, catalogError)
                     }
                 }
@@ -363,6 +364,7 @@ struct ReconciliationView: View {
                         volumes: allTargets,
                         b2Credentials: b2Creds,
                         verifyHashes: verifyHashes,
+                        knownB2FileIds: await syncCoordinator.catalogB2FileIds(),
                         progress: progress
                     )
                 }
@@ -382,20 +384,18 @@ struct ReconciliationView: View {
     /// and then, once it has them, to SwiftData — so the two never disagree and a
     /// subsequent scan doesn't re-flag them as dangling. Returns why catalog.json
     /// was not updated, if it was not.
-    private func applyB2WriteBacks(_ heals: [HealResult], editor: SyncCoordinator.CatalogEditor) async -> String? {
-        var fileIds: [String: String] = [:]
-        for heal in heals {
-            guard let newFileId = heal.outcome.b2FileIdToRecord else { continue }
-            fileIds[heal.sha256] = newFileId
-        }
+    private func applyB2WriteBacks(
+        _ heals: [HealResult], snapshots: [ImageSnapshot], editor: SyncCoordinator.CatalogEditor
+    ) async -> String? {
+        let updates = ReconciliationService.b2FileIdUpdates(for: heals, snapshots: snapshots)
         let catalogError = await SyncCoordinator.catalogNotUpdated(after: "B2 files were re-uploaded or relinked") {
-            try await editor.updateImageB2FileIds(fileIds)
+            try await editor.recordB2FileIds(updates)
         }
         if catalogError == nil {
             // Looked up once, not per heal: a relink pass can be thousands.
             let recordsBySHA = Dictionary(images.filter(\.isLive).map { ($0.sha256, $0) },
                                           uniquingKeysWith: { first, _ in first })
-            for (sha, newFileId) in fileIds { recordsBySHA[sha]?.b2FileId = newFileId }
+            for update in updates { recordsBySHA[update.sha256]?.b2FileId = update.fileId }
             try? modelContext.save()
         }
         return catalogError
