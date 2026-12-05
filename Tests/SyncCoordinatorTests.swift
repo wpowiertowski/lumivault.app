@@ -1757,7 +1757,9 @@ struct SyncCoordinatorTests {
     /// is rebuilt. The library keeps no update stamps, so a rebuilt entry dated by
     /// its record lost every merge to iCloud's older copy: a heal's new B2 id, not
     /// yet pushed, came back as the dead one. The rebuild carries each entry's
-    /// version from the loaded catalog, stamped when the library is ahead of it.
+    /// version from the loaded catalog — and where the two differ, takes the loaded
+    /// entry: a merge or edit whose save found the catalog gone is in memory only,
+    /// never in the library. Stamped as newer, the library's copy undid it.
     @Test func aRebuildKeepsTheLoadedCatalogsVersions() {
         let addedAt = Date(timeIntervalSince1970: 1_750_000_000)   // in the past: a stamp of now must beat it
         let healedAt = addedAt.addingTimeInterval(3600)
@@ -1782,9 +1784,21 @@ struct SyncCoordinatorTests {
         #expect(entry(carried)?.updatedAt == healedAt)
         #expect(entry(carried).map { $0.reconciled(with: iCloud).b2FileId } == "b2-healed", "the merge brought back the dead id")
 
-        // The library ahead of the loaded catalog: stamped, so it wins.
-        let ahead = SyncCoordinator.carryingVersions(from: loaded, into: catalog(image("b2-newer", added: addedAt)))
-        #expect((entry(ahead)?.updatedAt ?? .distantPast) > healedAt)
+        // The loaded catalog ahead of the library — another Mac's heal merged in
+        // memory only: its entry, not the library's dead id restamped.
+        let behind = SyncCoordinator.carryingVersions(from: loaded, into: catalog(image("b2-dead", added: addedAt)))
+        #expect(entry(behind) == entry(loaded))
+        #expect(entry(behind).map { $0.reconciled(with: iCloud).b2FileId } == "b2-healed")
+        // A re-import, encrypted, merged in memory only: taken whole, nonce and all.
+        var reimport = image("b2-enc", added: addedAt.addingTimeInterval(7200))
+        reimport.encryptionAlgorithm = "AES-256-GCM"
+        reimport.encryptionNonce = "bm9uY2Vub25jZQ=="
+        let reimported = SyncCoordinator.carryingVersions(from: catalog(reimport), into: catalog(image("b2-dead", added: addedAt)))
+        #expect(entry(reimported) == reimport)
+        // Same id, different encryption: still the loaded entry, never a mix.
+        var sameId = reimport
+        sameId.b2FileId = "b2-dead"
+        #expect(entry(SyncCoordinator.carryingVersions(from: catalog(sameId), into: catalog(image("b2-dead", added: addedAt)))) == sameId)
         // Not in the loaded catalog (relaunched since): left as the library dates it.
         #expect(entry(SyncCoordinator.carryingVersions(from: Catalog(version: 1, lastUpdated: .now, years: [:]), into: rebuiltFromLibrary)) == entry(rebuiltFromLibrary))
     }

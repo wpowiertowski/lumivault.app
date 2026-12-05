@@ -1090,9 +1090,9 @@ final class SyncCoordinator: @unchecked Sendable {
             // merge with another Mac's copy cannot bring back what this one deleted.
             let loaded = await catalogService.currentCatalog()
             catalog.deletions = Self.tombstones(loaded.deletions ?? [], absentFrom: catalog)
-            // Its entries' versions too: the library keeps no update stamps, so a
-            // rebuilt entry dated by its record lost every merge to iCloud's older
-            // copy — a heal's new B2 id (not yet pushed) came back as the dead one.
+            // Its entries too: the library keeps no update stamps, so a rebuilt entry
+            // dated by its record lost every merge to iCloud's older copy — a heal's
+            // new B2 id (not yet pushed) came back as the dead one.
             catalog = Self.carryingVersions(from: loaded, into: catalog)
             try await adoptCatalog(catalog, leavingPause: true)   // only offered while paused
             return true
@@ -1298,10 +1298,13 @@ final class SyncCoordinator: @unchecked Sendable {
         return catalog
     }
 
-    /// A rebuilt catalog's entries, versioned as the still-loaded catalog had them
-    /// (a catalog that went missing mid-session): each entry the loaded one also
-    /// holds, at the same album, takes its `addedAt` and `updatedAt` — and is
-    /// stamped now when the library's B2 id differs, the library being ahead.
+    /// A rebuilt catalog's entries, as the still-loaded catalog (one that went
+    /// missing mid-session) has them. An entry it also holds, at the same album,
+    /// takes its dates when the two agree on the B2 file and its encryption, and is
+    /// replaced by it whole when they don't: the loaded catalog is the one ahead —
+    /// a merge or an edit whose save found the catalog gone stays in memory, and
+    /// the library never gets it. (Stamped as the newer instead, the library's
+    /// stale copy beat a heal or a re-import on every Mac.)
     nonisolated static func carryingVersions(from loaded: Catalog, into rebuilt: Catalog) -> Catalog {
         var result = rebuilt
         for (y, year) in rebuilt.years {
@@ -1314,9 +1317,14 @@ final class SyncCoordinator: @unchecked Sendable {
                         var updated = album
                         for index in updated.images.indices {
                             guard let old = loadedBySHA[updated.images[index].sha256] else { continue }
-                            updated.images[index].addedAt = old.addedAt
-                            updated.images[index].updatedAt = updated.images[index].b2FileId == old.b2FileId
-                                ? old.updatedAt : .now
+                            let new = updated.images[index]
+                            if new.b2FileId == old.b2FileId, new.encryptionAlgorithm == old.encryptionAlgorithm,
+                               new.encryptionKeyId == old.encryptionKeyId, new.encryptionNonce == old.encryptionNonce {
+                                updated.images[index].addedAt = old.addedAt
+                                updated.images[index].updatedAt = old.updatedAt
+                            } else {
+                                updated.images[index] = old
+                            }
                         }
                         result.years[y]?.months[m]?.days[d]?.albums[name] = updated
                     }
