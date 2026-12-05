@@ -135,7 +135,9 @@ struct AlbumExportSheet: View {
             }
 
         let b2Credentials = loadB2Credentials()
-        let encKey = await encryptionService.cachedKey
+        // Every unlocked key: each photo is decrypted with the one its record names.
+        let encKeys = await encryptionService.keys
+        let currentKey = await encryptionService.cachedKey
         let albumName = album.name
         let destURL = destinationURL
 
@@ -175,7 +177,8 @@ struct AlbumExportSheet: View {
                     mountedVolumes: mountedVolumes,
                     b2Credentials: b2Credentials,
                     b2Service: b2Service,
-                    encryptionKey: encKey,
+                    encryptionKeys: encKeys,
+                    currentKey: currentKey,
                     redundancy: redundancy
                 )
 
@@ -224,7 +227,8 @@ struct AlbumExportSheet: View {
         mountedVolumes: [(volumeID: String, mountURL: URL)],
         b2Credentials: B2Credentials?,
         b2Service: B2Service,
-        encryptionKey: SymmetricKey?,
+        encryptionKeys: [String: SymmetricKey],
+        currentKey: SymmetricKey?,
         redundancy: RedundancyService
     ) async -> ImageExportResult {
         let destURL = albumDir.appendingPathComponent(image.filename)
@@ -281,8 +285,10 @@ struct AlbumExportSheet: View {
         do {
             if image.isEncrypted {
                 // Decrypt — GCM tag verifies integrity
-                guard let key = encryptionKey, let nonce = image.encryptionNonce else {
-                    return .error("\(image.filename): Encrypted but no decryption key available. Unlock in Settings > Encryption.")
+                let key = image.encryptionKeyId.map { encryptionKeys[$0] } ?? currentKey
+                guard let key, let nonce = image.encryptionNonce else {
+                    let which = image.encryptionKeyId.map { " (key ID \($0))" } ?? ""
+                    return .error("\(image.filename): Encrypted with a key that isn't unlocked\(which). Unlock it in Settings > Encryption.")
                 }
                 let ciphertext = try Data(contentsOf: fileURL)
                 let associatedData = Data(image.sha256.utf8)
@@ -332,6 +338,7 @@ private struct ExportImageSnapshot: Sendable {
     let b2FileId: String?
     let isEncrypted: Bool
     let encryptionNonce: Data?
+    let encryptionKeyId: String?
     let storageLocations: [StorageLocation]
 
     init(from record: ImageRecord) {
@@ -341,6 +348,7 @@ private struct ExportImageSnapshot: Sendable {
         self.b2FileId = record.b2FileId
         self.isEncrypted = record.isEncrypted
         self.encryptionNonce = record.encryptionNonce
+        self.encryptionKeyId = record.encryptionKeyId
         self.storageLocations = record.storageLocations
     }
 }

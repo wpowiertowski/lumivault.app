@@ -60,6 +60,11 @@ actor SettingsSyncService {
         let deviceID = SyncedSettings.deviceID(defaults: defaults)
 
         if let remote {
+            // Every key identity the document lists is learned whatever its date:
+            // adding one is always safe, and a document written in the same second
+            // as the last one applied (dates are stored to the second) was skipped
+            // — this Mac then never learned another Mac's new key.
+            EncryptionService.rememberIdentities(remote.allEncryptionIdentities, defaults: defaults)
             let lastApplied = defaults.object(
                 forKey: SyncedSettings.lastAppliedDefaultsKey
             ) as? Date ?? .distantPast

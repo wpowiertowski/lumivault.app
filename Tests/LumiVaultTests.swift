@@ -2366,7 +2366,7 @@ struct EncryptionServiceTests {
         #expect(encryptedSize > 0)
         #expect(fm.fileExists(atPath: encryptedURL.path))
 
-        try await service.decryptFile(at: encryptedURL, to: decryptedURL, nonce: nonce, sha256: sha256)
+        try await service.decryptFile(at: encryptedURL, to: decryptedURL, nonce: nonce, sha256: sha256, keyId: nil)
         let recovered = try Data(contentsOf: decryptedURL)
         #expect(recovered == plaintext)
     }
@@ -2393,7 +2393,7 @@ struct EncryptionServiceTests {
         let (nonce, _) = try EncryptionService.encryptFileWithKey(at: sourceURL, to: encryptedURL, sha256: sha256, key: key)
 
         // Decrypt with the instance method (proves interoperability)
-        try await service.decryptFile(at: encryptedURL, to: decryptedURL, nonce: nonce, sha256: sha256)
+        try await service.decryptFile(at: encryptedURL, to: decryptedURL, nonce: nonce, sha256: sha256, keyId: nil)
         let recovered = try Data(contentsOf: decryptedURL)
         #expect(recovered == plaintext)
     }
@@ -2404,7 +2404,7 @@ struct EncryptionServiceTests {
         let sha256 = SHA256.hash(data: plaintext).map { String(format: "%02x", $0) }.joined()
 
         let (ciphertext, nonce) = try await service.encrypt(data: plaintext, associatedData: Data(sha256.utf8))
-        let recovered = try await service.decryptData(ciphertext, nonce: Data(nonce), sha256: sha256)
+        let recovered = try await service.decryptData(ciphertext, nonce: Data(nonce), sha256: sha256, keyId: nil)
         #expect(recovered == plaintext)
     }
 
@@ -2890,7 +2890,7 @@ struct EncryptPAR2IntegrationTests {
         // Step 5: Verify the file was actually changed by checking decryption fails
         do {
             let tmpDec = tmpDir.appendingPathComponent("should-fail.bin")
-            try await encryptionService.decryptFile(at: encryptedURL, to: tmpDec, nonce: nonce, sha256: sha256)
+            try await encryptionService.decryptFile(at: encryptedURL, to: tmpDec, nonce: nonce, sha256: sha256, keyId: nil)
             Issue.record("Decryption should fail on corrupted ciphertext")
         } catch {
             // Expected — corrupted ciphertext fails GCM authentication
@@ -2906,7 +2906,7 @@ struct EncryptPAR2IntegrationTests {
 
         // Step 7: Decrypt the repaired file
         let decryptedURL = tmpDir.appendingPathComponent("decrypted.bin")
-        try await encryptionService.decryptFile(at: encryptedURL, to: decryptedURL, nonce: nonce, sha256: sha256)
+        try await encryptionService.decryptFile(at: encryptedURL, to: decryptedURL, nonce: nonce, sha256: sha256, keyId: nil)
 
         // Step 8: Verify decrypted content matches original
         let recovered = try Data(contentsOf: decryptedURL)
