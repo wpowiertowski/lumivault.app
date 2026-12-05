@@ -28,10 +28,11 @@ struct PipelineItem: Sendable {
     var sizeBytes: Int64 = 0
     var isDuplicate: Bool = false
     /// A duplicate whose name a different photo already holds in the target album
-    /// (this import's): it keeps its record's name, so it can't take that slot.
-    /// It joins the album, but isn't copied or uploaded to that path — the file
-    /// there is the other photo's (and a delete leaves it, see
-    /// `AlbumRecord.holdsAnotherPhoto(named:besides:)`).
+    /// (or that two of its photos share): it keeps its record's name, so it can't
+    /// take that slot. Not encrypted, copied or uploaded there — the file is the
+    /// other photo's — and not added to the album unless it's already listed
+    /// there: listed beside the other under one name, a resync or a re-import
+    /// could mistake the other photo's file for its own.
     var nameTakenInAlbum: Bool = false
     var perceptualHash: Data?
     /// Probed during the hashing phase — videos only.

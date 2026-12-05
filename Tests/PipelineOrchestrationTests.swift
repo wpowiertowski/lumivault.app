@@ -374,12 +374,58 @@ struct PipelineOrchestrationTests {
         #expect(b2.uploads.count == 2, "re-imports uploaded \(b2.uploads.count - 2) more")
     }
 
+    /// An album that already lists two different photos under one name (from
+    /// before duplicates claimed their names) — the file at that path is one of
+    /// theirs, which isn't known. Re-importing it copies neither over the other,
+    /// and a resync removing one leaves the file; removing both removes it.
+    @Test func twoPhotosAlreadySharingANameKeepTheFileAtThatPath() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let archived = try h.writeImage(named: "IMG_1.jpg", seed: 1)
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: [archived], settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: h.progress)
+        let otherDir = h.root.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        let different = otherDir.appendingPathComponent("IMG_1.jpg")
+        try FileManager.default.moveItem(at: try h.writeImage(named: "tmp.jpg", seed: 2), to: different)
+        try await coordinator.importFiles(urls: [different], settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: h.progress)
+        // The old state: the archived photo listed in Beach too, under the same name.
+        let records = try h.records()
+        let x = try #require(records.first { $0.albums.contains { $0.name == "Trip" } })
+        let y = try #require(records.first { $0 !== x })
+        let beach = try #require(y.albums.first)
+        x.albums.append(beach)
+        let beachFile = h.volumeURL.appendingPathComponent("2026/07/28/Beach/IMG_1.jpg")
+        let yBytes = try Data(contentsOf: beachFile)
+
+        for order in [[archived, different], [different, archived]] {
+            try await coordinator.importFiles(urls: order, settings: h.settings(albumName: "Beach"),
+                                              modelContext: h.context, progress: PhotosImportProgress())
+            #expect(try Data(contentsOf: beachFile) == yBytes, "a re-import copied over the other photo's file")
+        }
+
+        func resync(removing removed: [ImageRecord]) async throws {
+            try await coordinator.resyncAlbum(
+                albumRecord: beach,
+                delta: AlbumDelta(added: [], removed: removed, untrackable: [], albumMissing: false),
+                settings: h.settings(albumName: "Beach"), modelContext: h.context, progress: h.progress,
+                mountedVolumes: [(h.volumeID, h.volumeURL)]
+            )
+        }
+        try await resync(removing: [x])
+        #expect(FileManager.default.fileExists(atPath: beachFile.path), "removing one deleted the other's file")
+        try await resync(removing: [y])
+        #expect(!FileManager.default.fileExists(atPath: beachFile.path), "the last one's removal kept the file")
+    }
+
     /// A duplicate keeps its record's name in every album. In an import where a
     /// different photo has the same name, the two used to share one path on the
     /// volumes and in B2, each overwriting the other. Claimed first, the duplicate
-    /// keeps the name and the other photo is renamed; claimed second, it joins the
-    /// album without a file at that path, which stays the other photo's — and a
-    /// delete of it from the album leaves that file (`holdsAnotherPhoto`).
+    /// keeps the name and the other photo is renamed; claimed second, it isn't
+    /// added to the album: listed beside the other under one name, a resync or
+    /// re-import could take the other's file for its own.
     @Test(arguments: [true, false])
     func aDuplicateAndADifferentPhotoWithItsNameDontShareAPath(duplicateFirst: Bool) async throws {
         let h = try PipelineHarness()
@@ -411,13 +457,8 @@ struct PipelineOrchestrationTests {
             #expect(names == ["IMG_1.jpg"])
             #expect(try Data(contentsOf: beach.appendingPathComponent("IMG_1.jpg")) == Data(contentsOf: different),
                     "the duplicate overwrote the other photo's file")
-            #expect(Set(archivedRecord.albums.map(\.name)) == ["Trip", "Beach"])
-            #expect(!archivedRecord.storageLocations.contains { $0.relativePath.contains("/Beach/") })
-            let beachAlbum = try #require(archivedRecord.albums.first { $0.name == "Beach" })
-            // Either one's delete from Beach leaves the file there while the other
-            // is listed; the second's removes it.
-            #expect(beachAlbum.holdsAnotherPhoto(named: archivedRecord.filename, besides: archivedRecord))
-            #expect(beachAlbum.holdsAnotherPhoto(named: newRecord.filename, besides: newRecord))
+            #expect(archivedRecord.albums.map(\.name) == ["Trip"], "listed twice under one name in Beach")
+            #expect(progress.errors.contains { $0.contains("wasn't added to Beach") })
         }
     }
 

@@ -87,6 +87,10 @@ private final class RecordLookup: @unchecked Sendable {
 private final class FilenameRegistry: @unchecked Sendable {
     /// lowercased stored filename -> sha256 that owns it
     var owners: [String: String] = [:]
+    /// Names two different photos of the album already share (from before
+    /// duplicates claimed their names): which one's file is at the path isn't
+    /// known, so no duplicate is copied or uploaded there.
+    var contested: Set<String> = []
     /// Existing album records are read in once, lazily, on first use.
     var seeded = false
 }
@@ -557,7 +561,14 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     encryptedSizes[snap.sha256] = encSize
                 }
 
-                if let record = recordsBySHA[snap.sha256] {
+                if let record = recordsBySHA[snap.sha256],
+                   item.nameTakenInAlbum, !record.albums.contains(where: { $0 === albumRecord }) {
+                    progress.filesDropped += 1
+                    progress.errors.append(
+                        "\(snap.filename) wasn't added to \(settings.albumName): it's already archived in another "
+                        + "album under that name, and a different photo has the same name here."
+                    )
+                } else if let record = recordsBySHA[snap.sha256] {
                     // Membership is additive: importing an image that already
                     // exists into a second album adds the album rather than
                     // moving the record out of the first one.
@@ -740,7 +751,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 progress.currentFile = 0
             }
             let albumPath = "\(albumRecord.year)/\(albumRecord.month)/\(albumRecord.day)/\(albumRecord.name)"
-            let inputs = delta.removed.map { image in
+            // A photo whose name a photo staying in the album shares: the file at the
+            // path may be that one's (see `AlbumRecord.holdsAnotherPhoto`), so it's
+            // left; removing every photo with the name removes it.
+            let removing = Set(delta.removed.map(ObjectIdentifier.init))
+            let staying = albumRecord.images.filter { !removing.contains(ObjectIdentifier($0)) }
+            let stayingNames = Set(staying.map { $0.filename.lowercased() })
+            let inputs = delta.removed.filter { !stayingNames.contains($0.filename.lowercased()) }.map { image in
                 DeletionService.ImageDeletionInput(
                     sha256: image.sha256,
                     filename: image.filename,
@@ -993,6 +1010,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
     ) -> Bool {
         seedRegistryIfNeeded(registry, settings: settings, ctx: ctx)
         let key = filename.lowercased()
+        if registry.contested.contains(key) { return false }
         if let owner = registry.owners[key], owner != sha256 { return false }
         registry.owners[key] = sha256
         return true
@@ -1022,7 +1040,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         guard let album = try? ctx.fetch(descriptor).first else { return }
         for image in album.images {
             let key = image.filename.lowercased()
-            if registry.owners[key] == nil {
+            if let owner = registry.owners[key] {
+                if owner != image.sha256 { registry.contested.insert(key) }
+            } else {
                 registry.owners[key] = image.sha256
             }
         }
@@ -1236,7 +1256,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             if Task.isCancelled { break }
 
             var mutableItem = item
-            guard let snap = item.snapshot, item.error == nil else {
+            guard let snap = item.snapshot, item.error == nil, !item.nameTakenInAlbum else {
                 await outputCh.send(mutableItem)
                 continue
             }
