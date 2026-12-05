@@ -217,9 +217,11 @@ struct SettingsSyncServiceTests {
     }
 
     /// Unlock on a Mac what `passphrase` opens among the keys it knows, as Settings does.
-    private func unlock(_ passphrase: String, on defaults: UserDefaults, into service: EncryptionService) async -> Set<String> {
+    private func unlock(_ passphrase: String, on defaults: UserDefaults, into service: EncryptionService,
+                        settingUp: Bool = false) async -> Set<String> {
         let result = await service.unlock(passphrase: passphrase, among: EncryptionService.knownIdentities(defaults: defaults),
-                                          ownKeyId: defaults.string(forKey: EncryptionService.keyIdDefaultsKey))
+                                          ownKeyId: defaults.string(forKey: EncryptionService.keyIdDefaultsKey),
+                                          adoptingIfNoOwn: settingUp)
         if let adopted = result.adoptedOwn { EncryptionService.adoptOwnIdentity(adopted, defaults: defaults) }
         return result.unlocked
     }
@@ -294,11 +296,27 @@ struct SettingsSyncServiceTests {
 
         try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteB).sync(localVolumes: [])
         #expect(await unlock("new phrase", on: macB, into: encB) == [newId])
-        // Knowing only the new passphrase, Mac B encrypts with the new key: left
-        // decrypt-only (B's own is the old one), its imports ran unencrypted.
+        // B's own key is the old one: the new opens for viewing, and B switches to it
+        // only when asked (silently, an old passphrase typed first undid a change).
+        #expect(await encB.cachedKeyId == nil)
+        #expect(await encB.makeCurrent(keyId: newId))
         #expect(await encB.cachedKeyId == newId)
-        #expect(macB.string(forKey: EncryptionService.keyIdDefaultsKey) == newId)
         #expect(await unlock("old phrase", on: macB, into: encB) == [oldId])
+
+        // On Mac A after a relaunch, the old passphrase typed first doesn't make the
+        // old key A's own again.
+        let relaunchedA = EncryptionService()
+        #expect(await unlock("old phrase", on: macA, into: relaunchedA) == [oldId])
+        #expect(await relaunchedA.cachedKeyId == nil)
+        #expect(macA.string(forKey: EncryptionService.keyIdDefaultsKey) == newId)
+
+        // A new Mac set up with the new passphrase takes the new key as its own.
+        let (suiteC, macC) = makeDefaults()
+        let encC = EncryptionService()
+        try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteC).sync(localVolumes: [])
+        #expect(await unlock("new phrase", on: macC, into: encC, settingUp: true) == [newId])
+        #expect(await encC.cachedKeyId == newId)
+        #expect(macC.string(forKey: EncryptionService.keyIdDefaultsKey) == newId)
         #expect(try await encB.decryptData(after.0, nonce: after.1, sha256: "sha-2", keyId: newId) == Data("after".utf8))
         #expect(try await encB.decryptData(before.0, nonce: before.1, sha256: "sha-1", keyId: oldId) == Data("before".utf8))
     }
