@@ -566,17 +566,21 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 // from the album that holds its files deleted its only copy (the
                 // record survives for this album, which had nothing). Counted as
                 // not imported, not as a duplicate skipped.
-                if let record = recordsBySHA[snap.sha256], !snap.isNew,
-                   !record.albums.contains(where: { $0 === albumRecord }),
-                   item.nameTakenInAlbum || (record.isEncrypted && item.encryptionNonce == nil) {
+                if let record = recordsBySHA[snap.sha256], !snap.isNew, !item.placedInAlbum,
+                   !record.albums.contains(where: { $0 === albumRecord }) {
                     progress.filesDeduplicated -= 1
                     progress.filesDropped += 1
-                    progress.errors.append(item.nameTakenInAlbum
-                        ? "\(snap.filename) wasn't added to \(settings.albumName): it's already archived in another "
-                            + "album under that name, and a different photo has the same name here."
-                        : "\(snap.filename) wasn't added to \(settings.albumName): it's archived encrypted, and this "
-                            + "import can't encrypt it with the same key. Unlock that key and import it again."
-                    )
+                    let reason = if item.nameTakenInAlbum {
+                        "it's already archived in another album under that name, and a different photo has the "
+                            + "same name here."
+                    } else if record.isEncrypted && item.encryptionNonce == nil {
+                        "it's archived encrypted, and this import can't encrypt it with the same key. Unlock "
+                            + "that key and import it again."
+                    } else {
+                        "it couldn't be copied or uploaded there (see the errors above), and it's already "
+                            + "archived in another album."
+                    }
+                    progress.errors.append("\(snap.filename) wasn't added to \(settings.albumName): \(reason)")
                 } else if let record = recordsBySHA[snap.sha256] {
                     // Membership is additive: importing an image that already
                     // exists into a second album adds the album rather than
@@ -1554,6 +1558,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             if !copyErrors.isEmpty {
                 mutableItem.copyError = copyErrors.joined(separator: "; ")
             }
+            if !newLocations.isEmpty { mutableItem.placedInAlbum = true }
 
             let locsToAppend = newLocations
             let errsToAppend = copyErrors
@@ -1676,12 +1681,14 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         onAttempt: uploadOnAttempt
                     )
                     mutableItem.b2FileId = fileId
+                    mutableItem.placedInAlbum = true
                     await MainActor.run {
                         if let record = recordsBySHA[sha] {
                             record.b2FileId = fileId
                         }
                     }
                 } else if adoptable != nil {
+                    mutableItem.placedInAlbum = true
                     let needsBackfill: Bool = await MainActor.run {
                         if let record = recordsBySHA[sha], record.b2FileId == nil {
                             return true

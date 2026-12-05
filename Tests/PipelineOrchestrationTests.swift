@@ -728,6 +728,29 @@ struct PipelineOrchestrationTests {
         #expect(h.progress.filesDropped == 0)
     }
 
+    /// An archived photo imported into another album, whose copy there failed
+    /// everywhere (B2 off): it isn't added to that album. Listed there with nothing
+    /// behind it, deleting it from its first album deleted its only copy.
+    @Test func anArchivedPhotoWithNoCopyInTheNewAlbumIsntAddedToIt() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 1)
+        try await h.makeCoordinator().importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
+                                                  modelContext: h.context, progress: h.progress)
+        let day = h.volumeURL.appendingPathComponent("2026/07/28")
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: day.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: day.path) }
+
+        let progress = PhotosImportProgress()
+        try await h.makeCoordinator().importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
+                                                  modelContext: h.context, progress: progress)
+
+        let record = try #require(try h.records().first)
+        #expect(record.albums.map(\.name) == ["Trip"], "listed in Beach with no copy there")
+        #expect(progress.errors.contains { $0.contains("wasn't added to Beach") })
+        #expect(progress.filesDropped == 1 && progress.filesDeduplicated == 0)
+    }
+
     @Test func anUnreadableSourceFileIsSkippedWithoutStoppingItsSiblings() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }

@@ -34,6 +34,11 @@ struct PipelineItem: Sendable {
     /// there: listed beside the other under one name, a resync or a re-import
     /// could mistake the other photo's file for its own.
     var nameTakenInAlbum: Bool = false
+    /// A copy of it is at the target album's path: on a volume (the copy stage
+    /// recorded a location) or in B2 (uploaded or adopted). An archived photo
+    /// without one isn't added to the album — listed there with nothing behind
+    /// it, deleting it from the album holding its files deleted its only copy.
+    var placedInAlbum: Bool = false
     var perceptualHash: Data?
     /// Probed during the hashing phase — videos only.
     var durationSeconds: Double?
