@@ -117,7 +117,7 @@ struct IntegritySheet: View {
     private var completeView: some View {
         Group {
             if let report, report.discrepancies.isEmpty && repairResults.isEmpty && healResults.isEmpty {
-                // Encrypted photos it couldn't check (key locked) aren't "all clear".
+                // Encrypted photos it couldn't check (key locked, copy unreadable) aren't "all clear".
                 let unverified = report.unverifiedEncrypted
                 VStack(spacing: 12) {
                     Spacer()
@@ -128,7 +128,7 @@ struct IntegritySheet: View {
                         .font(Constants.Design.monoHeadline)
                         .foregroundStyle(.secondary)
                     Text(unverified > 0
-                         ? "\(unverified) encrypted photo(s) couldn't be verified (key locked, or a copy unreadable). Unlock the key in Settings > Encryption and verify again."
+                         ? "\(unverified) encrypted photo(s) couldn't be verified (key locked, or a copy unreadable). If the key is locked, unlock it in Settings > Encryption and verify again."
                          : "No corruption detected across\n\(report.scannedImages) images, \(report.scannedVolumes) volumes.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.tertiary)
