@@ -13,8 +13,11 @@ struct ImageSnapshot: Sendable {
     /// replica's bytes hash to ciphertext (not `sha256`), so the heal pass can't
     /// verify a source against `sha256` and instead trusts an intact replica.
     let isEncrypted: Bool
+    /// Size of the stored (unencrypted) file, when known — lets a B2 listing under
+    /// the photo's path be told apart from another upload of the same name.
+    let sizeBytes: Int64?
 
-    /// `isEncrypted` defaults to false so existing callers/tests stay source-compatible.
+    /// `isEncrypted` and `sizeBytes` default so existing callers/tests stay source-compatible.
     /// Explicitly `nonisolated` to match the synthesized memberwise init it replaces
     /// (a hand-written init would otherwise inherit MainActor default isolation).
     nonisolated init(
@@ -24,7 +27,8 @@ struct ImageSnapshot: Sendable {
         b2FileId: String?,
         storageLocations: [StorageLocation],
         albumPath: String,
-        isEncrypted: Bool = false
+        isEncrypted: Bool = false,
+        sizeBytes: Int64? = nil
     ) {
         self.sha256 = sha256
         self.filename = filename
@@ -33,6 +37,14 @@ struct ImageSnapshot: Sendable {
         self.storageLocations = storageLocations
         self.albumPath = albumPath
         self.isEncrypted = isEncrypted
+        self.sizeBytes = sizeBytes
+    }
+
+    /// This snapshot with another B2 fileId.
+    nonisolated func with(b2FileId: String?) -> ImageSnapshot {
+        ImageSnapshot(sha256: sha256, filename: filename, par2Filename: par2Filename, b2FileId: b2FileId,
+                      storageLocations: storageLocations, albumPath: albumPath,
+                      isEncrypted: isEncrypted, sizeBytes: sizeBytes)
     }
 }
 
@@ -48,6 +60,11 @@ enum DiscrepancyKind: Sendable, Hashable {
     case danglingLocation(volumeID: String)            // DB says on volume, file missing
     case orphanOnVolume(volumeID: String, path: String) // File on volume, not in DB
     case danglingB2FileId                               // DB says in B2, not found
+    /// The recorded B2 fileId no longer exists, but B2 holds the file at its path
+    /// under `currentFileId` — a re-upload whose new id the catalog lost (e.g. a
+    /// merge kept a deleted object's id). Healed by recording `currentFileId` —
+    /// only while the record still holds `recordedFileId`, unencrypted.
+    case staleB2FileId(currentFileId: String, recordedFileId: String)
     case orphanInB2(fileId: String, fileName: String)   // In B2, not in DB
     case missingFromVolume(volumeID: String)            // On other volumes but not this one
     case hashMismatch(volumeID: String, expected: String, actual: String) // File exists but hash differs
@@ -146,7 +163,19 @@ struct HealResult: Sendable {
         case restoredToVolume(volumeID: String, source: Source)
         /// Re-uploaded to B2. `newFileId` must be written back to the catalog/record.
         case restoredToB2(newFileId: String, source: Source)
+        /// Already in B2 under a different fileId than recorded; nothing uploaded.
+        /// `fileId` must be written back to the catalog/record.
+        case relinkedB2(fileId: String)
         case failed(String)
+
+        /// The B2 fileId a heal produced, to write back to the catalog and record.
+        var b2FileIdToRecord: String? {
+            switch self {
+            case .restoredToB2(let newFileId, _): newFileId
+            case .relinkedB2(let fileId): fileId
+            case .restoredToVolume, .failed: nil
+            }
+        }
     }
 
     let outcome: Outcome

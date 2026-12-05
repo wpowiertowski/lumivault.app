@@ -261,7 +261,8 @@ struct ReconciliationView: View {
                 b2FileId: image.b2FileId,
                 storageLocations: image.storageLocations,
                 albumPath: image.primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" } ?? "",
-                isEncrypted: image.isEncrypted
+                isEncrypted: image.isEncrypted,
+                sizeBytes: image.sizeBytes
             )
         }
 
@@ -352,7 +353,7 @@ struct ReconciliationView: View {
                 // save failed, when the copies sent would disagree with the one on disk.
                 if let catalogError {
                     healErrorMessage = catalogError
-                } else if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
+                } else if heals.contains(where: { $0.outcome.b2FileIdToRecord != nil }) {
                     await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
                 }
 
@@ -384,16 +385,17 @@ struct ReconciliationView: View {
     private func applyB2WriteBacks(_ heals: [HealResult], editor: SyncCoordinator.CatalogEditor) async -> String? {
         var fileIds: [String: String] = [:]
         for heal in heals {
-            guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
+            guard let newFileId = heal.outcome.b2FileIdToRecord else { continue }
             fileIds[heal.sha256] = newFileId
         }
-        let catalogError = await SyncCoordinator.catalogNotUpdated(after: "Files were re-uploaded to B2") {
+        let catalogError = await SyncCoordinator.catalogNotUpdated(after: "B2 files were re-uploaded or relinked") {
             try await editor.updateImageB2FileIds(fileIds)
         }
         if catalogError == nil {
-            for record in images where record.isLive {
-                if let newFileId = fileIds[record.sha256] { record.b2FileId = newFileId }
-            }
+            // Looked up once, not per heal: a relink pass can be thousands.
+            let recordsBySHA = Dictionary(images.filter(\.isLive).map { ($0.sha256, $0) },
+                                          uniquingKeysWith: { first, _ in first })
+            for (sha, newFileId) in fileIds { recordsBySHA[sha]?.b2FileId = newFileId }
             try? modelContext.save()
         }
         return catalogError
@@ -413,7 +415,8 @@ struct ReconciliationView: View {
                 b2FileId: image.b2FileId,
                 storageLocations: image.storageLocations,
                 albumPath: image.primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" } ?? "",
-                isEncrypted: image.isEncrypted
+                isEncrypted: image.isEncrypted,
+                sizeBytes: image.sizeBytes
             )
         }
     }
@@ -429,6 +432,7 @@ struct ReconciliationView: View {
         var dangling: [Discrepancy] = []
         var orphansVolume: [Discrepancy] = []
         var danglingB2: [Discrepancy] = []
+        var staleB2: [Discrepancy] = []
         var orphansB2: [Discrepancy] = []
         var missing: [Discrepancy] = []
         var hashMismatches: [Discrepancy] = []
@@ -438,6 +442,7 @@ struct ReconciliationView: View {
             case .danglingLocation: dangling.append(d)
             case .orphanOnVolume: orphansVolume.append(d)
             case .danglingB2FileId: danglingB2.append(d)
+            case .staleB2FileId: staleB2.append(d)
             case .orphanInB2: orphansB2.append(d)
             case .missingFromVolume: missing.append(d)
             case .hashMismatch: hashMismatches.append(d)
@@ -449,6 +454,7 @@ struct ReconciliationView: View {
         if !dangling.isEmpty { groups.append(.init(title: "Missing from Volume", items: dangling)) }
         if !orphansVolume.isEmpty { groups.append(.init(title: "Untracked on Volume", items: orphansVolume)) }
         if !danglingB2.isEmpty { groups.append(.init(title: "Missing from B2", items: danglingB2)) }
+        if !staleB2.isEmpty { groups.append(.init(title: "Out-of-Date B2 File ID", items: staleB2)) }
         if !orphansB2.isEmpty { groups.append(.init(title: "Untracked in B2", items: orphansB2)) }
         if !missing.isEmpty { groups.append(.init(title: "Not Mirrored", items: missing)) }
         return groups
@@ -554,7 +560,7 @@ struct DiscrepancyRow: View {
             }
         }
         switch discrepancy.kind {
-        case .danglingLocation, .danglingB2FileId: return "exclamationmark.triangle"
+        case .danglingLocation, .danglingB2FileId, .staleB2FileId: return "exclamationmark.triangle"
         case .orphanOnVolume, .orphanInB2: return "questionmark.circle"
         case .missingFromVolume: return "arrow.right.circle"
         case .hashMismatch: return "xmark.shield"
@@ -569,7 +575,7 @@ struct DiscrepancyRow: View {
             }
         }
         switch discrepancy.kind {
-        case .danglingLocation, .danglingB2FileId: return .orange
+        case .danglingLocation, .danglingB2FileId, .staleB2FileId: return .orange
         case .orphanOnVolume, .orphanInB2: return .yellow
         case .missingFromVolume: return .blue
         case .hashMismatch: return .red
@@ -581,6 +587,7 @@ struct DiscrepancyRow: View {
         case .danglingLocation(let vid): "Expected on \(volumeName(vid)) but not found"
         case .orphanOnVolume(let vid, let path): "Found on \(volumeName(vid)) at \(path), not in catalog"
         case .danglingB2FileId: "B2 file ID recorded but file not found in bucket"
+        case .staleB2FileId: "Recorded B2 file ID is gone; the file is in the bucket under a new ID"
         case .orphanInB2(_, let name): "In B2 as \(name), not tracked in catalog"
         case .missingFromVolume(let vid): "Not mirrored to \(volumeName(vid))"
         case .hashMismatch(let vid, let expected, let actual): "Hash mismatch on \(volumeName(vid)): expected \(String(expected.prefix(8)))… got \(String(actual.prefix(8)))…"
@@ -696,14 +703,14 @@ struct HealResultRow: View {
 
     private var iconName: String {
         switch result.outcome {
-        case .restoredToVolume, .restoredToB2: "checkmark.shield"
+        case .restoredToVolume, .restoredToB2, .relinkedB2: "checkmark.shield"
         case .failed: "xmark.shield"
         }
     }
 
     private var iconColor: Color {
         switch result.outcome {
-        case .restoredToVolume, .restoredToB2: .green
+        case .restoredToVolume, .restoredToB2, .relinkedB2: .green
         case .failed: .red
         }
     }
@@ -712,6 +719,7 @@ struct HealResultRow: View {
         switch result.outcome {
         case .restoredToVolume(let vid, let source): "Restored to \(volumeName(vid)) from \(sourceName(source))"
         case .restoredToB2(_, let source): "Re-uploaded to B2 from \(sourceName(source))"
+        case .relinkedB2: "Linked to the file already in B2"
         case .failed(let reason): "Heal failed — \(reason)"
         }
     }

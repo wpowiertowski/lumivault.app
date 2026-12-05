@@ -83,6 +83,12 @@ nonisolated struct CatalogImage: Codable, Sendable, Equatable {
     /// decode unchanged and older app versions ignore the unknown key.
     var mediaType: String?
     var durationSeconds: Double?
+    /// When this entry's B2 file id last changed after it was added (a heal
+    /// re-uploading it or relinking it to the file B2 holds, or B2 Sync).
+    /// Optional and omitted when nil, so older catalogs decode unchanged and older
+    /// app versions ignore it. With `addedAt` it dates the entry's version, which
+    /// is how a merge tells the current copy from a stale one.
+    var updatedAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case filename
@@ -97,6 +103,18 @@ nonisolated struct CatalogImage: Codable, Sendable, Equatable {
         case addedAt = "added_at"
         case mediaType = "media_type"
         case durationSeconds = "duration_seconds"
+        case updatedAt = "updated_at"
+    }
+
+    /// Which version of the entry this is, for ordering two copies: first when
+    /// it was added, then when it last changed. A later `addedAt` is a later
+    /// import and always wins — a heal stamped on a copy from before an album was
+    /// deleted and re-imported must not beat the re-import — and `updatedAt` only
+    /// orders changes to one import. Missing dates count as earliest. Second
+    /// precision, as catalog.json stores it, so an in-memory copy and its round
+    /// trip are the same version.
+    var version: (added: Date, updated: Date) {
+        ((addedAt ?? .distantPast).floored, (updatedAt ?? .distantPast).floored)
     }
 }
 
@@ -133,6 +151,7 @@ nonisolated extension Catalog {
                         album.images = album.images.map { image in
                             var image = image
                             image.addedAt = image.addedAt.map(Self.floorToSecond)
+                            image.updatedAt = image.updatedAt.map(Self.floorToSecond)
                             return image
                         }.sorted { $0.sha256 < $1.sha256 }
                         album.addedAt = Self.floorToSecond(album.addedAt)
@@ -229,7 +248,51 @@ nonisolated extension CatalogImage {
     /// heal on one Mac — never converge, and each sync re-pushes its own
     /// version: an endless cross-Mac write loop the byte-level echo check
     /// cannot break.
+    ///
+    /// When the two are different versions (`version`s differ), the newer
+    /// one is taken whole. Picking field by field there mixed versions: after an
+    /// album was deleted and re-imported, a Mac still holding the old entries
+    /// merged them with the new ones and kept whichever `b2FileId` sorted higher
+    /// — often the deleted B2 object's, so the photo could not load from B2 —
+    /// and pushed that back to every other Mac. Only copies of one version (or
+    /// legacy entries with no dates) are reconciled field by field.
+    ///
+    /// A dated copy is newer than an undated (legacy) one: entries written before
+    /// `addedAt` was stamped would otherwise fall back to field by field against
+    /// a re-import or a heal, and the stale id could win again.
+    ///
+    /// One exception: a newer copy with no `b2FileId` takes the older copy's, when
+    /// both describe the same encrypted bytes (both unencrypted, or the same
+    /// nonce). Two Macs can import the same photo independently, and the later
+    /// import lacking an id (B2 off there) must not undo the other's upload. The
+    /// id names one object, encrypted one way, so it never moves without its
+    /// encryption fields: with different ones the newer copy stays whole, with
+    /// no id, and B2 Sync uploads its bytes (it re-uploads an encrypted photo
+    /// rather than adopting whatever is at its path). A copy with a different id
+    /// (a re-import, a heal) still replaces it. The one cost — a re-import with
+    /// B2 off keeps the deleted object's id — shows up as a missing B2 file in
+    /// reconciliation, whose heal re-uploads and stamps it.
+    ///
+    /// Commutative, so two Macs converge. Not strictly associative through the
+    /// borrowed-id exception: with three or more copies — e.g. an import whose
+    /// id later died, a heal of it, and a later independent import with no id —
+    /// the id the newest copy ends up with can depend on the order the Macs
+    /// merged in, and two Macs can hold the same version with different ids,
+    /// which then reconcile field by field (and may settle on a dead one, until
+    /// reconciliation's heal re-uploads or relinks it).
     func reconciled(with other: CatalogImage) -> CatalogImage {
+        let mine = version, theirs = other.version
+        if mine != theirs {
+            let selfIsNewer = mine > theirs
+            var newer = selfIsNewer ? self : other
+            let older = selfIsNewer ? other : self
+            if newer.b2FileId == nil, newer.encryptsLike(older) { newer.b2FileId = older.b2FileId }
+            // The newer copy keeps its own dates: it is that version. Taking the
+            // older copy's later `updatedAt` dated it as a change it never had,
+            // so three Macs merging in different orders could disagree and a dead
+            // id win. (Its `addedAt` is already the latest, as versions order by it.)
+            return newer
+        }
         func pick(_ a: String, _ b: String) -> String { a >= b ? a : b }
         func pick(_ a: String?, _ b: String?) -> String? {
             switch (a, b) {
@@ -275,9 +338,19 @@ nonisolated extension CatalogImage {
             encryptedSizeBytes: pick(encryptedSizeBytes, other.encryptedSizeBytes),
             addedAt: pick(addedAt, other.addedAt),
             mediaType: pick(mediaType, other.mediaType),
-            durationSeconds: pick(durationSeconds, other.durationSeconds)
+            durationSeconds: pick(durationSeconds, other.durationSeconds),
+            updatedAt: pick(updatedAt, other.updatedAt)
         )
     }
+
+    /// Same encryption — both unencrypted, or the same algorithm, key and nonce —
+    /// so a B2 object uploaded for one copy decrypts with the other's fields.
+    private func encryptsLike(_ other: CatalogImage) -> Bool {
+        encryptionAlgorithm == other.encryptionAlgorithm
+            && encryptionKeyId == other.encryptionKeyId
+            && encryptionNonce == other.encryptionNonce
+    }
+
 }
 
 // MARK: - Encoder/Decoder Helpers
@@ -400,4 +473,9 @@ nonisolated extension Catalog {
     nonisolated static func sha256Hex(of data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+}
+
+nonisolated private extension Date {
+    /// Whole seconds, as catalog.json stores dates.
+    var floored: Date { Catalog.floorToSecond(self) }
 }

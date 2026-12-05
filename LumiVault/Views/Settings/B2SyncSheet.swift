@@ -197,7 +197,7 @@ struct B2SyncSheet: View {
             // Recorded together at the end, in SwiftData and catalog.json at once:
             // set on the records alone, as before, the IDs never reached the
             // catalog, and the next hydration from it erased them again.
-            var fileIds: [(image: ImageRecord, fileId: String)] = []
+            var fileIds: [UploadedId] = []
 
             for image in pending {
                 // Cancelled: stop before the next upload. Cancel used to only close
@@ -213,6 +213,9 @@ struct B2SyncSheet: View {
                 // Read before the network calls below: a sync can delete the
                 // record while they run, and reading it then traps.
                 let sha256 = image.sha256
+                let isEncrypted = image.isEncrypted
+                let nonce = image.encryptionNonce
+                let size = image.sizeBytes
 
                 let remotePath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)/\(image.filename)"
 
@@ -235,21 +238,20 @@ struct B2SyncSheet: View {
                 }
 
                 do {
-                    let alreadyExists = try await b2Service.fileExists(
+                    let atPath = try await b2Service.fileAtPath(
                         fileName: remotePath,
                         bucketId: credentials.bucketId,
                         credentials: credentials
                     )
 
-                    if alreadyExists {
-                        let listings = try await b2Service.listAllFiles(
-                            bucketId: credentials.bucketId,
-                            credentials: credentials,
-                            prefix: remotePath
-                        )
-                        if let listing = listings.first(where: { $0.fileName == remotePath }) {
-                            fileIds.append((image, listing.fileId))
-                        }
+                    // Adopt what is already at the path only when it is plainly this
+                    // photo: unencrypted, and the same size. An encrypted one there
+                    // may be another import's bytes under another nonce than this
+                    // record's, and an unencrypted photo must not take another Mac's
+                    // ciphertext (16 bytes longer) as its own. Otherwise upload,
+                    // replacing it with this record's bytes.
+                    if let listing = atPath, !isEncrypted, listing.contentLength == size {
+                        fileIds.append(UploadedId(image: image, fileId: listing.fileId, isEncrypted: isEncrypted, nonce: nonce))
                         alreadyInB2Count += 1
                     } else {
                         let fileId = try await b2Service.uploadImage(
@@ -258,7 +260,7 @@ struct B2SyncSheet: View {
                             sha256: sha256,
                             credentials: credentials
                         )
-                        fileIds.append((image, fileId))
+                        fileIds.append(UploadedId(image: image, fileId: fileId, isEncrypted: isEncrypted, nonce: nonce))
                         uploadedCount += 1
                     }
                 } catch {
@@ -275,16 +277,29 @@ struct B2SyncSheet: View {
         }
     }
 
+    /// A B2 file this sync uploaded or adopted, with the encryption its record had
+    /// then — the bytes in B2 are what that encryption describes.
+    private struct UploadedId {
+        let image: ImageRecord
+        let fileId: String
+        let isEncrypted: Bool
+        let nonce: Data?
+    }
+
     /// Record B2 fileIds in SwiftData and catalog.json in one catalog session, then
-    /// distribute the catalog. A record deleted while the uploads ran is skipped.
-    private func recordFileIds(_ fileIds: [(image: ImageRecord, fileId: String)]) async {
+    /// distribute the catalog. A record deleted while the uploads ran is skipped, and
+    /// so is one whose encryption changed (a sync merged another Mac's re-import):
+    /// its id, stamped, would pair that Mac's encryption with these bytes everywhere.
+    private func recordFileIds(_ fileIds: [UploadedId]) async {
         guard !fileIds.isEmpty else { return }
         do {
             catalogError = try await syncCoordinator.performCatalogEdit(onWait: {
                 waitingForCatalog = true
             }) { editor in
                 waitingForCatalog = false
-                let live = fileIds.filter { $0.image.isLive }
+                let live = fileIds.filter {
+                    $0.image.isLive && $0.image.isEncrypted == $0.isEncrypted && $0.image.encryptionNonce == $0.nonce
+                }
                 let bySHA = Dictionary(live.map { ($0.image.sha256, $0.fileId) }, uniquingKeysWith: { _, last in last })
                 let error = await SyncCoordinator.catalogNotUpdated(after: "The files are in B2") {
                     try await editor.updateImageB2FileIds(bySHA)
@@ -293,7 +308,7 @@ struct B2SyncSheet: View {
                 // disagreed with the catalog, and the sheet called those photos
                 // uploaded until the next hydration erased the IDs again.
                 if error == nil {
-                    for (image, fileId) in live { image.b2FileId = fileId }
+                    for uploaded in live { uploaded.image.b2FileId = uploaded.fileId }
                     try? modelContext.save()
                 }
                 return error

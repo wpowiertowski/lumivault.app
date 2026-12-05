@@ -299,16 +299,17 @@ struct IntegritySheet: View {
                 // it has them — to SwiftData, so the two never disagree.
                 var fileIds: [String: String] = [:]
                 for heal in heals {
-                    guard case .restoredToB2(let newFileId, _) = heal.outcome else { continue }
+                    guard let newFileId = heal.outcome.b2FileIdToRecord else { continue }
                     fileIds[heal.sha256] = newFileId
                 }
-                let catalogError = await SyncCoordinator.catalogNotUpdated(after: "Files were re-uploaded to B2") {
+                let catalogError = await SyncCoordinator.catalogNotUpdated(after: "B2 files were re-uploaded or relinked") {
                     try await editor.updateImageB2FileIds(fileIds)
                 }
                 if catalogError == nil {
-                    for record in images where record.isLive {
-                        if let newFileId = fileIds[record.sha256] { record.b2FileId = newFileId }
-                    }
+                    // Looked up once, not per heal: a relink pass can be thousands.
+                    let recordsBySHA = Dictionary(images.filter(\.isLive).map { ($0.sha256, $0) },
+                                                  uniquingKeysWith: { first, _ in first })
+                    for (sha, newFileId) in fileIds { recordsBySHA[sha]?.b2FileId = newFileId }
                     try? modelContext.save()
                 }
                 return (heals, catalogError)
@@ -329,7 +330,7 @@ struct IntegritySheet: View {
         // when the copies sent would disagree with the one on disk.
         if let catalogError {
             healErrorMessage = catalogError
-        } else if heals.contains(where: { if case .restoredToB2 = $0.outcome { return true } else { return false } }) {
+        } else if heals.contains(where: { $0.outcome.b2FileIdToRecord != nil }) {
             await Task { await syncCoordinator.pushAfterLocalChange(reloadFromDisk: false) }.value
         }
 
