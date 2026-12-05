@@ -18,6 +18,19 @@ nonisolated struct VolumeIdentity: Codable, Sendable, Hashable {
 // nonisolated: this is a plain value type used from the SettingsSyncService actor;
 // opting out of default MainActor isolation makes its Codable conformance and the
 // apply/capture helpers callable there without actor hops.
+/// An encryption key some Mac uses: its id and the PBKDF2 salt it was derived
+/// with. Not secret — with it, the same passphrase derives the same key anywhere.
+nonisolated struct EncryptionIdentity: Codable, Sendable, Hashable {
+    var keyId: String
+    /// Base64 salt.
+    var salt: String
+
+    enum CodingKeys: String, CodingKey {
+        case keyId = "key_id"
+        case salt
+    }
+}
+
 nonisolated struct SyncedSettings: Codable, Sendable {
     var version: Int
     var lastUpdated: Date
@@ -39,6 +52,12 @@ nonisolated struct SyncedSettings: Codable, Sendable {
     /// derive the same key on every Mac.
     var encryptionSalt: String?
     var encryptionKeyId: String?
+    /// Every encryption key any Mac has used (the one above included). The single
+    /// shared identity is first-writer-wins, so a Mac that set up its own key
+    /// before it saw the shared one, or changed its passphrase, used a key whose
+    /// salt no other Mac knew: its photos could be decrypted nowhere else, even
+    /// with the right passphrase. Optional, so older versions decode the doc.
+    var encryptionIdentities: [EncryptionIdentity]?
 
     /// Volumes registered per device (keyed by `deviceIDDefaultsKey` UUID).
     var volumesByHost: [String: [VolumeIdentity]]?
@@ -59,6 +78,7 @@ nonisolated struct SyncedSettings: Codable, Sendable {
         case encryptionEnabled = "encryption_enabled"
         case encryptionSalt = "encryption_salt"
         case encryptionKeyId = "encryption_key_id"
+        case encryptionIdentities = "encryption_identities"
         case volumesByHost = "volumes_by_host"
     }
 }
@@ -131,6 +151,15 @@ nonisolated extension SyncedSettings {
             doc.encryptionSalt = remote?.encryptionSalt
         }
 
+        // Every key known anywhere: the remote list, its single identity (an older
+        // version's doc may have only that), and this Mac's.
+        var identities = Set(remote?.encryptionIdentities ?? [])
+        if let keyId = remote?.encryptionKeyId, let salt = remote?.encryptionSalt {
+            identities.insert(EncryptionIdentity(keyId: keyId, salt: salt))
+        }
+        identities.formUnion(EncryptionService.knownIdentities(defaults: defaults))
+        doc.encryptionIdentities = identities.isEmpty ? nil : identities.sorted { ($0.keyId, $0.salt) < ($1.keyId, $1.salt) }
+
         var hosts = remote?.volumesByHost ?? [:]
         // Deterministic order: [VolumeIdentity] compares order-sensitively in
         // contentEquals, and callers fetch volumes with no guaranteed order.
@@ -141,6 +170,16 @@ nonisolated extension SyncedSettings {
         doc.volumesByHost = hosts
 
         return doc
+    }
+
+    /// Every key identity the document carries: its list and its single shared
+    /// one (an older version's document may have only that).
+    var allEncryptionIdentities: [EncryptionIdentity] {
+        var identities = encryptionIdentities ?? []
+        if let keyId = encryptionKeyId, let salt = encryptionSalt {
+            identities.append(EncryptionIdentity(keyId: keyId, salt: salt))
+        }
+        return identities
     }
 
     /// Write this document's values into local defaults. Called only when the remote
@@ -164,6 +203,9 @@ nonisolated extension SyncedSettings {
             defaults.set(salt, forKey: EncryptionService.saltDefaultsKey)
             defaults.set(keyId, forKey: EncryptionService.keyIdDefaultsKey)
         }
+
+        // Remember every key the other Macs use, so a passphrase can unlock theirs too.
+        EncryptionService.rememberIdentities(allEncryptionIdentities, defaults: defaults)
 
         // Stash other Macs' volume identities for the Volumes settings UI.
         let remoteVolumes = (volumesByHost ?? [:])
@@ -202,6 +244,7 @@ nonisolated extension SyncedSettings {
             && encryptionEnabled == other.encryptionEnabled
             && encryptionSalt == other.encryptionSalt
             && encryptionKeyId == other.encryptionKeyId
+            && Set(encryptionIdentities ?? []) == Set(other.encryptionIdentities ?? [])
             && Self.volumesByHostEqual(volumesByHost, other.volumesByHost)
     }
 

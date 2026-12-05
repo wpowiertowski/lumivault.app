@@ -1,7 +1,13 @@
 import SwiftUI
+import SwiftData
 
 struct EncryptionSettingsView: View {
     @Environment(\.encryptionService) private var encryptionService
+    @Environment(SyncCoordinator.self) private var syncCoordinator
+    @Environment(\.modelContext) private var modelContext
+    /// Keys this library's photos are encrypted with that aren't unlocked here.
+    @State private var lockedKeyIds: [String] = []
+    @State private var isWorking = false
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
     @State private var passphrase = ""
     @State private var confirmPassphrase = ""
@@ -34,6 +40,20 @@ struct EncryptionSettingsView: View {
                 }
             }
 
+            if isKeyLoaded, !lockedKeyIds.isEmpty {
+                Section("Other Keys") {
+                    Text("Some photos are encrypted with keys that aren't unlocked on this Mac — another Mac's, or "
+                         + "this one's before a passphrase change: \(lockedKeyIds.joined(separator: ", ")). Enter the "
+                         + "passphrase they were encrypted with to open them here.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.secondary)
+                    SecureField("Passphrase", text: $passphrase)
+                        .font(Constants.Design.monoBody)
+                    Button("Unlock") { unlockKey() }
+                        .disabled(passphrase.isEmpty || isWorking)
+                }
+            }
+
             if storedKeyId == nil {
                 Section("Set Up Encryption") {
                     SecureField("Passphrase", text: $passphrase)
@@ -46,7 +66,7 @@ struct EncryptionSettingsView: View {
                     Button("Create Encryption Key") {
                         createKey()
                     }
-                    .disabled(passphrase.isEmpty || passphrase != confirmPassphrase)
+                    .disabled(passphrase.isEmpty || passphrase != confirmPassphrase || isWorking)
                     .accessibilityIdentifier("encryption.createKey")
                 }
             } else {
@@ -58,7 +78,7 @@ struct EncryptionSettingsView: View {
 
                         HStack {
                             Button("Unlock") { unlockKey() }
-                                .disabled(passphrase.isEmpty)
+                                .disabled(passphrase.isEmpty || isWorking)
                                 .accessibilityIdentifier("encryption.unlock")
                             Button("Lock") { lockKey() }
                                 .disabled(!isKeyLoaded)
@@ -115,36 +135,68 @@ struct EncryptionSettingsView: View {
             return
         }
 
-        let salt = EncryptionService.getOrCreateSalt()
-        let (key, keyId) = encryptionService.deriveKey(passphrase: passphrase, salt: salt)
-
+        let entered = passphrase
+        isWorking = true
         Task {
+            defer { isWorking = false }
+            // Another Mac may already have a key: take the shared one (its salt) first,
+            // so the same passphrase derives the same key. Set up before it arrived,
+            // this Mac made its own salt — and a key no other Mac could derive.
+            await syncCoordinator.syncSettings()
+            if let shared = EncryptionService.storedKeyId() {
+                let unlocked = await unlock(with: entered)
+                if unlocked.contains(shared) {
+                    encryptionEnabled = true
+                    passphrase = ""
+                    confirmPassphrase = ""
+                    successMessage = "Your other Macs' encryption key is unlocked here too."
+                } else {
+                    errorMessage = "Your other Macs already use an encryption key (key ID \(shared)), and this "
+                        + "passphrase doesn't unlock it. Enter the passphrase you set up on them."
+                }
+                refreshState()
+                return
+            }
+
+            let salt = EncryptionService.getOrCreateSalt()
+            let service = encryptionService
+            let (key, keyId) = await Task.detached { service.deriveKey(passphrase: entered, salt: salt) }.value
             await encryptionService.setKey(key, keyId: keyId)
             EncryptionService.storeKeyId(keyId)
+            EncryptionService.rememberIdentities([EncryptionIdentity(keyId: keyId, salt: salt.base64EncodedString())])
             encryptionEnabled = true
             passphrase = ""
             confirmPassphrase = ""
             successMessage = "Encryption key created."
             refreshState()
+            await syncCoordinator.syncSettings()   // publish it for the other Macs
         }
+    }
+
+    /// Unlock every known key (this Mac's, earlier ones, other Macs') that
+    /// `passphrase` derives, making this Mac's own the one new files use.
+    /// Returns the ids unlocked.
+    private func unlock(with passphrase: String) async -> Set<String> {
+        await encryptionService.unlock(passphrase: passphrase, among: EncryptionService.knownIdentities(),
+                                       ownKeyId: EncryptionService.storedKeyId())
     }
 
     private func unlockKey() {
         errorMessage = nil
         successMessage = nil
-
-        let salt = EncryptionService.getOrCreateSalt()
-        let (key, keyId) = encryptionService.deriveKey(passphrase: passphrase, salt: salt)
-
-        guard keyId == storedKeyId else {
-            errorMessage = "Incorrect passphrase. The derived key does not match."
-            return
-        }
-
+        let entered = passphrase
+        isWorking = true
         Task {
-            await encryptionService.setKey(key, keyId: keyId)
-            passphrase = ""
-            successMessage = "Key unlocked."
+            defer { isWorking = false }
+            let unlocked = await unlock(with: entered)
+            if unlocked.isEmpty {
+                errorMessage = "Incorrect passphrase. It doesn't unlock any key this Mac knows."
+            } else {
+                passphrase = ""
+                successMessage = unlocked.count == 1
+                    ? "Key \(unlocked.first ?? "") unlocked."
+                    : "Keys \(unlocked.sorted().joined(separator: ", ")) unlocked."
+            }
             refreshState()
         }
     }
@@ -159,9 +211,17 @@ struct EncryptionSettingsView: View {
 
     private func refreshState() {
         storedKeyId = EncryptionService.storedKeyId()
+        let used = Self.keyIdsInUse(modelContext)
         Task {
             isKeyLoaded = await encryptionService.isKeyAvailable
+            lockedKeyIds = used.subtracting(await encryptionService.unlockedKeyIds).sorted()
         }
+    }
+
+    /// The keys this library's encrypted photos name.
+    static func keyIdsInUse(_ context: ModelContext) -> Set<String> {
+        let descriptor = FetchDescriptor<ImageRecord>(predicate: #Predicate { $0.isEncrypted })
+        return Set(((try? context.fetch(descriptor)) ?? []).compactMap(\.encryptionKeyId))
     }
 }
 
@@ -169,6 +229,7 @@ struct EncryptionSettingsView: View {
 
 private struct ChangePassphraseSheet: View {
     let encryptionService: EncryptionService
+    @Environment(SyncCoordinator.self) private var syncCoordinator
     let onComplete: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var currentPassphrase = ""
@@ -197,7 +258,7 @@ private struct ChangePassphraseSheet: View {
                     .foregroundStyle(.red)
             }
 
-            Text("Changing the passphrase creates a new encryption key. Previously encrypted files will still use the old key. New files will use the new key.")
+            Text("Changing the passphrase creates a new encryption key for new files. Files encrypted earlier keep the old key: unlocking with the old passphrase opens them, here and on your other Macs.")
                 .font(Constants.Design.monoCaption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -218,7 +279,7 @@ private struct ChangePassphraseSheet: View {
         let salt = EncryptionService.getOrCreateSalt()
 
         // Verify current passphrase
-        let (_, currentKeyId) = encryptionService.deriveKey(passphrase: currentPassphrase, salt: salt)
+        let (currentKey, currentKeyId) = encryptionService.deriveKey(passphrase: currentPassphrase, salt: salt)
         guard currentKeyId == EncryptionService.storedKeyId() else {
             errorMessage = "Current passphrase is incorrect."
             return
@@ -229,10 +290,18 @@ private struct ChangePassphraseSheet: View {
         let (newKey, newKeyId) = encryptionService.deriveKey(passphrase: newPassphrase, salt: newSalt)
 
         Task {
+            // The old key stays unlocked and known: photos encrypted with it still
+            // name it, and with only the new key they could no longer be opened.
+            await encryptionService.addKey(currentKey, keyId: currentKeyId)
             await encryptionService.setKey(newKey, keyId: newKeyId)
+            EncryptionService.rememberIdentities([
+                EncryptionIdentity(keyId: currentKeyId, salt: salt.base64EncodedString()),
+                EncryptionIdentity(keyId: newKeyId, salt: newSalt.base64EncodedString()),
+            ])
             EncryptionService.storeKeyId(newKeyId)
             onComplete()
             dismiss()
+            await syncCoordinator.syncSettings()   // other Macs learn the new key
         }
     }
 }

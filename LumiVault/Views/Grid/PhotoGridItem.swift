@@ -78,13 +78,14 @@ struct PhotoGridItem: View {
     }
 
     /// Media-type-aware regeneration from a file on a mounted volume.
-    private func generate(at fileURL: URL, sha256: String, isEncrypted: Bool, nonce: Data?) async throws {
+    private func generate(at fileURL: URL, sha256: String, isEncrypted: Bool, nonce: Data?, keyId: String?) async throws {
         if image.mediaType == .video {
             if isEncrypted, let nonce {
                 try await thumbnailService.generateVideoThumbnail(
                     fromEncryptedFileAt: fileURL,
                     nonce: nonce,
                     sha256: sha256,
+                    keyId: keyId,
                     fileExtension: fileURL.pathExtension,
                     encryption: encryptionService
                 )
@@ -96,6 +97,7 @@ struct PhotoGridItem: View {
                 fromEncryptedFileAt: fileURL,
                 nonce: nonce,
                 sha256: sha256,
+                keyId: keyId,
                 encryption: encryptionService
             )
         } else {
@@ -119,6 +121,7 @@ struct PhotoGridItem: View {
         let sha256 = image.sha256
         let isEncrypted = image.isEncrypted
         let nonce = image.encryptionNonce
+        let keyId = image.encryptionKeyId
         let locations = image.storageLocations
         var didAttemptGeneration = false
 
@@ -130,7 +133,7 @@ struct PhotoGridItem: View {
             didAttemptGeneration = true
 
             do {
-                try await generate(at: fileURL, sha256: sha256, isEncrypted: isEncrypted, nonce: nonce)
+                try await generate(at: fileURL, sha256: sha256, isEncrypted: isEncrypted, nonce: nonce, keyId: keyId)
                 if scoped { mountURL.stopAccessingSecurityScopedResource() }
                 thumbnail = await thumbnailService.thumbnail(for: sha256, size: .grid)
                 if recordIsLive { image.thumbnailState = .generated }
@@ -148,12 +151,12 @@ struct PhotoGridItem: View {
         // local-only state). All storage targets share the year/month/day/album layout,
         // so probe the library and every registered volume at the derived path and
         // re-record any location where the file actually lives.
-        if await regenerateFromDerivedPath(sha256: sha256, isEncrypted: isEncrypted, nonce: nonce, known: locations) {
+        if await regenerateFromDerivedPath(sha256: sha256, isEncrypted: isEncrypted, nonce: nonce, keyId: keyId, known: locations) {
             return
         }
 
         // Last resort: pull the original from B2 and thumbnail it locally.
-        if await regenerateFromB2(sha256: sha256, isEncrypted: isEncrypted, nonce: nonce) {
+        if await regenerateFromB2(sha256: sha256, isEncrypted: isEncrypted, nonce: nonce, keyId: keyId) {
             return
         }
 
@@ -168,7 +171,7 @@ struct PhotoGridItem: View {
     /// Returns true when a thumbnail was generated; also records the discovered
     /// location so detail view, verify, and delete flows can use it.
     private func regenerateFromDerivedPath(
-        sha256: String, isEncrypted: Bool, nonce: Data?, known: [StorageLocation]
+        sha256: String, isEncrypted: Bool, nonce: Data?, keyId: String?, known: [StorageLocation]
     ) async -> Bool {
         guard recordIsLive, let album = image.primaryAlbum else { return false }
         let relativePath = "\(album.year)/\(album.month)/\(album.day)/\(album.name)/\(image.filename)"
@@ -186,7 +189,7 @@ struct PhotoGridItem: View {
             guard FileManager.default.fileExists(atPath: fileURL.path) else { continue }
 
             do {
-                try await generate(at: fileURL, sha256: sha256, isEncrypted: isEncrypted, nonce: nonce)
+                try await generate(at: fileURL, sha256: sha256, isEncrypted: isEncrypted, nonce: nonce, keyId: keyId)
             } catch {
                 if error is EncryptionService.EncryptionError { return false }
                 continue
@@ -203,7 +206,7 @@ struct PhotoGridItem: View {
 
     /// Download the original from B2 and thumbnail it. Network failures leave the
     /// state `.pending` so the grid retries on a later appearance.
-    private func regenerateFromB2(sha256: String, isEncrypted: Bool, nonce: Data?) async -> Bool {
+    private func regenerateFromB2(sha256: String, isEncrypted: Bool, nonce: Data?, keyId: String?) async -> Bool {
         guard recordIsLive, let fileId = image.b2FileId,
               let credentials = B2Credentials.load() else { return false }
 
@@ -213,7 +216,7 @@ struct PhotoGridItem: View {
 
         let plaintext: Data
         if isEncrypted, let nonce {
-            guard let decrypted = try? await encryptionService.decryptData(raw, nonce: nonce, sha256: sha256) else {
+            guard let decrypted = try? await encryptionService.decryptData(raw, nonce: nonce, sha256: sha256, keyId: keyId) else {
                 return false
             }
             plaintext = decrypted

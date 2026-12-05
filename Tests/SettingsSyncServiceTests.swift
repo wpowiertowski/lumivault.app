@@ -1,6 +1,9 @@
 import Testing
 import Foundation
 @testable import LumiVault
+import CryptoKit
+
+private typealias CryptoKitKey = SymmetricKey
 
 // MARK: - SettingsSyncService Tests
 //
@@ -185,6 +188,126 @@ struct SettingsSyncServiceTests {
         // …and the shared document still carries the first writer's identity.
         let doc = try readRemote(syncURL)
         #expect(doc.encryptionKeyId == "remotekey0000000")
+    }
+
+    // MARK: - Encryption across Macs
+
+    /// A Mac's encryption set-up as the Encryption settings make it: a salt, the
+    /// key it derives, and the identity remembered.
+    private func setUpKey(_ passphrase: String, salt: Data, on defaults: UserDefaults,
+                          with service: EncryptionService) -> (key: CryptoKitKey, keyId: String) {
+        let (key, keyId) = service.deriveKey(passphrase: passphrase, salt: salt)
+        defaults.set(salt, forKey: EncryptionService.saltDefaultsKey)
+        defaults.set(keyId, forKey: EncryptionService.keyIdDefaultsKey)
+        EncryptionService.rememberIdentities([EncryptionIdentity(keyId: keyId, salt: salt.base64EncodedString())],
+                                             defaults: defaults)
+        return (key, keyId)
+    }
+
+    /// A photo encrypted with `key`: its ciphertext and nonce.
+    private func encryptPhoto(_ plaintext: Data, sha256: String, key: CryptoKitKey) throws -> (Data, Data) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lumivault-enc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("photo.jpg")
+        let sealed = dir.appendingPathComponent("photo.jpg.enc")
+        try plaintext.write(to: source)
+        let (nonce, _) = try EncryptionService.encryptFileWithKey(at: source, to: sealed, sha256: sha256, key: key)
+        return (try Data(contentsOf: sealed), nonce)
+    }
+
+    /// Unlock on a Mac what `passphrase` opens among the keys it knows, as Settings does.
+    private func unlock(_ passphrase: String, on defaults: UserDefaults, into service: EncryptionService) async -> Set<String> {
+        await service.unlock(passphrase: passphrase, among: EncryptionService.knownIdentities(defaults: defaults),
+                             ownKeyId: defaults.string(forKey: EncryptionService.keyIdDefaultsKey))
+    }
+
+    /// Set up on one Mac, a photo encrypted there opens on another once settings
+    /// sync — the same passphrase derives the same key from the shared salt.
+    @Test func aPhotoEncryptedOnOneMacDecryptsOnAnother() async throws {
+        let syncURL = makeSyncURL()
+        defer { try? FileManager.default.removeItem(at: syncURL.deletingLastPathComponent()) }
+        let (suiteA, macA) = makeDefaults()
+        let (suiteB, macB) = makeDefaults()
+        let encA = EncryptionService(), encB = EncryptionService()
+
+        let (keyA, idA) = setUpKey("correct horse", salt: Data(repeating: 0xA1, count: 32), on: macA, with: encA)
+        try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteA).sync(localVolumes: [])
+        let plaintext = Data("a photo's bytes".utf8)
+        let (ciphertext, nonce) = try encryptPhoto(plaintext, sha256: "sha-a", key: keyA)
+
+        try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteB).sync(localVolumes: [])
+        #expect(await unlock("wrong horse", on: macB, into: encB).isEmpty, "a wrong passphrase unlocked a key")
+        #expect(await unlock("correct horse", on: macB, into: encB) == [idA])
+        #expect(try await encB.decryptData(ciphertext, nonce: nonce, sha256: "sha-a", keyId: idA) == plaintext)
+    }
+
+    /// Each Mac set up its own key before it saw the other's: two salts, so the
+    /// same passphrase derived two keys, and neither Mac knew the other's salt —
+    /// each one's photos opened nowhere else. Settings now carry every key's
+    /// identity, so the passphrase unlocks both keys on both Macs.
+    @Test func macsThatSetUpTheirOwnKeysOpenEachOthersPhotos() async throws {
+        let syncURL = makeSyncURL()
+        defer { try? FileManager.default.removeItem(at: syncURL.deletingLastPathComponent()) }
+        let (suiteA, macA) = makeDefaults()
+        let (suiteB, macB) = makeDefaults()
+        let encA = EncryptionService(), encB = EncryptionService()
+
+        let (keyA, idA) = setUpKey("correct horse", salt: Data(repeating: 0xA1, count: 32), on: macA, with: encA)
+        let (keyB, idB) = setUpKey("correct horse", salt: Data(repeating: 0xB2, count: 32), on: macB, with: encB)
+        #expect(idA != idB)
+        let fromA = try encryptPhoto(Data("from A".utf8), sha256: "sha-a", key: keyA)
+        let fromB = try encryptPhoto(Data("from B".utf8), sha256: "sha-b", key: keyB)
+
+        for suite in [suiteA, suiteB, suiteA] {
+            try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suite).sync(localVolumes: [])
+        }
+        #expect(await unlock("correct horse", on: macA, into: encA) == [idA, idB])
+        #expect(await unlock("correct horse", on: macB, into: encB) == [idA, idB])
+        #expect(try await encA.decryptData(fromB.0, nonce: fromB.1, sha256: "sha-b", keyId: idB) == Data("from B".utf8))
+        #expect(try await encB.decryptData(fromA.0, nonce: fromA.1, sha256: "sha-a", keyId: idA) == Data("from A".utf8))
+        // Each Mac still encrypts new photos with its own key.
+        #expect(await encA.cachedKeyId == idA)
+        #expect(await encB.cachedKeyId == idB)
+    }
+
+    /// A passphrase change makes a new key; photos encrypted before keep the old
+    /// one. Both stay openable, on this Mac and the others.
+    @Test func photosFromBeforeAndAfterAPassphraseChangeOpenEverywhere() async throws {
+        let syncURL = makeSyncURL()
+        defer { try? FileManager.default.removeItem(at: syncURL.deletingLastPathComponent()) }
+        let (suiteA, macA) = makeDefaults()
+        let (suiteB, macB) = makeDefaults()
+        let encA = EncryptionService(), encB = EncryptionService()
+        let salt = Data(repeating: 0xA1, count: 32)
+
+        let (oldKey, oldId) = setUpKey("old phrase", salt: salt, on: macA, with: encA)
+        try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteA).sync(localVolumes: [])
+        try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteB).sync(localVolumes: [])
+        let before = try encryptPhoto(Data("before".utf8), sha256: "sha-1", key: oldKey)
+
+        let (newKey, newId) = setUpKey("new phrase", salt: salt, on: macA, with: encA)   // the change
+        try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteA).sync(localVolumes: [])
+        let after = try encryptPhoto(Data("after".utf8), sha256: "sha-2", key: newKey)
+
+        try await SettingsSyncService(syncURL: syncURL, defaultsSuiteName: suiteB).sync(localVolumes: [])
+        #expect(await unlock("new phrase", on: macB, into: encB) == [newId])
+        #expect(await unlock("old phrase", on: macB, into: encB) == [oldId])
+        #expect(try await encB.decryptData(after.0, nonce: after.1, sha256: "sha-2", keyId: newId) == Data("after".utf8))
+        #expect(try await encB.decryptData(before.0, nonce: before.1, sha256: "sha-1", keyId: oldId) == Data("before".utf8))
+    }
+
+    /// A photo whose key isn't unlocked says which key it needs — decrypting with
+    /// the current key instead failed as "unable to load".
+    @Test func aPhotoWhoseKeyIsntUnlockedNamesIt() async throws {
+        let service = EncryptionService()
+        let (key, keyId) = service.deriveKey(passphrase: "p", salt: Data(repeating: 1, count: 32))
+        await service.setKey(key, keyId: keyId)
+        let (ciphertext, nonce) = try encryptPhoto(Data("x".utf8), sha256: "s", key: key)
+        #expect(try await service.decryptData(ciphertext, nonce: nonce, sha256: "s", keyId: nil) == Data("x".utf8))
+        await #expect(throws: EncryptionService.EncryptionError.self) {
+            _ = try await service.decryptData(ciphertext, nonce: nonce, sha256: "s", keyId: "someone-else")
+        }
     }
 
     // MARK: - Volume identities

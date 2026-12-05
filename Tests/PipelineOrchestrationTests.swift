@@ -299,6 +299,35 @@ struct PipelineOrchestrationTests {
         #expect(record.encryptionNonce == nonce, "the record's nonce changed")
     }
 
+    /// After a passphrase change (or with another Mac's key unlocked too), an
+    /// archived photo is re-encrypted with the key its record names, not the
+    /// current one — it still reproduces the archived bytes.
+    @Test func anEncryptedPhotoIsReencryptedWithItsOwnKeyNotTheCurrentOne() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let salt = Data(repeating: 0x11, count: 32)
+        let (oldKey, oldId) = h.encryptionService.deriveKey(passphrase: "old", salt: salt)
+        await h.encryptionService.setKey(oldKey, keyId: oldId)
+        let urls = try h.makeImages(count: 1)
+        let coordinator = h.makeCoordinator()
+        var trip = h.settings(albumName: "Trip")
+        trip.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+
+        let (newKey, newId) = h.encryptionService.deriveKey(passphrase: "new", salt: salt)
+        await h.encryptionService.setKey(newKey, keyId: newId)   // the old one stays unlocked
+        var beach = h.settings(albumName: "Beach")
+        beach.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: beach, modelContext: h.context, progress: h.progress)
+
+        let archived = try Data(contentsOf: h.albumDirectory.appendingPathComponent(record.filename))
+        let copied = try Data(contentsOf: h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(record.filename)"))
+        #expect(copied == archived)
+        #expect(record.encryptionKeyId == oldId)
+        #expect(Set(record.albums.map(\.name)) == ["Trip", "Beach"])
+    }
+
     /// The same, with encryption off (or another key): the bytes can't be
     /// reproduced, so nothing is copied into the second album's folder, and the
     /// photo isn't added to it. Its existing copies are unchanged.
