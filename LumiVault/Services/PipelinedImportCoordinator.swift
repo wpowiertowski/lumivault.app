@@ -117,7 +117,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
     private let hasher = HasherService()
     private let thumbnailService = ThumbnailService()
     private let redundancyService = RedundancyService()
-    private let b2Service = B2Service()
+    private let b2Service: B2Service
     private let catalogService: CatalogService
     private let encryptionService: EncryptionService
 
@@ -143,8 +143,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         catalogService: CatalogService,
         encryptionService: EncryptionService,
         catalogURL: URL = Constants.Paths.resolvedCatalogURL,
-        saveCatalog: (@MainActor (CatalogService) async throws -> Void)? = nil
+        saveCatalog: (@MainActor (CatalogService) async throws -> Void)? = nil,
+        b2Service: B2Service = B2Service()
     ) {
+        self.b2Service = b2Service
         self.catalogService = catalogService
         self.encryptionService = encryptionService
         self.catalogURL = catalogURL
@@ -541,6 +543,15 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     if item.error == nil {
                         progress.errors.append("Import failed: \(item.originalFilename) — unable to process file")
                     }
+                    continue
+                }
+
+                if item.nameTakenInAlbum {
+                    progress.filesDropped += 1
+                    progress.errors.append(
+                        "\(snap.filename) wasn't added to \(settings.albumName): it's already archived in another "
+                        + "album under that name, and a different photo in this import has the same name here."
+                    )
                     continue
                 }
 
@@ -964,6 +975,23 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         return filename
     }
 
+    /// Claim `filename` in the target album for a photo that already has it (a
+    /// duplicate keeps its record's name). False when a different photo holds it.
+    @MainActor
+    private static func claimFilename(
+        _ filename: String,
+        sha256: String,
+        registry: FilenameRegistry,
+        settings: ImportSettings,
+        ctx: ModelContext
+    ) -> Bool {
+        seedRegistryIfNeeded(registry, settings: settings, ctx: ctx)
+        let key = filename.lowercased()
+        if let owner = registry.owners[key], owner != sha256 { return false }
+        registry.owners[key] = sha256
+        return true
+    }
+
     /// Seed the registry from the target album's existing records (pre-import
     /// state) so a re-import collides a new asset against names already on disk,
     /// not just names added earlier in this same run.
@@ -1054,6 +1082,17 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
                 if let existing {
                     mutableItem.isDuplicate = true
+                    // Its name, in the target album: claimed, so a different photo
+                    // arriving later is renamed as usual — or, held by a different
+                    // photo already, not taken over (it can't be renamed: the record
+                    // keeps one name in every album). Unclaimed, the two shared one
+                    // path on the volumes and in B2, each overwriting the other.
+                    let existingName = existing.filename
+                    let nameFree = await MainActor.run {
+                        Self.claimFilename(existingName, sha256: hash, registry: filenameRegistry,
+                                           settings: settings, ctx: ctx.value)
+                    }
+                    if !nameFree { mutableItem.nameTakenInAlbum = true }
                     mutableItem.snapshot = ImageRecordSnapshot(
                         sha256: hash,
                         filename: existing.filename,
@@ -1232,7 +1271,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 continue
             }
 
-            let encryptedURL = staging.appendingPathComponent(snap.filename + ".enc")
+            // Named by content: a duplicate keeps its record's name, which a different
+            // photo in this import may share — named by file, one overwrote the other's
+            // ciphertext before it was copied and uploaded.
+            let encryptedURL = staging.appendingPathComponent(snap.sha256 + ".enc")
             // Reserve budget for the one-shot seal's peak (~3x file size) so a
             // batch of large videos can't stack their buffers all at once.
             let encWeight = snap.sizeBytes * Constants.Media.encryptionMemoryFactor
@@ -1255,7 +1297,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         record.encryptionNonce = nonce
                         record.encryptionKeyId = encKeyId
                     }
-                    progress.filesEncrypted += 1
+                    if isNew { progress.filesEncrypted += 1 }
                     progress.currentFile = progress.filesEncrypted
                     progress.currentFilename = fname
                 }
@@ -1407,6 +1449,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             // reproduce (encryption off, or another key): its plaintext is not
             // mirrored under a record that says encrypted. Its existing copies stay
             // where they are, and the album still lists it.
+            if item.nameTakenInAlbum {   // reported by the catalog stage
+                await outputCh.send(mutableItem)
+                continue
+            }
             let sha = snap.sha256
             let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
             if recordIsEncrypted && item.encryptionNonce == nil {
@@ -1526,7 +1572,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             if Task.isCancelled { break }
 
             var mutableItem = item
-            guard let snap = item.snapshot, item.error == nil else {
+            // A duplicate whose album slot another photo holds: that photo's file.
+            guard let snap = item.snapshot, item.error == nil, !item.nameTakenInAlbum else {
                 await outputCh.send(mutableItem)
                 continue
             }
@@ -1553,13 +1600,21 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 // only its plaintext is here, and nothing of it is uploaded or
                 // adopted (nor copied, by the copy stage).
                 let sha = snap.sha256
-                let recordIsEncrypted = await MainActor.run { recordsBySHA[sha]?.isEncrypted ?? false }
+                let (recordIsEncrypted, recordedId) = await MainActor.run {
+                    (recordsBySHA[sha]?.isEncrypted ?? false, recordsBySHA[sha]?.b2FileId)
+                }
                 let hasFreshCiphertext = item.encryptionNonce != nil
                 let mayUpload = !recordIsEncrypted || hasFreshCiphertext
                 var adoptable: B2FileListing?
                 if let atPath, !recordIsEncrypted, !hasFreshCiphertext {
                     let size = (try? FileManager.default.attributesOfItem(atPath: item.activeFileURL.path)[.size] as? NSNumber)?.int64Value
                     adoptable = atPath.contentLength == size ? atPath : nil
+                } else if let atPath, recordIsEncrypted, !snap.isNew, atPath.fileId == recordedId {
+                    // Re-encrypted under its recorded nonce, it is the archived file
+                    // byte for byte — and that file is at the path under its recorded
+                    // id: nothing to upload. (Re-importing an encrypted album used to
+                    // upload every photo again.)
+                    adoptable = atPath
                 }
                 if adoptable == nil, mayUpload {
                     let uploadOnAttempt: @Sendable (Int) -> Void = { attempt in

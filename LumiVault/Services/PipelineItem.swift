@@ -27,6 +27,11 @@ struct PipelineItem: Sendable {
     var sha256: String?
     var sizeBytes: Int64 = 0
     var isDuplicate: Bool = false
+    /// A duplicate whose name a different photo already holds in the target album
+    /// (this import's): it keeps its record's name, so it can't take that slot.
+    /// Not copied, uploaded or added to the album: listed there too, deleting it
+    /// from the album would delete the other photo's file at that path.
+    var nameTakenInAlbum: Bool = false
     var perceptualHash: Data?
     /// Probed during the hashing phase — videos only.
     var durationSeconds: Double?
