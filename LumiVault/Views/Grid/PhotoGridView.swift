@@ -134,6 +134,12 @@ struct PhotoGridView: View {
                     // save is reported, not thrown. The record stays, matching
                     // catalog.json (which still lists the photo), so the delete can
                     // be repeated: dropped, the next reload brought the entry back.
+                    // Also in other albums: an entry of theirs may have recorded the file
+                    // just deleted (one id per photo, before), relinked first.
+                    if image.isLive, image.albums.count > 1 {
+                        await editor.stageRelinks(of: [image], deletedB2FileIds: result.deletedB2FileIds,
+                                                  excludingAlbum: input.albumPath)
+                    }
                     let catalogError = await SyncCoordinator.catalogNotUpdated(then: SyncCoordinator.deleteCanBeRepeated) {
                         try await editor.removeImage(sha256: sha256, albumName: album.name,
                                                      year: album.year, month: album.month, day: album.day)
@@ -147,6 +153,9 @@ struct PhotoGridView: View {
                         selectedImage = nil
                     }
                     let recordDeleted = image.removeFromAlbum(album, context: modelContext)
+                    // Still in other albums, it may have kept this album's B2 file id,
+                    // deleted just now: it takes its next album's.
+                    if !recordDeleted { await editor.refreshLibraryB2FileIds(of: [image]) }
                     try? modelContext.save()
                     return (result, sha256, recordDeleted, catalogError)
                 }

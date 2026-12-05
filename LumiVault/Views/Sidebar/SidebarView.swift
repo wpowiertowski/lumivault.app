@@ -229,6 +229,11 @@ struct SidebarView: View {
                     // save is reported, not thrown. The album stays, matching
                     // catalog.json (which still lists it), so the delete can be
                     // repeated: dropped, the next reload brought the entry back.
+                    // Photos also in other albums: an entry of theirs may have recorded
+                    // a file just deleted (one id per photo, before), relinked first.
+                    let alsoElsewhere = album.images.filter { $0.isLive && $0.albums.count > 1 }
+                    await editor.stageRelinks(of: alsoElsewhere, deletedB2FileIds: result.deletedB2FileIds,
+                                              excludingAlbum: albumPath)
                     let catalogError = await SyncCoordinator.catalogNotUpdated(then: SyncCoordinator.deleteCanBeRepeated) {
                         try await editor.removeAlbum(name: album.name, year: album.year, month: album.month, day: album.day)
                     }
@@ -249,12 +254,18 @@ struct SidebarView: View {
                         selectedAlbum = nil
                     }
                     var deletedSHAs: [String] = []
+                    var survivors: [ImageRecord] = []
                     for image in album.images {
                         if image.removeFromAlbum(album, context: modelContext) {
                             deletedSHAs.append(image.sha256)
+                        } else {
+                            survivors.append(image)
                         }
                     }
                     modelContext.delete(album)
+                    // A photo still in other albums may have kept this album's B2 file
+                    // id, deleted just now: it takes its next album's.
+                    await editor.refreshLibraryB2FileIds(of: survivors)
                     try? modelContext.save()
                     return (result, deletedSHAs, catalogError)
                 }

@@ -295,24 +295,56 @@ struct CatalogServiceMergeTests {
                                     b2FileId: "4_z_zzz_dead", addedAt: added)
         let service = CatalogService()
         await service.addImage(original, toAlbum: "Trip", year: "2026", month: "07", day: "28")
-        await service.updateImageB2FileId(sha256: "aa", b2FileId: "4_z_aaa_live")
+        await service.recordB2FileIds([B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Trip", fileId: "4_z_aaa_live")])
 
         let merged = await service.merge(remote: oneAlbum([original], albumAdded: added))
 
         let image = tripImages(merged)["aa"]
         #expect(image?.b2FileId == "4_z_aaa_live")
         #expect(image?.updatedAt != nil)
-        // Every album entry of the photo gets it: the library keeps one id per
-        // photo, and entries left disagreeing were undone by the next hydration.
-        await service.addImage(original, toAlbum: "Beach", year: "2026", month: "07", day: "29")
-        await service.updateImageB2FileIds(["aa": "4_z_new"])
-        let all = await service.currentCatalog()
-        #expect(all.years["2026"]?.months["07"]?.days["29"]?.albums["Beach"]?.images.first?.b2FileId == "4_z_new")
-        #expect(tripImages(all)["aa"]?.b2FileId == "4_z_new")
         // Re-recording the same id is no change, and no new stamp.
-        let stamp = tripImages(all)["aa"]?.updatedAt
-        await service.updateImageB2FileId(sha256: "aa", b2FileId: "4_z_new")
+        let stamp = tripImages(await service.currentCatalog())["aa"]?.updatedAt
+        await service.recordB2FileIds([B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Trip", fileId: "4_z_aaa_live")])
         #expect(tripImages(await service.currentCatalog())["aa"]?.updatedAt == stamp)
+    }
+
+    /// Each album's upload is its own B2 object, at its own path, so a new id
+    /// goes into the entry of the album whose path holds it — not into every
+    /// album's, which left the others on that album's file, dead once that album
+    /// was deleted. Entries holding the dead id it replaces take it too (cleared,
+    /// a merge with a copy from before the heal brought the dead id back).
+    @Test func aB2FileIdIsRecordedInItsOwnAlbumsEntry() async throws {
+        let added = Date(timeIntervalSince1970: 1_700_000_000)   // one import, on every copy
+        let image = { (id: String?) in
+            CatalogImage(filename: "a.heic", sha256: "aa", sizeBytes: 1, par2Filename: "", b2FileId: id, addedAt: added)
+        }
+        let service = CatalogService()
+        await service.addImage(image("dead"), toAlbum: "Trip", year: "2026", month: "07", day: "28")
+        await service.addImage(image("beach-own"), toAlbum: "Beach", year: "2026", month: "07", day: "28")
+        await service.addImage(image("dead"), toAlbum: "Copy", year: "2026", month: "07", day: "28")
+        func ids() async -> [String: String?] {
+            let albums = await service.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums ?? [:]
+            return albums.mapValues { $0.images.first?.b2FileId }
+        }
+
+        await service.recordB2FileIds([B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Trip", fileId: "trip-new",
+                                                      replacing: "dead")])
+        #expect(await ids() == ["Trip": "trip-new", "Beach": "beach-own", "Copy": "trip-new"])
+
+        // Merged with a copy from before the heal, no entry gets the dead id back.
+        let before = CatalogService()
+        await before.addImage(image("dead"), toAlbum: "Trip", year: "2026", month: "07", day: "28")
+        await before.addImage(image("dead"), toAlbum: "Copy", year: "2026", month: "07", day: "28")
+        let merged = await service.merge(remote: await before.currentCatalog())
+        let mergedIds = (merged.years["2026"]?.months["07"]?.days["28"]?.albums ?? [:]).mapValues { $0.images.first?.b2FileId }
+        #expect(mergedIds["Trip"] == "trip-new")
+        #expect(mergedIds["Copy"] == "trip-new", "a merge brought back the dead id")
+
+        // An album the catalog doesn't list: recorded where there's none, so it's somewhere.
+        let other = CatalogService()
+        await other.addImage(image(nil), toAlbum: "Trip", year: "2026", month: "07", day: "28")
+        await other.recordB2FileIds([B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Recovered", fileId: "x")])
+        #expect(await other.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first?.b2FileId == "x")
     }
 
     /// Copies of one version (equal dates, or legacy entries with none) still
@@ -1335,6 +1367,43 @@ struct SwiftDataModelTests {
         )
     }
 
+    /// A photo in two albums has a B2 file in each, and the library keeps one id:
+    /// its primary album's, the one the scan and heals check. Copied from whichever
+    /// entry hydration read last, it was as likely the other album's — dead once
+    /// that album was deleted. Eight photos, so the old order can't pass by chance.
+    @Test func hydrationKeepsEachPhotosPrimaryAlbumsB2FileId() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let shas = (0..<8).map { "sha\($0)" }
+        func album(_ name: String) -> CatalogAlbum {
+            CatalogAlbum(addedAt: .now, images: shas.map {
+                CatalogImage(filename: "\($0).heic", sha256: $0, sizeBytes: 1, par2Filename: "", b2FileId: "\(name)-\($0)")
+            })
+        }
+        let catalog = Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(
+            days: ["28": CatalogDay(albums: ["Beach": album("Beach"), "Trip": album("Trip")])]
+        )])])
+        SyncCoordinator.hydrate(catalog: catalog, into: context)
+        let records = try context.fetch(FetchDescriptor<ImageRecord>())
+        // No stored copies: the primary album is the first by date, then name.
+        #expect(records.allSatisfy { $0.b2FileId == "Beach-\($0.sha256)" })
+
+        // Stored under Trip: Trip is primary, and its file is the one kept.
+        for record in records {
+            record.storageLocations = [StorageLocation(volumeID: "v", relativePath: "2026/07/28/Trip/\(record.filename)")]
+        }
+        SyncCoordinator.hydrate(catalog: catalog, into: context)
+        #expect(records.allSatisfy { $0.b2FileId == "Trip-\($0.sha256)" })
+
+        // The primary album's entry records none: another album's, any copy loads.
+        var noTripIds = catalog
+        noTripIds.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"] = CatalogAlbum(addedAt: .now, images: shas.map {
+            CatalogImage(filename: "\($0).heic", sha256: $0, sizeBytes: 1, par2Filename: "")
+        })
+        SyncCoordinator.hydrate(catalog: noTripIds, into: context)
+        #expect(records.allSatisfy { $0.b2FileId == "Beach-\($0.sha256)" })
+    }
+
     @Test func albumRecordDateLabel() throws {
         let album = AlbumRecord(name: "Vacation", year: "2025", month: "07", day: "15")
         #expect(album.dateLabel == "2025-07-15")
@@ -1405,6 +1474,106 @@ struct SwiftDataModelTests {
 
 @Suite @MainActor
 struct ReconciliationDiffTests {
+    /// Each album's upload is its own B2 object, but a record keeps one id: the
+    /// other albums' files were reported untracked though the catalog lists them.
+    @Test func b2FilesTheCatalogListsAreNotUntracked() {
+        let snapshot = ImageSnapshot(sha256: "aa", filename: "a.heic", par2Filename: "", b2FileId: "trip-id",
+                                     storageLocations: [], albumPath: "2026/07/28/Trip", sizeBytes: 1)
+        let files = [B2FileListing(fileId: "trip-id", fileName: "2026/07/28/Trip/a.heic", contentLength: 1),
+                     B2FileListing(fileId: "beach-id", fileName: "2026/07/28/Beach/a.heic", contentLength: 1),
+                     B2FileListing(fileId: "stray", fileName: "2026/07/28/Beach/b.heic", contentLength: 1)]
+        let found = ReconciliationService.diffB2(snapshots: [snapshot], b2Files: files, knownB2FileIds: ["trip-id", "beach-id"])
+        #expect(found.map(\.kind) == [.orphanInB2(fileId: "stray", fileName: "2026/07/28/Beach/b.heic")])
+    }
+
+    /// A delete removed B2 files that another album's entry recorded (one id per
+    /// photo, before): that entry is relinked to the file at its own album's path
+    /// when it's plainly the photo's — never to an encrypted photo's, a file of
+    /// another size, or one the delete removed.
+    @Test func entriesOnADeletedFileAreRelinkedToTheirOwnAlbumsFile() async {
+        let image = { (sha: String, id: String?, name: String) in
+            CatalogImage(filename: name, sha256: sha, sizeBytes: 10, par2Filename: "", b2FileId: id)
+        }
+        func album(_ images: [CatalogImage]) -> CatalogAlbum { CatalogAlbum(addedAt: .now, images: images) }
+        let shared = [image("aa", "X", "aa.heic"), image("ee", "E", "ee.heic"), image("ss", "S", "ss.heic")]
+        let catalog = Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(days: ["28": CatalogDay(albums: [
+            "Trip": album(shared + [image("rr", "R", "rr.heic")]),
+            "Copy": album(shared),
+            "Also": album([image("aa", "X", "aa.heic")]),
+            // A different photo with the same name here: which file is whose isn't known.
+            "Same": album([image("aa", "X", "aa.heic"), image("zz", "Z", "AA.heic")]),
+            "Kept": album([image("rr", "R", "rr.heic")]),
+        ])])])])
+        let survivors = [
+            ReconciliationService.SurvivingPhoto(sha256: "aa", isEncrypted: false, sizeBytes: 10),
+            ReconciliationService.SurvivingPhoto(sha256: "ee", isEncrypted: true, sizeBytes: 10),
+            ReconciliationService.SurvivingPhoto(sha256: "ss", isEncrypted: false, sizeBytes: 99),
+            ReconciliationService.SurvivingPhoto(sha256: "rr", isEncrypted: false, sizeBytes: 10),
+        ]
+        let listing = { (album: String, names: [String]) -> [String: B2FileListing] in
+            Dictionary(uniqueKeysWithValues: names.map {
+                ($0, B2FileListing(fileId: "\(album)-\($0)", fileName: "2026/07/28/\(album)/\($0)", contentLength: 10))
+            })
+        }
+        let albums: [String: [String: B2FileListing]] = [
+            "2026/07/28/Copy": listing("Copy", ["aa.heic", "ee.heic", "ss.heic"]),
+            "2026/07/28/Also": listing("Also", ["aa.heic"]),
+            "2026/07/28/Same": listing("Same", ["aa.heic"]),
+            "2026/07/28/Kept": listing("Kept", ["rr.heic"]),
+        ]
+        // Nothing deleted in B2 this time (a repeat after a failed save): the ids the
+        // removed album records are dead all the same — "R" only through Trip's entry.
+        let updates = await ReconciliationService.relinkUpdates(
+            after: ["X"], survivors: survivors, catalog: catalog, excludingAlbum: "2026/07/28/Trip"
+        ) { albums[$0] }
+        #expect(Set(updates) == [
+            B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Copy", fileId: "Copy-aa.heic", replacing: "X"),
+            B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Also", fileId: "Also-aa.heic", replacing: "X"),
+            B2FileIdUpdate(sha256: "rr", albumPath: "2026/07/28/Kept", fileId: "Kept-rr.heic", replacing: "R"),
+        ])
+
+        // Applied, each album gets its own file — not the last album's.
+        let service = CatalogService()
+        for (name, images) in [("Copy", shared), ("Also", [shared[0]])] {
+            for image in images { await service.addImage(image, toAlbum: name, year: "2026", month: "07", day: "28") }
+        }
+        await service.recordB2FileIds(updates)
+        let applied = await service.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums
+        #expect(applied?["Copy"]?.images.first { $0.sha256 == "aa" }?.b2FileId == "Copy-aa.heic")
+        #expect(applied?["Also"]?.images.first?.b2FileId == "Also-aa.heic")
+    }
+
+    /// The removed album's entry recorded another album's live file (one id per
+    /// photo: every entry on the file at Beach's path). That id isn't dead — Beach's
+    /// listing shows it — so no album is moved off it, Beach's own entry included.
+    @Test func aLiveFileTheRemovedAlbumRecordedIsntRelinkedAway() async {
+        let image = CatalogImage(filename: "p.heic", sha256: "pp", sizeBytes: 10, par2Filename: "", b2FileId: "X")
+        let catalog = Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(days: ["28": CatalogDay(albums: [
+            "A": CatalogAlbum(addedAt: .now, images: [image]),
+            "B": CatalogAlbum(addedAt: .now, images: [image]),
+            "C": CatalogAlbum(addedAt: .now, images: [image]),
+        ])])])])
+        let listing = { (album: String, id: String) in
+            ["p.heic": B2FileListing(fileId: id, fileName: "2026/07/28/\(album)/p.heic", contentLength: 10)]
+        }
+        let albums = ["2026/07/28/B": listing("B", "X"), "2026/07/28/C": listing("C", "Z")]
+        let updates = await ReconciliationService.relinkUpdates(
+            after: ["Y"], survivors: [.init(sha256: "pp", isEncrypted: false, sizeBytes: 10)],
+            catalog: catalog, excludingAlbum: "2026/07/28/A"
+        ) { albums[$0] }
+        #expect(updates.isEmpty, "\(updates)")
+    }
+
+    /// A heal's new id goes to the album whose path the heal used, replacing the dead one.
+    @Test func healUpdatesNameTheHealedAlbumAndTheDeadId() {
+        let snapshot = ImageSnapshot(sha256: "aa", filename: "a.heic", par2Filename: "", b2FileId: "dead",
+                                     storageLocations: [], albumPath: "2026/07/28/Trip")
+        let heals = [HealResult(sha256: "aa", filename: "a.heic", outcome: .relinkedB2(fileId: "live")),
+                     HealResult(sha256: "zz", filename: "z.heic", outcome: .relinkedB2(fileId: "no-snapshot"))]
+        #expect(ReconciliationService.b2FileIdUpdates(for: heals, snapshots: [snapshot])
+                == [B2FileIdUpdate(sha256: "aa", albumPath: "2026/07/28/Trip", fileId: "live", replacing: "dead")])
+    }
+
     @Test func diffB2AllMatched() {
         let specs = Array(TestFixtures.files.prefix(3))
         let snapshots = specs.enumerated().map { i, spec in

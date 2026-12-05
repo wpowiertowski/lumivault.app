@@ -213,3 +213,22 @@ extension PersistentModel {
     /// reading a deleted model's attributes traps.
     var isLive: Bool { modelContext != nil && !isDeleted }
 }
+
+extension ImageRecord {
+    /// `year/month/day/album` of `primaryAlbum`: the album whose path the
+    /// integrity scan, heals and B2 Sync use for this photo's B2 file.
+    var primaryAlbumKey: String? {
+        primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" }
+    }
+
+    /// The one B2 file id the library keeps for this photo, from its albums'
+    /// catalog entries (album key → id): its primary album's, which the scan and
+    /// heals check at that album's path; failing that, the first by album key —
+    /// any album's copy has the same bytes to load. Taken from whichever entry
+    /// was read last instead, it could be another album's, and deleting that
+    /// album left every other album's copy of the photo pointing at a dead file.
+    func libraryB2FileId(from idsByAlbum: [String: String]) -> String? {
+        if let key = primaryAlbumKey, let id = idsByAlbum[key] { return id }
+        return idsByAlbum.min { $0.key < $1.key }?.value
+    }
+}

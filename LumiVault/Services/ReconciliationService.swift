@@ -17,6 +17,7 @@ actor ReconciliationService {
         b2Credentials: B2Credentials?,
         verifyHashes: Bool = false,
         scanOrphans: Bool = true,
+        knownB2FileIds: Set<String> = [],
         progress: ReconciliationProgress
     ) async -> ReconciliationReport {
         var discrepancies: [Discrepancy] = []
@@ -44,7 +45,7 @@ actor ReconciliationService {
                 )
                 scannedB2Files = b2Files.count
                 let b2Results = await Self.confirmingGone(
-                    Self.diffB2(snapshots: snapshots, b2Files: b2Files),
+                    Self.diffB2(snapshots: snapshots, b2Files: b2Files, knownB2FileIds: knownB2FileIds),
                     snapshots: snapshots, b2Files: b2Files
                 ) { [b2Service] fileId in
                     try? await b2Service.fileIdExists(fileId: fileId, credentials: credentials)
@@ -233,9 +234,101 @@ actor ReconciliationService {
 
     // MARK: - B2 Scanning (pure function for testability)
 
+    /// A photo the delete keeps (in other albums), as the relink needs it.
+    struct SurvivingPhoto: Sendable {
+        let sha256: String
+        let isEncrypted: Bool
+        let sizeBytes: Int64
+    }
+
+    /// After a delete removed B2 files: other albums' entries for the surviving
+    /// photos that recorded one of them (catalogs written before each entry
+    /// recorded its own album's file), relinked to the file at their own album's
+    /// path when it is plainly the photo's — unencrypted, the same size, and no
+    /// other photo of that album has its name — as a stale-id relink requires.
+    /// Anything else is left for the integrity heal.
+    ///
+    /// Dead: what the delete removed, and what the removed album's entries record
+    /// (its files, removed now or by an earlier attempt whose catalog save failed
+    /// — repeated, that delete finds nothing left in B2 to remove).
+    /// `listAlbum` lists one album's files by name: one call per album, not per
+    /// photo — a large album's delete holds the catalog session meanwhile.
+    nonisolated static func relinkUpdates(
+        after deletedB2FileIds: Set<String>,
+        survivors: [SurvivingPhoto],
+        catalog: Catalog,
+        excludingAlbum removedAlbum: String,
+        listAlbum: @Sendable (String) async -> [String: B2FileListing]?
+    ) async -> [B2FileIdUpdate] {
+        guard !survivors.isEmpty else { return [] }
+        let bySHA = Dictionary(survivors.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        var albums: [String: CatalogAlbum] = [:]
+        for (y, year) in catalog.years {
+            for (m, month) in year.months {
+                for (d, day) in month.days {
+                    for (name, album) in day.albums { albums["\(y)/\(m)/\(d)/\(name)"] = album }
+                }
+            }
+        }
+        var removedIds = Set<String>()
+        for image in albums[removedAlbum]?.images ?? [] where bySHA[image.sha256] != nil {
+            if let id = image.b2FileId { removedIds.insert(id) }
+        }
+        let dead = deletedB2FileIds.union(removedIds)   // candidates, confirmed below
+        guard !dead.isEmpty else { return [] }
+
+        var targets: [String: [(sha: String, filename: String, dead: String)]] = [:]
+        for (key, album) in albums where key != removedAlbum {
+            let shasByName = Dictionary(grouping: album.images, by: { $0.filename.lowercased() })
+                .mapValues { Set($0.map(\.sha256)) }
+            for image in album.images {
+                guard let id = image.b2FileId, dead.contains(id),
+                      let photo = bySHA[image.sha256], !photo.isEncrypted,
+                      shasByName[image.filename.lowercased()]?.count == 1 else { continue }
+                targets[key, default: []].append((image.sha256, image.filename, id))
+            }
+        }
+        var listings: [String: [String: B2FileListing]] = [:]
+        var listedEvery = true
+        for album in targets.keys.sorted() {
+            if let files = await listAlbum(album) { listings[album] = files } else { listedEvery = false }
+        }
+        // A removed album's entry may have recorded another album's live file (one id
+        // per photo, before): dead only if no listing shows it. Counted dead anyway,
+        // that album was moved off its own file onto another album's.
+        let live = Set(listings.values.flatMap { $0.values.map(\.fileId) })
+        let confirmedDead = deletedB2FileIds.union(listedEvery ? removedIds.subtracting(live) : [])
+        var updates: [B2FileIdUpdate] = []
+        for album in targets.keys.sorted() {
+            guard let files = listings[album] else { continue }
+            for target in targets[album] ?? [] where confirmedDead.contains(target.dead) {
+                guard let file = files[target.filename], !confirmedDead.contains(file.fileId),
+                      file.contentLength == bySHA[target.sha]?.sizeBytes else { continue }
+                updates.append(B2FileIdUpdate(sha256: target.sha, albumPath: album, fileId: file.fileId,
+                                              replacing: target.dead))
+            }
+        }
+        return updates
+    }
+
+    /// The catalog updates a heal pass's new B2 ids make: each in the entry of the
+    /// album whose path the heal used (the snapshot's), replacing the dead id.
+    nonisolated static func b2FileIdUpdates(for heals: [HealResult], snapshots: [ImageSnapshot]) -> [B2FileIdUpdate] {
+        let snapshotBySHA = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        return heals.compactMap { heal in
+            guard let fileId = heal.outcome.b2FileIdToRecord, let snapshot = snapshotBySHA[heal.sha256] else { return nil }
+            return B2FileIdUpdate(sha256: heal.sha256, albumPath: snapshot.albumPath, fileId: fileId,
+                                  replacing: snapshot.b2FileId)
+        }
+    }
+
+    /// `knownB2FileIds`: every id the catalog records, in any album. Each album's
+    /// upload is its own B2 object, but a record keeps one id, so the others were
+    /// reported untracked though the catalog lists them.
     nonisolated static func diffB2(
         snapshots: [ImageSnapshot],
-        b2Files: [B2FileListing]
+        b2Files: [B2FileListing],
+        knownB2FileIds: Set<String> = []
     ) -> [Discrepancy] {
         var discrepancies: [Discrepancy] = []
 
@@ -304,7 +397,7 @@ actor ReconciliationService {
             if b2File.fileName.hasSuffix(".par2") { continue }
             if catalogMetadataFiles.contains(b2File.fileName) { continue }
 
-            if !referencedB2Ids.contains(b2File.fileId) {
+            if !referencedB2Ids.contains(b2File.fileId), !knownB2FileIds.contains(b2File.fileId) {
                 discrepancies.append(Discrepancy(
                     sha256: "",
                     filename: b2File.fileName,

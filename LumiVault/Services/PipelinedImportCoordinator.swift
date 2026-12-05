@@ -536,6 +536,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
             var encryptedSizes: [String: Int64] = [:]
             var catalogItemCount = 0
+            // B2 files found or uploaded at this album's path for photos it already
+            // listed: its entries record them (an `addImage` of a listed photo
+            // changes nothing, so the id stayed on this Mac's record only, and the
+            // next hydration erased it).
+            var b2Updates: [B2FileIdUpdate] = []
+            let albumKey = "\(albumYear)/\(albumMonth)/\(albumDay)/\(albumName)"
 
             progress.phase = .cataloging
             progress.activeStages.insert(.cataloging)
@@ -592,12 +598,17 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         record.albums.append(albumRecord)
                     }
 
+                    if !isNewToAlbum, let fileId = item.b2FileId {
+                        b2Updates.append(B2FileIdUpdate(sha256: record.sha256, albumPath: albumKey, fileId: fileId))
+                    }
+                    // This album's entry records the file at this album's path —
+                    // not the record's, which may be another album's.
                     let catalogImage = CatalogImage(
                         filename: record.filename,
                         sha256: record.sha256,
                         sizeBytes: record.sizeBytes,
                         par2Filename: record.par2Filename,
-                        b2FileId: record.b2FileId,
+                        b2FileId: item.b2FileId,
                         encryptionAlgorithm: record.isEncrypted ? "AES-256-GCM" : nil,
                         encryptionKeyId: record.encryptionKeyId,
                         encryptionNonce: record.encryptionNonce?.base64EncodedString(),
@@ -652,6 +663,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     )
                 }
             }
+
+            await catalogService.recordB2FileIds(b2Updates)
 
             do {
                 try modelContext.save()
@@ -785,7 +798,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 )
             }
 
-            let delService = DeletionService()
+            let delService = DeletionService(b2Service: b2Service)
             let delProgress = DeletionProgress()
             let result = await delService.deleteImageFiles(
                 images: inputs,
@@ -813,6 +826,28 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             // This is the same cardinality rule the photo-grid, near-duplicate and
             // whole-album delete paths apply via `removeFromAlbum`; this fourth path
             // was missed when membership became many-to-many.
+            // Photos also in other albums: an entry of theirs may have recorded a
+            // file just deleted (one id per photo, before) — relinked to the file
+            // at their own album's path where it's plainly theirs.
+            let survivors = delta.removed.filter { $0.isLive && $0.albums.count > 1 }
+            if let credentials = b2Credentials {
+                let b2 = b2Service
+                let updates = await ReconciliationService.relinkUpdates(
+                    after: result.deletedB2FileIds,
+                    survivors: survivors.map {
+                        ReconciliationService.SurvivingPhoto(sha256: $0.sha256, isEncrypted: $0.isEncrypted,
+                                                             sizeBytes: $0.sizeBytes)
+                    },
+                    catalog: await catalogService.currentCatalog(), excludingAlbum: albumPath
+                ) { album in
+                    guard let files = try? await b2.listAllFiles(bucketId: credentials.bucketId, credentials: credentials,
+                                                                 prefix: album + "/") else { return nil }
+                    return Dictionary(files.map { (String($0.fileName.dropFirst(album.count + 1)), $0) },
+                                      uniquingKeysWith: { first, _ in first })
+                }
+                await catalogService.recordB2FileIds(updates)
+            }
+
             var deletedSHAs: [String] = []
             for image in delta.removed {
                 let sha = image.sha256
@@ -827,6 +862,16 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     deletedSHAs.append(sha)
                 }
                 await MainActor.run { progress.currentFile += 1 }
+            }
+            // Survivors may have kept this album's (now deleted) file id: they take
+            // their next album's, by the library's rule.
+            let liveSurvivors = survivors.filter(\.isLive)
+            if !liveSurvivors.isEmpty {
+                let ids = await catalogService.currentCatalog().b2FileIdsByAlbum(for: Set(liveSurvivors.map(\.sha256)))
+                for record in liveSurvivors where record.isLive {
+                    let id = record.libraryB2FileId(from: ids[record.sha256] ?? [:])
+                    if record.b2FileId != id { record.b2FileId = id }
+                }
             }
             try? modelContext.save()
 
@@ -1031,6 +1076,18 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         if let owner = registry.owners[key], owner != sha256 { return false }
         registry.owners[key] = sha256
         return true
+    }
+
+    /// The record keeps one B2 id, its primary album's (`libraryB2FileId`): this
+    /// album's file when it has none yet or this is that album. Another album's
+    /// upload taking it over left the record on that album's file, which deleting
+    /// that album killed for every album the photo is in.
+    @MainActor
+    private static func keepB2FileId(_ fileId: String, of record: ImageRecord?, albumKey: String) {
+        guard let record else { return }
+        if record.b2FileId == nil || record.primaryAlbumKey == nil || record.primaryAlbumKey == albumKey {
+            record.b2FileId = fileId
+        }
     }
 
     /// Seed the registry from the target album's existing records (pre-import
@@ -1627,7 +1684,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 continue
             }
 
-            let remotePath = "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)/\(snap.filename)"
+            let albumKey = "\(settings.year)/\(settings.month)/\(settings.day)/\(settings.albumName)"
+            let remotePath = "\(albumKey)/\(snap.filename)"
 
             uploadsProcessed += 1
             let processed = uploadsProcessed
@@ -1686,26 +1744,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     )
                     mutableItem.b2FileId = fileId
                     mutableItem.placedInAlbum = true
-                    await MainActor.run {
-                        if let record = recordsBySHA[sha] {
-                            record.b2FileId = fileId
-                        }
-                    }
-                } else if adoptable != nil {
+                    await MainActor.run { Self.keepB2FileId(fileId, of: recordsBySHA[sha], albumKey: albumKey) }
+                } else if let adopted = adoptable {
+                    // This album's entry records the file at its path, so the catalog
+                    // stage has it whether or not the record does.
+                    mutableItem.b2FileId = adopted.fileId
                     mutableItem.placedInAlbum = true
-                    let needsBackfill: Bool = await MainActor.run {
-                        if let record = recordsBySHA[sha], record.b2FileId == nil {
-                            return true
-                        }
-                        return false
-                    }
-                    if needsBackfill, let fileId = adoptable?.fileId {
-                        await MainActor.run {
-                            if let record = recordsBySHA[sha] {
-                                record.b2FileId = fileId
-                            }
-                        }
-                    }
+                    await MainActor.run { Self.keepB2FileId(adopted.fileId, of: recordsBySHA[sha], albumKey: albumKey) }
                 }
 
                 // Upload PAR2 companion files (index + vol)
