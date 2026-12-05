@@ -62,8 +62,9 @@ enum DiscrepancyKind: Sendable, Hashable {
     case danglingB2FileId                               // DB says in B2, not found
     /// The recorded B2 fileId no longer exists, but B2 holds the file at its path
     /// under `currentFileId` — a re-upload whose new id the catalog lost (e.g. a
-    /// merge kept a deleted object's id). Healed by recording `currentFileId`.
-    case staleB2FileId(currentFileId: String)
+    /// merge kept a deleted object's id). Healed by recording `currentFileId` —
+    /// only while the record still holds `recordedFileId`, unencrypted.
+    case staleB2FileId(currentFileId: String, recordedFileId: String)
     case orphanInB2(fileId: String, fileName: String)   // In B2, not in DB
     case missingFromVolume(volumeID: String)            // On other volumes but not this one
     case hashMismatch(volumeID: String, expected: String, actual: String) // File exists but hash differs

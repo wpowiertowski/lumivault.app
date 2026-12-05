@@ -1110,6 +1110,11 @@ struct SyncCoordinatorTests {
             for image in album.images { context.delete(image) }
             context.delete(album)
         }
+        // A heal records a new B2 id (stamped), in the catalog and then the library.
+        try await coordinator.performCatalogEdit { try await $0.updateImageB2FileId(sha256: "aa11", b2FileId: "b2-healed") }
+        for image in try context.fetch(FetchDescriptor<ImageRecord>()) where image.sha256 == "aa11" {
+            image.b2FileId = "b2-healed"
+        }
         try context.save()
 
         try removeCatalogFiles(at: f.catalogURL)       // gone mid-session
@@ -1120,6 +1125,10 @@ struct SyncCoordinatorTests {
         let rebuilt = try Catalog.load(from: f.catalogURL)
         #expect(try albumsOnDisk(f) == ["Trip": ["aa11"]])
         #expect(rebuilt.deletions?.map(\.album) == ["Old"])
+        // The heal's stamp survives, so the new id beats iCloud's unstamped copy.
+        let trip = rebuilt.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first
+        #expect(trip?.b2FileId == "b2-healed")
+        #expect(trip?.updatedAt != nil, "the rebuild dropped the heal's stamp")
 
         // Already back: nothing to rebuild.
         #expect(try await finishes { try await coordinator.rebuildCatalogFromLibrary() } == false)
@@ -1744,6 +1753,42 @@ struct SyncCoordinatorTests {
         return (coordinator, localURL, remoteURL)
     }
 
+    /// A catalog that went missing mid-session is still loaded when the library
+    /// is rebuilt. The library keeps no update stamps, so a rebuilt entry dated by
+    /// its record lost every merge to iCloud's older copy: a heal's new B2 id, not
+    /// yet pushed, came back as the dead one. The rebuild carries each entry's
+    /// version from the loaded catalog, stamped when the library is ahead of it.
+    @Test func aRebuildKeepsTheLoadedCatalogsVersions() {
+        let addedAt = Date(timeIntervalSince1970: 1_750_000_000)   // in the past: a stamp of now must beat it
+        let healedAt = addedAt.addingTimeInterval(3600)
+        func image(_ id: String, added: Date, updated: Date? = nil) -> CatalogImage {
+            var image = CatalogImage(filename: "a.heic", sha256: "aa11", sizeBytes: 1, par2Filename: "", b2FileId: id)
+            image.addedAt = added
+            image.updatedAt = updated
+            return image
+        }
+        func catalog(_ image: CatalogImage) -> Catalog {
+            Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(
+                days: ["28": CatalogDay(albums: ["Trip": CatalogAlbum(addedAt: addedAt, images: [image])])]
+            )])])
+        }
+        func entry(_ c: Catalog) -> CatalogImage? { c.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first }
+        let iCloud = image("b2-dead", added: addedAt)                                    // not yet pushed to
+        let loaded = catalog(image("b2-healed", added: addedAt, updated: healedAt))
+        let rebuiltFromLibrary = catalog(image("b2-healed", added: addedAt.addingTimeInterval(-60)))
+
+        let carried = SyncCoordinator.carryingVersions(from: loaded, into: rebuiltFromLibrary)
+        #expect(entry(carried)?.addedAt == addedAt)
+        #expect(entry(carried)?.updatedAt == healedAt)
+        #expect(entry(carried).map { $0.reconciled(with: iCloud).b2FileId } == "b2-healed", "the merge brought back the dead id")
+
+        // The library ahead of the loaded catalog: stamped, so it wins.
+        let ahead = SyncCoordinator.carryingVersions(from: loaded, into: catalog(image("b2-newer", added: addedAt)))
+        #expect((entry(ahead)?.updatedAt ?? .distantPast) > healedAt)
+        // Not in the loaded catalog (relaunched since): left as the library dates it.
+        #expect(entry(SyncCoordinator.carryingVersions(from: Catalog(version: 1, lastUpdated: .now, years: [:]), into: rebuiltFromLibrary)) == entry(rebuiltFromLibrary))
+    }
+
     private func catalog(albums: [String: String]) -> Catalog {
         var entries: [String: CatalogAlbum] = [:]
         for (name, sha) in albums {
@@ -2130,7 +2175,7 @@ struct SyncCoordinatorTests {
         func d(_ kind: DiscrepancyKind) -> Discrepancy { Discrepancy(sha256: "s", filename: "f", kind: kind) }
         #expect(ReconciliationService.isHealable(d(.danglingLocation(volumeID: "v"))))
         #expect(ReconciliationService.isHealable(d(.danglingB2FileId)))
-        #expect(ReconciliationService.isHealable(d(.staleB2FileId(currentFileId: "live"))))
+        #expect(ReconciliationService.isHealable(d(.staleB2FileId(currentFileId: "live", recordedFileId: "dead"))))
         #expect(!ReconciliationService.isHealable(d(.orphanOnVolume(volumeID: "v", path: "p"))))
         #expect(!ReconciliationService.isHealable(d(.orphanInB2(fileId: "i", fileName: "n"))))
         #expect(!ReconciliationService.isHealable(d(.missingFromVolume(volumeID: "v"))))

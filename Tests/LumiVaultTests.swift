@@ -1493,7 +1493,7 @@ struct ReconciliationDiffTests {
 
         let result = ReconciliationService.diffB2(snapshots: [snapshot], b2Files: b2Files)
         #expect(result.count == 1, "\(result.map(\.kind))")
-        guard case .staleB2FileId(let current) = result.first?.kind else {
+        guard case .staleB2FileId(let current, _) = result.first?.kind else {
             Issue.record("Expected .staleB2FileId, got \(String(describing: result.first?.kind))")
             return
         }
@@ -1508,6 +1508,33 @@ struct ReconciliationDiffTests {
         if case .relinkedB2 = heals.first?.outcome {} else {
             Issue.record("Expected .relinkedB2, got \(String(describing: heals.first?.outcome))")
         }
+    }
+
+    /// A heal waits for the catalog session, and a sync can change the record
+    /// meanwhile — another Mac's re-import, encrypted, say. The heal reads the
+    /// records again and relinks only one that still holds the id the scan found
+    /// dead, unencrypted; stamped, a relink onto a changed record would beat its
+    /// newer version on every Mac.
+    @Test func aStaleIdIsRelinkedOnlyWhileTheRecordIsAsScanned() async {
+        let spec = TestFixtures.files[0]
+        func snapshot(id: String, encrypted: Bool = false) -> ImageSnapshot {
+            ImageSnapshot(sha256: spec.sha256, filename: spec.name, par2Filename: "", b2FileId: id,
+                          storageLocations: [], albumPath: spec.albumPath, isEncrypted: encrypted,
+                          sizeBytes: Int64(spec.size))
+        }
+        let b2Files = [B2FileListing(fileId: "b2-live", fileName: "\(spec.albumPath)/\(spec.name)", contentLength: Int64(spec.size))]
+        let found = ReconciliationService.diffB2(snapshots: [snapshot(id: "b2-dead")], b2Files: b2Files)
+
+        func heal(_ now: ImageSnapshot) async -> String? {
+            await ReconciliationService().healReplicas(
+                discrepancies: found, snapshots: [now], volumes: [], b2Credentials: nil,
+                progress: ReconciliationProgress()
+            ).first?.outcome.b2FileIdToRecord
+        }
+        #expect(await heal(snapshot(id: "b2-dead")) == "b2-live")
+        #expect(await heal(snapshot(id: "b2-reimport", encrypted: true)) == nil, "relinked a re-imported, encrypted record")
+        #expect(await heal(snapshot(id: "b2-dead", encrypted: true)) == nil, "relinked an encrypted record")
+        #expect(await heal(snapshot(id: "b2-other")) == nil, "relinked a record whose id changed")
     }
 
     /// The name listing shows only each name's latest version, so a recorded id

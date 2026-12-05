@@ -275,7 +275,8 @@ actor ReconciliationService {
                         discrepancies.append(Discrepancy(
                             sha256: snapshot.sha256,
                             filename: snapshot.filename,
-                            kind: .staleB2FileId(currentFileId: current.fileId)
+                            kind: .staleB2FileId(currentFileId: current.fileId,
+                                                 recordedFileId: snapshot.b2FileId ?? "")
                         ))
                     } else {
                         discrepancies.append(Discrepancy(
@@ -365,7 +366,7 @@ actor ReconciliationService {
             // whenever it does not (as before) — else, once a heal re-uploads over
             // it, it is a hidden older version no later scan lists.
             func untrackedCurrent() {
-                guard case .staleB2FileId(let current) = discrepancy.kind else { return }
+                guard case .staleB2FileId(let current, _) = discrepancy.kind else { return }
                 let path = snapshotBySHA[discrepancy.sha256].map { "\($0.albumPath)/\($0.filename)" } ?? ""
                 kept.append(Discrepancy(sha256: "", filename: path,
                                         kind: .orphanInB2(fileId: current, fileName: path)))
@@ -561,11 +562,23 @@ actor ReconciliationService {
             progress.processedItems = 0
         }
 
+        // The snapshots are read inside the catalog session, after the wait for it:
+        // a sync may have changed a record since the scan (another Mac's re-import,
+        // encrypted, say). A stale id is relinked only while the record still holds
+        // the id the scan found dead, unencrypted — stamped, a relink onto a changed
+        // record beat its newer version on every Mac.
+        let recordedBySHA = Dictionary(snapshots.map { ($0.sha256, $0) }, uniquingKeysWith: { first, _ in first })
+        func stillStale(_ discrepancy: Discrepancy, recorded: String) -> Bool {
+            guard let snapshot = recordedBySHA[discrepancy.sha256] else { return false }
+            return !snapshot.isEncrypted && snapshot.b2FileId == recorded
+        }
         // A stale B2 fileId is replaced by the live one for the rest of the pass, so
         // a volume restored from B2 in it downloads the file that exists.
         var liveB2Ids: [String: String] = [:]
         for discrepancy in healable {
-            if case .staleB2FileId(let current) = discrepancy.kind { liveB2Ids[discrepancy.sha256] = current }
+            if case .staleB2FileId(let current, let recorded) = discrepancy.kind, stillStale(discrepancy, recorded: recorded) {
+                liveB2Ids[discrepancy.sha256] = current
+            }
         }
         let snapshotsByHash = Dictionary(
             snapshots.map { snapshot in (snapshot.sha256, liveB2Ids[snapshot.sha256].map(snapshot.with(b2FileId:)) ?? snapshot) },
@@ -581,9 +594,12 @@ actor ReconciliationService {
                     results.append(await healVolume(volumeID: volumeID, snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
                 case .danglingB2FileId:
                     results.append(await healB2(snapshot: snapshot, volumeMap: volumeMap, b2Credentials: b2Credentials))
-                case .staleB2FileId(let currentFileId):
+                case .staleB2FileId(let currentFileId, let recorded):
                     // Already in B2: record the live id, upload nothing.
-                    results.append(HealResult(sha256: snapshot.sha256, filename: snapshot.filename, outcome: .relinkedB2(fileId: currentFileId)))
+                    let outcome: HealResult.Outcome = stillStale(discrepancy, recorded: recorded)
+                        ? .relinkedB2(fileId: currentFileId)
+                        : .failed("Changed since the scan; scan again")
+                    results.append(HealResult(sha256: snapshot.sha256, filename: snapshot.filename, outcome: outcome))
                 default:
                     break
                 }

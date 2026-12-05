@@ -1088,9 +1088,12 @@ final class SyncCoordinator: @unchecked Sendable {
             // A catalog that went missing mid-session is still loaded here, with its
             // deletion markers; keep those for what the library no longer has, so a
             // merge with another Mac's copy cannot bring back what this one deleted.
-            catalog.deletions = Self.tombstones(
-                await catalogService.currentCatalog().deletions ?? [], absentFrom: catalog
-            )
+            let loaded = await catalogService.currentCatalog()
+            catalog.deletions = Self.tombstones(loaded.deletions ?? [], absentFrom: catalog)
+            // Its entries' versions too: the library keeps no update stamps, so a
+            // rebuilt entry dated by its record lost every merge to iCloud's older
+            // copy — a heal's new B2 id (not yet pushed) came back as the dead one.
+            catalog = Self.carryingVersions(from: loaded, into: catalog)
             try await adoptCatalog(catalog, leavingPause: true)   // only offered while paused
             return true
         }
@@ -1293,6 +1296,34 @@ final class SyncCoordinator: @unchecked Sendable {
             catalog.years[slot.year] = year
         }
         return catalog
+    }
+
+    /// A rebuilt catalog's entries, versioned as the still-loaded catalog had them
+    /// (a catalog that went missing mid-session): each entry the loaded one also
+    /// holds, at the same album, takes its `addedAt` and `updatedAt` — and is
+    /// stamped now when the library's B2 id differs, the library being ahead.
+    nonisolated static func carryingVersions(from loaded: Catalog, into rebuilt: Catalog) -> Catalog {
+        var result = rebuilt
+        for (y, year) in rebuilt.years {
+            for (m, month) in year.months {
+                for (d, day) in month.days {
+                    for (name, album) in day.albums {
+                        guard let loadedAlbum = loaded.years[y]?.months[m]?.days[d]?.albums[name] else { continue }
+                        let loadedBySHA = Dictionary(loadedAlbum.images.map { ($0.sha256, $0) },
+                                                     uniquingKeysWith: { first, _ in first })
+                        var updated = album
+                        for index in updated.images.indices {
+                            guard let old = loadedBySHA[updated.images[index].sha256] else { continue }
+                            updated.images[index].addedAt = old.addedAt
+                            updated.images[index].updatedAt = updated.images[index].b2FileId == old.b2FileId
+                                ? old.updatedAt : .now
+                        }
+                        result.years[y]?.months[m]?.days[d]?.albums[name] = updated
+                    }
+                }
+            }
+        }
+        return result
     }
 
     /// Where a rebuild files photos that lost their album and have no stored path.
