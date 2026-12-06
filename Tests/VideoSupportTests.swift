@@ -918,3 +918,36 @@ struct ImportImageWorkTests {
         #expect(concurrent == expected)
     }
 }
+
+/// The import picker's per-album badge (`AlbumSyncStatus.status`).
+@MainActor
+struct AlbumSyncStatusTests {
+    private func isSynced(_ status: AlbumSyncStatus) -> Bool {
+        if case .synced = status { return true }
+        return false
+    }
+
+    private func needsUpdateCount(_ status: AlbumSyncStatus) -> Int? {
+        if case .needsUpdate(let count) = status { return count }
+        return nil
+    }
+
+    /// 13 photos and 4 videos, two of them byte-identical: 17 assets tracked, 16
+    /// images under the title. Every asset tracked is synced, not "16 in catalog".
+    @Test func everyAssetTrackedIsSyncedDespiteDuplicateSharingAnImage() {
+        #expect(isSynced(.status(target: 17, imported: 17, catalogCount: 16)))
+    }
+
+    @Test func someAssetsTrackedNeedsUpdateWithTrackedCount() {
+        #expect(needsUpdateCount(.status(target: 17, imported: 12, catalogCount: 16)) == 12)
+    }
+
+    /// Albums imported before asset ids were tracked: the title count decides.
+    @Test func untrackedAlbumFallsBackToTitleCount() {
+        #expect(isSynced(.status(target: 17, imported: 0, catalogCount: 17)))
+        #expect(needsUpdateCount(.status(target: 17, imported: 0, catalogCount: 16)) == 16)
+        if case .notSynced = AlbumSyncStatus.status(target: 17, imported: 0, catalogCount: nil) {} else {
+            Issue.record("an album absent from the catalog is not synced")
+        }
+    }
+}

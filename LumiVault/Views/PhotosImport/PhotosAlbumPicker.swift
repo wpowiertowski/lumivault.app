@@ -23,6 +23,21 @@ enum AlbumSyncStatus {
     case needsUpdate(catalogCount: Int)
     /// Album not found in catalog.
     case notSynced
+
+    /// `target`: the assets an import of the album would ingest. `imported`: how
+    /// many of them the catalog tracks by asset id. `catalogCount`: the catalog's
+    /// image count under the album's title, for albums imported before asset ids
+    /// were tracked. The title count undercounts an album holding byte-identical
+    /// copies (they share one image), so it is consulted only when no asset is
+    /// tracked: an album whose every asset is tracked is synced whatever it says.
+    static func status(target: Int, imported: Int, catalogCount: Int?) -> AlbumSyncStatus {
+        // imported ≤ target always, so equality means fully synced.
+        if imported > 0 {
+            return imported >= target ? .synced : .needsUpdate(catalogCount: imported)
+        }
+        guard let catalogCount else { return .notSynced }
+        return catalogCount >= target ? .synced : .needsUpdate(catalogCount: catalogCount)
+    }
 }
 
 struct PhotosAlbumPicker: View {
@@ -84,12 +99,16 @@ struct PhotosAlbumPicker: View {
                 requestAccessView
             }
         }
-        .task {
+        // Keyed on the tracked ids: the sheet reads them from the store after this
+        // view appears, so a task run once on appear counted against an empty set,
+        // and every album fell back to its title count — an album with
+        // byte-identical copies stayed "needs update" however often it was imported.
+        .task(id: globalTrackedIds) {
             let service = PhotosImportService()
             authStatus = service.authorizationStatus()
-            if authStatus == .authorized || authStatus == .limited {
-                await loadAlbums()
-            }
+            guard authStatus == .authorized || authStatus == .limited else { return }
+            if albums.isEmpty { await loadAlbums() }
+            await refreshImportedCounts(trackedIds: globalTrackedIds)
         }
     }
 
@@ -163,6 +182,7 @@ struct PhotosAlbumPicker: View {
                     authStatus = await service.requestAuthorization()
                     if authStatus == .authorized || authStatus == .limited {
                         await loadAlbums()
+                        await refreshImportedCounts(trackedIds: globalTrackedIds)
                     }
                 }
             }
@@ -185,34 +205,25 @@ struct PhotosAlbumPicker: View {
 
     private func loadAlbums() async {
         isLoading = true
-        let service = PhotosImportService()
-        let fetched = await service.fetchAlbums()
-        albums = fetched
-        importedCounts = await service.importedAssetCounts(
-            albumIds: fetched.map(\.id), trackedIds: globalTrackedIds
-        )
+        albums = await PhotosImportService().fetchAlbums()
         isLoading = false
     }
 
+    private func refreshImportedCounts(trackedIds: Set<String>) async {
+        let counts = await PhotosImportService().importedAssetCounts(
+            albumIds: albums.map(\.id), trackedIds: trackedIds
+        )
+        // Superseded by newer ids while counting: their task sets the counts.
+        guard !Task.isCancelled else { return }
+        importedCounts = counts
+    }
+
     private func syncStatus(for album: PhotosAlbum) -> AlbumSyncStatus {
-        // Asset-id intersection is the source of truth when any of the album's
-        // assets are tracked; imported ≤ importableCount always, so equality
-        // means fully synced.
-        let target = importableCount(for: album)
-        let imported = importedCounts[album.id] ?? 0
-        if imported > 0 {
-            return imported >= target
-                ? .synced
-                : .needsUpdate(catalogCount: imported)
-        }
-        // No id-tracked assets — fall back to the legacy title-based count for
-        // albums imported before asset-id tracking existed.
-        guard let catalogCount = catalogAlbumCounts[album.title] else {
-            return .notSynced
-        }
-        return catalogCount >= target
-            ? .synced
-            : .needsUpdate(catalogCount: catalogCount)
+        .status(
+            target: importableCount(for: album),
+            imported: importedCounts[album.id] ?? 0,
+            catalogCount: catalogAlbumCounts[album.title]
+        )
     }
 }
 
