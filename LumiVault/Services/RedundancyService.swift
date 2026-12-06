@@ -792,6 +792,17 @@ actor RedundancyService {
         }
     }
 
+    /// The names `generatePAR2` gives the index and volume files for a
+    /// `dataSize`-byte file protected as `logicalName`. Lets the import pipeline
+    /// carry a set's URLs instead of listing the whole staging directory for every
+    /// file (twice — copy and upload), which was quadratic over an import.
+    nonisolated static func par2SetFilenames(logicalName: String, dataSize: Int) -> (index: String, volume: String) {
+        let blockSize = computeBlockSize(dataSize: dataSize)
+        let blockCount = (dataSize + blockSize - 1) / blockSize
+        let recoveryBlockCount = max(1, Int(Double(blockCount) * redundancyPercentage))
+        return ("\(logicalName).par2", "\(logicalName).vol0+\(recoveryBlockCount).par2")
+    }
+
     /// Return existing `<base>.vol*.par2` files in `directory` whose name is not in `keepNames`.
     /// Used to evict orphan vol files left over from earlier PAR2 generations of a file whose
     /// size has since changed (which shifts the `vol0+N` suffix).
