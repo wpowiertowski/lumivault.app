@@ -8,6 +8,7 @@ struct IntegritySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(SyncCoordinator.self) private var syncCoordinator
+    @Environment(\.encryptionService) private var encryptionService
     @AppStorage("b2Enabled") private var b2Enabled = false
 
     @State private var phase: IntegrityPhase = .scanning
@@ -116,15 +117,19 @@ struct IntegritySheet: View {
     private var completeView: some View {
         Group {
             if let report, report.discrepancies.isEmpty && repairResults.isEmpty && healResults.isEmpty {
+                // Encrypted photos it couldn't check (key locked, copy unreadable) aren't "all clear".
+                let unverified = report.unverifiedEncrypted
                 VStack(spacing: 12) {
                     Spacer()
-                    Image(systemName: "checkmark.circle")
+                    Image(systemName: unverified > 0 ? "lock.circle" : "checkmark.circle")
                         .font(.system(size: 32))
-                        .foregroundStyle(.green)
-                    Text("All clear")
+                        .foregroundStyle(unverified > 0 ? .orange : .green)
+                    Text(unverified > 0 ? "No corruption found" : "All clear")
                         .font(Constants.Design.monoHeadline)
                         .foregroundStyle(.secondary)
-                    Text("No corruption detected across\n\(report.scannedImages) images, \(report.scannedVolumes) volumes.")
+                    Text(unverified > 0
+                         ? "\(unverified) encrypted photo(s) couldn't be verified (key locked, or a copy unreadable). If the key is locked, unlock it in Settings > Encryption and verify again."
+                         : "No corruption detected across\n\(report.scannedImages) images, \(report.scannedVolumes) volumes.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -167,6 +172,16 @@ struct IntegritySheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            // With other results shown, the unverified count still has to be said.
+            if let report, report.unverifiedEncrypted > 0,
+               !(report.discrepancies.isEmpty && repairResults.isEmpty && healResults.isEmpty) {
+                Text("\(report.unverifiedEncrypted) encrypted photo(s) couldn't be verified (key locked, or a copy unreadable).")
+                    .font(Constants.Design.monoCaption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            }
+        }
     }
 
     /// Footer shown after a scan: optional "restore missing replicas" action plus
@@ -207,7 +222,10 @@ struct IntegritySheet: View {
                 b2FileId: image.b2FileId,
                 storageLocations: image.storageLocations,
                 albumPath: image.primaryAlbum.map { "\($0.year)/\($0.month)/\($0.day)/\($0.name)" } ?? "",
-                isEncrypted: image.isEncrypted
+                isEncrypted: image.isEncrypted,
+                sizeBytes: image.sizeBytes,
+                encryptionNonce: image.encryptionNonce,
+                encryptionKeyId: image.encryptionKeyId
             )
         }
     }
@@ -234,6 +252,7 @@ struct IntegritySheet: View {
             b2Credentials: nil,
             verifyHashes: true,
             scanOrphans: false,
+            keyring: await encryptionService.keyring(),
             progress: progress
         )
 
@@ -242,6 +261,7 @@ struct IntegritySheet: View {
             discrepancies: result.discrepancies,
             snapshots: snapshots,
             volumes: allTargets,
+            keyring: await encryptionService.keyring(),
             progress: progress
         )
 
@@ -282,6 +302,7 @@ struct IntegritySheet: View {
                 // and a sync that ran first may have deleted photos it lists —
                 // healing those would re-upload deleted files as orphans.
                 let snapshots = makeSnapshots()
+                let keyring = await encryptionService.keyring()
                 let liveSHAs = Set(snapshots.map(\.sha256))
                 let discrepancies = report.discrepancies.filter { liveSHAs.contains($0.sha256) }
                 // Its own task: once started, the heal is not cut off half-way.
@@ -291,6 +312,7 @@ struct IntegritySheet: View {
                         snapshots: snapshots,
                         volumes: allTargets,
                         b2Credentials: b2Creds,
+                        keyring: keyring,
                         progress: progress
                     )
                 }.value
@@ -337,6 +359,7 @@ struct IntegritySheet: View {
             b2Credentials: nil,
             verifyHashes: true,
             scanOrphans: false,
+            keyring: await encryptionService.keyring(),
             progress: progress
         )
 
