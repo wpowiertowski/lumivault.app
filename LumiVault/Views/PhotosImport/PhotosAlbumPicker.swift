@@ -120,8 +120,8 @@ struct PhotosAlbumPicker: View {
         // from the store after this view appears, so a count made on appear used
         // an empty set, and every album fell back to its title count — an album
         // with byte-identical copies stayed "needs update" however often it was
-        // imported. The only place counts are made, so a newer count cancels an
-        // older one.
+        // imported. The only place counts are made: a superseded count still runs
+        // to the end (PhotoKit can't be interrupted), but its result is dropped.
         .task(id: CountInputs(
             albumCount: albums.count, trackedIds: globalTrackedIds, includeVideos: includeVideosDefault
         )) {
