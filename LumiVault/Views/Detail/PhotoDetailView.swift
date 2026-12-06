@@ -22,6 +22,22 @@ struct PhotoDetailView: View {
     enum LoadFailureReason {
         case volumesDisconnected
         case fileUnreadable
+        /// Encrypted with a key that isn't unlocked here (another Mac's, or one
+        /// from before a passphrase change): which one, rather than "unreadable".
+        case keyLocked(String)
+    }
+
+    /// Why an encrypted photo can't be decrypted here, if its key isn't unlocked.
+    private func lockedKeyReason() async -> LoadFailureReason? {
+        guard image.isEncrypted else { return nil }
+        do {
+            _ = try await encryptionService.key(forKeyId: image.encryptionKeyId)
+            return nil
+        } catch EncryptionService.EncryptionError.noKey where EncryptionService.storedKeyId() != nil {
+            return .keyLocked("The encryption key is locked. Unlock it in Settings > Encryption.")
+        } catch {
+            return .keyLocked(error.localizedDescription)
+        }
     }
 
     private var isVideo: Bool { image.mediaType == .video }
@@ -136,6 +152,8 @@ struct PhotoDetailView: View {
             return "External volumes disconnected, please ensure the volumes are attached and mounted"
         case .fileUnreadable:
             return "Unable to load preview"
+        case .keyLocked(let reason):
+            return reason
         }
     }
 
@@ -152,6 +170,10 @@ struct PhotoDetailView: View {
     /// files are decrypted to a temp file first — bounded by the encryption
     /// size cap, above which files are never stored encrypted.
     private func loadVideo() async {
+        if let locked = await lockedKeyReason() {
+            failureReason = locked
+            return
+        }
         var accessedAnyVolume = false
 
         for location in image.storageLocations {
@@ -170,7 +192,7 @@ struct PhotoDetailView: View {
                 defer { if scoped { mountURL.stopAccessingSecurityScopedResource() } }
                 guard let ciphertext = try? Data(contentsOf: fileURL),
                       let plaintext = try? await encryptionService.decryptData(
-                          ciphertext, nonce: nonce, sha256: image.sha256
+                          ciphertext, nonce: nonce, sha256: image.sha256, keyId: image.encryptionKeyId
                       ) else {
                     continue
                 }
@@ -202,6 +224,10 @@ struct PhotoDetailView: View {
     }
 
     private func loadFullImage() async {
+        if let locked = await lockedKeyReason() {
+            failureReason = locked
+            return
+        }
         var accessedAnyVolume = false
 
         for location in image.storageLocations {
@@ -217,7 +243,7 @@ struct PhotoDetailView: View {
             if image.isEncrypted, let nonce = image.encryptionNonce {
                 guard let ciphertext = try? Data(contentsOf: fileURL),
                       let plaintext = try? await encryptionService.decryptData(
-                          ciphertext, nonce: nonce, sha256: image.sha256
+                          ciphertext, nonce: nonce, sha256: image.sha256, keyId: image.encryptionKeyId
                       ) else {
                     continue
                 }
@@ -245,6 +271,10 @@ struct PhotoDetailView: View {
         }
 
         failureReason = nil
+        if let locked = await lockedKeyReason() {
+            failureReason = locked
+            return
+        }
         isLoadingFromB2 = true
         defer { isLoadingFromB2 = false }
 
@@ -254,7 +284,7 @@ struct PhotoDetailView: View {
             let mediaData: Data
             if image.isEncrypted, let nonce = image.encryptionNonce {
                 mediaData = try await encryptionService.decryptData(
-                    data, nonce: nonce, sha256: image.sha256
+                    data, nonce: nonce, sha256: image.sha256, keyId: image.encryptionKeyId
                 )
             } else {
                 mediaData = data

@@ -171,6 +171,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         modelContext: ModelContext,
         progress: PhotosImportProgress
     ) async throws {
+        // Before any export from Photos (an iCloud download, maybe), not after.
+        if settings.encryptFiles, await !encryptionService.isKeyAvailable { throw EncryptionKeyLockedError() }
         let staging = try makeStagingDirectory()
         defer { try? FileManager.default.removeItem(at: staging) }
 
@@ -269,6 +271,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // Determine active phases
         let needsConversion = settings.imageFormat != .original || settings.maxDimension != .original
         let encryptionKeyAvailable = await encryptionService.isKeyAvailable
+        // Asked to encrypt with the key locked: refused, not imported unencrypted
+        // (it did that silently, while the user believed the files encrypted).
+        if settings.encryptFiles && !encryptionKeyAvailable { throw EncryptionKeyLockedError() }
         let needsEncryption = settings.encryptFiles && encryptionKeyAvailable
         let needsPAR2 = settings.generatePAR2
         let needsUpload = settings.uploadToB2 && settings.b2Credentials != nil
@@ -360,6 +365,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // Encryption key (captured once)
         let encKey = needsEncryption ? await encryptionService.cachedKey : nil
         let encKeyId = needsEncryption ? await encryptionService.cachedKeyId : nil
+        // Every unlocked key: an archived photo coming through again is encrypted
+        // with the key its record names, which may not be the current one.
+        let encKeys = needsEncryption ? await encryptionService.keys : [:]
 
         // Wrap non-Sendable values for Task capture. Always read inside MainActor.run.
         let ctx = UnsafeSendable(value: modelContext)
@@ -432,6 +440,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     staging: staging,
                     encKey: key,
                     encKeyId: encKeyId,
+                    encKeys: encKeys,
                     recordsBySHA: recordsBySHA,
                     memoryBudget: memoryBudget,
                     progress: progress
@@ -1052,6 +1061,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         return filename
     }
 
+    struct EncryptionKeyLockedError: LocalizedError {
+        var errorDescription: String? {
+            "This import is set to encrypt, but the encryption key is locked. Unlock it in Settings > Encryption, "
+                + "or turn encryption off for this import."
+        }
+    }
+
     nonisolated static func b2FileIds(inAlbum settings: ImportSettings, of catalog: Catalog) -> [String: String] {
         let images = catalog.years[settings.year]?.months[settings.month]?.days[settings.day]?
             .albums[settings.albumName]?.images ?? []
@@ -1314,6 +1330,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         staging: URL,
         encKey: SymmetricKey,
         encKeyId: String?,
+        encKeys: [String: SymmetricKey],
         recordsBySHA: RecordLookup,
         memoryBudget: MemoryBudgetSemaphore,
         progress: PhotosImportProgress
@@ -1339,20 +1356,22 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             // reproduces its stored bytes exactly, so this album's copies match the
             // record. Skipped here, its plaintext reached the volumes — under a
             // record that says encrypted — and B2 Sync could upload it from there.
-            // With another key (or none recorded) its bytes can't be reproduced;
-            // the copy and upload stages then leave it out.
+            // With a key that isn't unlocked (or none recorded) its bytes can't be
+            // reproduced; the copy and upload stages then leave it out.
             var recordedNonce: Data?
+            var sealingKey = encKey
             if !snap.isNew {
                 let sha = snap.sha256
                 let recorded = await MainActor.run {
                     recordsBySHA[sha].map { ($0.isEncrypted, $0.encryptionNonce, $0.encryptionKeyId) }
                 }
                 guard let (isEncrypted, nonce, keyId) = recorded, isEncrypted, let nonce,
-                      let keyId, keyId == encKeyId else {
+                      let keyId, let key = encKeys[keyId] else {
                     await outputCh.send(mutableItem)
                     continue
                 }
                 recordedNonce = nonce
+                sealingKey = key
             }
 
             // CryptoKit AES-GCM is one-shot in-memory (~2x file size held at once).
@@ -1383,7 +1402,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             do {
                 try FileManager.default.createDirectory(at: encryptedDir, withIntermediateDirectories: true)
                 let (nonce, encSize) = try EncryptionService.encryptFileWithKey(
-                    at: item.activeFileURL, to: encryptedURL, sha256: snap.sha256, key: encKey,
+                    at: item.activeFileURL, to: encryptedURL, sha256: snap.sha256, key: sealingKey,
                     nonce: recordedNonce
                 )
                 mutableItem.encryptedURL = encryptedURL

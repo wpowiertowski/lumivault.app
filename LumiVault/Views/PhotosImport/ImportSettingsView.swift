@@ -7,6 +7,11 @@ struct ImportSettingsView: View {
     @Query private var volumes: [VolumeRecord]
     @AppStorage("b2Enabled") private var b2Enabled = false
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
+    @Environment(\.encryptionService) private var encryptionService
+    /// The key is unlocked this session: set up but locked (after every launch),
+    /// an import offered "encrypted" stored the files unencrypted.
+    /// Nil until read: the hint waits for it rather than flash "locked".
+    @State private var keyUnlocked: Bool?
 
     @AppStorage("importFormat") private var defaultFormat = ImageFormat.original.rawValue
     @AppStorage("importJpegQuality") private var defaultJpegQuality = 0.85
@@ -17,7 +22,7 @@ struct ImportSettingsView: View {
     @AppStorage("importNearDuplicateThreshold") private var defaultNearDuplicateThreshold = Constants.Dedup.nearDuplicateThreshold
 
     private var encryptionKeyAvailable: Bool {
-        encryptionEnabled && EncryptionService.storedKeyId() != nil
+        encryptionEnabled && EncryptionService.storedKeyId() != nil && keyUnlocked == true
     }
 
     var body: some View {
@@ -110,8 +115,10 @@ struct ImportSettingsView: View {
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.tertiary)
                 }
-                if !encryptionKeyAvailable {
-                    Text("Set up encryption passphrase in Settings > Encryption first.")
+                if !encryptionKeyAvailable, keyUnlocked != nil {
+                    Text(encryptionEnabled && EncryptionService.storedKeyId() != nil
+                         ? "The encryption key is locked: unlock it in Settings > Encryption to encrypt this import."
+                         : "Set up encryption passphrase in Settings > Encryption first.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
                 }
@@ -169,6 +176,16 @@ struct ImportSettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear { applyDefaults() }
+        .task {
+            let unlocked = await encryptionService.isKeyAvailable
+            keyUnlocked = unlocked
+            // Offered only with the key unlocked; a locked key never stays "on".
+            if unlocked, encryptionEnabled, EncryptionService.storedKeyId() != nil, !settings.encryptFiles {
+                settings.encryptFiles = true
+            } else if !unlocked, settings.encryptFiles {
+                settings.encryptFiles = false
+            }
+        }
     }
 
     private func applyDefaults() {
