@@ -423,6 +423,82 @@ struct PipelineOrchestrationTests {
         #expect(!FileManager.default.fileExists(atPath: beachFile.path), "the last one's removal kept the file")
     }
 
+    /// A photo imported into a second album gets its own B2 file at that album's
+    /// path. That album's entry records it, and the record keeps its first album's
+    /// — the upload used to take the record over, so deleting the second album
+    /// left the photo pointing at a dead file in the first.
+    @Test func eachAlbumsEntryRecordsItsOwnB2File() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let b2 = FakeB2Bucket()
+        let urls = try h.makeImages(count: 1)
+        try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: h.settings(albumName: "Trip", b2: b2),
+                                                        modelContext: h.context, progress: h.progress)
+        try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: h.settings(albumName: "Beach", b2: b2),
+                                                        modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+        let tripId = b2.file(at: "2026/07/28/Trip/\(record.filename)")?.id
+        let beachId = b2.file(at: "2026/07/28/Beach/\(record.filename)")?.id
+        #expect(tripId != nil && beachId != nil && tripId != beachId)
+
+        let albums = await h.catalogService.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums
+        #expect(albums?["Trip"]?.images.first?.b2FileId == tripId)
+        #expect(albums?["Beach"]?.images.first?.b2FileId == beachId)
+        #expect(record.b2FileId == tripId, "the second album's upload took the record over")
+    }
+
+    /// A catalog from before each entry recorded its own album's file: the photo's
+    /// Beach entry has Trip's id. Removing it from Trip (a resync) deletes that
+    /// file — and Beach's entry, and the record, are relinked to Beach's own file.
+    @Test func removingAPhotoRelinksItsOtherAlbumToThatAlbumsOwnFile() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let b2 = FakeB2Bucket()
+        let urls = try h.makeImages(count: 1)
+        let coordinator = h.makeCoordinator(b2: b2)
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip", b2: b2),
+                                          modelContext: h.context, progress: h.progress)
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach", b2: b2),
+                                          modelContext: h.context, progress: h.progress)
+        let record = try #require(try h.records().first)
+        let tripId = try #require(b2.file(at: "2026/07/28/Trip/\(record.filename)")?.id)
+        let beachId = try #require(b2.file(at: "2026/07/28/Beach/\(record.filename)")?.id)
+        await h.catalogService.recordB2FileIds([B2FileIdUpdate(sha256: record.sha256, albumPath: "2026/07/28/Beach",
+                                                               fileId: tripId)])   // the old shared id
+        let trip = try #require(record.albums.first { $0.name == "Trip" })
+
+        try await coordinator.resyncAlbum(
+            albumRecord: trip,
+            delta: AlbumDelta(added: [], removed: [record], untrackable: [], albumMissing: false),
+            settings: h.settings(albumName: "Trip", b2: b2), modelContext: h.context, progress: h.progress,
+            mountedVolumes: [(h.volumeID, h.volumeURL)], b2Credentials: h.settings(b2: b2).b2Credentials
+        )
+
+        #expect(b2.file(at: "2026/07/28/Trip/\(record.filename)") == nil, "Trip's file wasn't deleted")
+        let beach = await h.catalogService.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums["Beach"]
+        #expect(beach?.images.first?.b2FileId == beachId, "Beach still records the deleted file")
+        #expect(record.b2FileId == beachId)
+    }
+
+    /// An album imported with B2 off, then again with it on: the photos it already
+    /// listed are uploaded, and their entries record the ids — set on this Mac's
+    /// records only, the next hydration erased them, and B2 Sync uploaded again.
+    @Test func reimportingAnAlbumRecordsItsNewB2FilesInTheCatalog() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let b2 = FakeB2Bucket()
+        let urls = try h.makeImages(count: 2)
+        try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: h.settings(),
+                                                        modelContext: h.context, progress: h.progress)
+        try await h.makeCoordinator(b2: b2).importFiles(urls: urls, settings: h.settings(b2: b2),
+                                                        modelContext: h.context, progress: h.progress)
+        let entries = await h.catalogService.currentCatalog().years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images ?? []
+        #expect(entries.count == 2)
+        for entry in entries {
+            #expect(entry.b2FileId != nil && entry.b2FileId == b2.file(at: "2026/07/28/Trip/\(entry.filename)")?.id)
+        }
+    }
+
     /// A duplicate keeps its record's name in every album. In an import where a
     /// different photo has the same name, the two used to share one path on the
     /// volumes and in B2, each overwriting the other. Claimed first, the duplicate
@@ -966,6 +1042,15 @@ final class FakeB2Bucket: @unchecked Sendable {
                     .map { ["fileId": $0.value.id, "fileName": $0.key, "contentLength": $0.value.size] as [String: Any] }
             }
             return (200, ["files": files, "nextFileName": NSNull()])
+        case let p where p.hasSuffix("/b2_delete_file_version"):
+            let id = body["fileId"] as? String ?? ""
+            let name = body["fileName"] as? String ?? ""
+            let deleted: Bool = lock.withLock {
+                guard latest[name]?.id == id else { return false }
+                latest[name] = nil
+                return true
+            }
+            return deleted ? (200, ["fileId": id, "fileName": name]) : (400, ["code": "file_not_present"])
         case let p where p.hasSuffix("/b2_get_file_info"):
             let id = body["fileId"] as? String ?? ""
             let exists = lock.withLock { latest.values.contains { $0.id == id } }

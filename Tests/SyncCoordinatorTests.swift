@@ -266,7 +266,7 @@ struct SyncCoordinatorTests {
                 try await coordinator.performCatalogEdit { editor in
                     try await editor.removeAlbum(name: "Trip", year: "2026", month: "07", day: "28")
                     try await editor.removeImage(sha256: "aa11", albumName: "Trip", year: "2026", month: "07", day: "28")
-                    try await editor.updateImageB2FileId(sha256: "aa11", b2FileId: "b2")
+                    try await editor.recordB2FileIds([B2FileIdUpdate(sha256: "aa11", albumPath: "2026/07/28/Trip", fileId: "b2")])
                 }
             }
         }
@@ -1111,7 +1111,9 @@ struct SyncCoordinatorTests {
             context.delete(album)
         }
         // A heal records a new B2 id (stamped), in the catalog and then the library.
-        try await coordinator.performCatalogEdit { try await $0.updateImageB2FileId(sha256: "aa11", b2FileId: "b2-healed") }
+        try await coordinator.performCatalogEdit {
+            try await $0.recordB2FileIds([B2FileIdUpdate(sha256: "aa11", albumPath: "2026/07/28/Trip", fileId: "b2-healed")])
+        }
         for image in try context.fetch(FetchDescriptor<ImageRecord>()) where image.sha256 == "aa11" {
             image.b2FileId = "b2-healed"
         }
@@ -1152,7 +1154,9 @@ struct SyncCoordinatorTests {
     /// A catalog rebuilt from the library is the catalog hydration read it from:
     /// every field the library keeps comes back unchanged. (A photo's own date is
     /// not one: the library keeps one date per photo, which hydration takes from
-    /// its album, so that is what a rebuilt entry carries.)
+    /// its album, so that is what a rebuilt entry carries. Nor is another album's
+    /// B2 id: the library keeps its primary album's — here "Also", first by name —
+    /// so only that entry gets it back.)
     @Test func aCatalogRebuiltFromTheLibraryMatchesTheOneItWasHydratedFrom() throws {
         let container = try ModelContainer(
             for: ImageRecord.self, AlbumRecord.self, VolumeRecord.self,
@@ -1178,7 +1182,12 @@ struct SyncCoordinatorTests {
 
         var rebuilt = SyncCoordinator.catalogFromLibrary(container.mainContext)
         rebuilt.lastUpdated = original.lastUpdated
-        #expect(rebuilt == original)
+        var expected = original
+        var tripPlain = plain
+        tripPlain.b2FileId = nil
+        expected.years["2026"]?.months["07"]?.days["28"]?.albums["Trip"] =
+            CatalogAlbum(addedAt: added, images: [tripPlain, encrypted])
+        #expect(rebuilt == expected)
     }
 
     /// Over a catalog that exists but cannot be decoded, a rebuild would throw
@@ -1291,7 +1300,11 @@ struct SyncCoordinatorTests {
         try await finishes { await coordinator.loadCatalogAtLaunch() }
 
         try await coordinator.performCatalogEdit {
-            try await $0.updateImageB2FileIds(["aa11": "id-a", "bb22": "id-b", "zz99": "id-z"])
+            try await $0.recordB2FileIds([
+                B2FileIdUpdate(sha256: "aa11", albumPath: "2026/07/28/A", fileId: "id-a"),
+                B2FileIdUpdate(sha256: "bb22", albumPath: "2026/07/28/B", fileId: "id-b"),
+                B2FileIdUpdate(sha256: "zz99", albumPath: "2026/07/28/Z", fileId: "id-z"),
+            ])
         }
         let saved = try Catalog.load(from: f.catalogURL)
         let ids = saved.years.values.flatMap { $0.months.values.flatMap { $0.days.values.flatMap {
@@ -1299,7 +1312,7 @@ struct SyncCoordinatorTests {
         #expect(Dictionary(uniqueKeysWithValues: ids) == ["aa11": "id-a", "bb22": "id-b"])
 
         let before = await f.catalogService.currentCatalog().lastUpdated
-        await f.catalogService.updateImageB2FileIds(["aa11": "id-a"])
+        await f.catalogService.recordB2FileIds([B2FileIdUpdate(sha256: "aa11", albumPath: "2026/07/28/A", fileId: "id-a")])
         #expect(await f.catalogService.currentCatalog().lastUpdated == before)
     }
 
@@ -1801,6 +1814,35 @@ struct SyncCoordinatorTests {
         #expect(entry(SyncCoordinator.carryingVersions(from: catalog(sameId), into: catalog(image("b2-dead", added: addedAt)))) == sameId)
         // Not in the loaded catalog (relaunched since): left as the library dates it.
         #expect(entry(SyncCoordinator.carryingVersions(from: Catalog(version: 1, lastUpdated: .now, years: [:]), into: rebuiltFromLibrary)) == entry(rebuiltFromLibrary))
+    }
+
+    /// A photo in two albums, its library id the deleted album's: after the delete
+    /// it takes the remaining album's, not the deleted (dead) file's.
+    @Test(.timeLimit(.minutes(1)))
+    func aPhotoLeftInAnotherAlbumTakesThatAlbumsB2FileId() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let image = { (id: String) in
+            CatalogImage(filename: "a.heic", sha256: "aa11", sizeBytes: 1, par2Filename: "", b2FileId: id)
+        }
+        try Catalog(version: 1, lastUpdated: .now, years: ["2026": CatalogYear(months: ["07": CatalogMonth(days: ["28": CatalogDay(albums: [
+            "Beach": CatalogAlbum(addedAt: .now, images: [image("beach-id")]),
+            "Trip": CatalogAlbum(addedAt: .now, images: [image("trip-id")]),
+        ])])])]).save(to: f.catalogURL)
+        let coordinator = f.makeCoordinator(catalogReady: false)
+        try await finishes { await coordinator.loadCatalogAtLaunch() }
+        let context = f.container.mainContext
+        let record = try #require(try context.fetch(FetchDescriptor<ImageRecord>()).first)
+        #expect(record.b2FileId == "beach-id")   // Beach: primary, first by name
+
+        let beach = try #require(record.albums.first { $0.name == "Beach" })
+        try await coordinator.performCatalogEdit { editor in
+            try await editor.removeAlbum(name: "Beach", year: "2026", month: "07", day: "28")
+            _ = record.removeFromAlbum(beach, context: context)
+            context.delete(beach)
+            await editor.refreshLibraryB2FileIds(of: [record])
+        }
+        #expect(record.b2FileId == "trip-id", "kept the deleted album's file")
     }
 
     private func catalog(albums: [String: String]) -> Catalog {
@@ -2406,7 +2448,9 @@ struct SyncCoordinatorTests {
 
         let coordinator = f.makeCoordinator()
         try await f.catalogService.load(from: f.catalogURL)
-        try await coordinator.performCatalogEdit { try await $0.updateImageB2FileId(sha256: "aa11", b2FileId: "4_zabc123") }
+        try await coordinator.performCatalogEdit {
+            try await $0.recordB2FileIds([B2FileIdUpdate(sha256: "aa11", albumPath: "2026/07/28/Trip", fileId: "4_zabc123")])
+        }
 
         let image = try Catalog.load(from: f.catalogURL)
             .years["2026"]?.months["07"]?.days["28"]?.albums["Trip"]?.images.first

@@ -30,7 +30,11 @@ enum DeletionPhase: String, Sendable {
 }
 
 actor DeletionService {
-    private let b2Service = B2Service()
+    private let b2Service: B2Service
+
+    init(b2Service: B2Service = B2Service()) {
+        self.b2Service = b2Service
+    }
 
     struct ImageDeletionInput: Sendable {
         let sha256: String
@@ -44,6 +48,10 @@ actor DeletionService {
     struct DeletionResult: Sendable {
         var volumeFilesRemoved: Int = 0
         var b2FilesRemoved: Int = 0
+        /// The B2 file ids deleted: another album's catalog entry for the same photo
+        /// may record one (catalogs written before each entry recorded its own
+        /// album's file), and is relinked after the delete.
+        var deletedB2FileIds: Set<String> = []
         var errors: [String] = []
 
         nonisolated init(volumeFilesRemoved: Int = 0, b2FilesRemoved: Int = 0, errors: [String] = []) {
@@ -166,6 +174,7 @@ actor DeletionService {
                             credentials: credentials
                         )
                         result.b2FilesRemoved += 1
+                        result.deletedB2FileIds.insert(listing.fileId)
                     }
                 } catch {
                     result.errors.append("B2 delete failed: \(albumPath) — \(error.localizedDescription)")
@@ -190,6 +199,7 @@ actor DeletionService {
                                 credentials: credentials
                             )
                             result.b2FilesRemoved += 1
+                            result.deletedB2FileIds.insert(listing.fileId)
                         }
                     } catch {
                         result.errors.append("B2 delete failed: \(image.filename) — \(error.localizedDescription)")
@@ -220,6 +230,7 @@ actor DeletionService {
                                     credentials: credentials
                                 )
                                 result.b2FilesRemoved += 1
+                                result.deletedB2FileIds.insert(listing.fileId)
                             }
                         }
                     }

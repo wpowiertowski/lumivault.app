@@ -514,16 +514,58 @@ final class SyncCoordinator: @unchecked Sendable {
             try await coordinator.saveSharedCatalog()
         }
 
-        func updateImageB2FileId(sha256: String, b2FileId: String) async throws {
-            try await updateImageB2FileIds([sha256: b2FileId])
-        }
-
-        /// Record many new B2 fileIds (sha256 → fileId) with one save.
-        func updateImageB2FileIds(_ fileIds: [String: String]) async throws {
-            guard !fileIds.isEmpty else { return }
-            await coordinator.catalogService.updateImageB2FileIds(fileIds)
+        /// Record new B2 file ids, each in its album's entry, with one save.
+        /// SwiftData follows once this returns (the records' ids are the primary
+        /// album's, the path these updates are for).
+        func recordB2FileIds(_ updates: [B2FileIdUpdate]) async throws {
+            guard !updates.isEmpty else { return }
+            await coordinator.catalogService.recordB2FileIds(updates)
             try await coordinator.saveSharedCatalog()
         }
+
+        /// Before a delete's catalog edit: other albums' entries for `records` that
+        /// recorded a B2 file the delete removed are relinked to the file at their
+        /// own album's path (`ReconciliationService.relinkUpdates`). Staged in the
+        /// shared catalog only: the delete's edit saves it, and a failed save
+        /// reloads the catalog from disk, dropping it with the rest.
+        func stageRelinks(
+            of records: [ImageRecord], deletedB2FileIds: Set<String>, excludingAlbum albumPath: String
+        ) async {
+            guard let credentials = B2Credentials.load() else { return }
+            let survivors = records.filter(\.isLive).map {
+                ReconciliationService.SurvivingPhoto(sha256: $0.sha256, isEncrypted: $0.isEncrypted, sizeBytes: $0.sizeBytes)
+            }
+            let b2 = B2Service()
+            let updates = await ReconciliationService.relinkUpdates(
+                after: deletedB2FileIds, survivors: survivors,
+                catalog: await coordinator.catalogService.currentCatalog(), excludingAlbum: albumPath
+            ) { album in
+                guard let files = try? await b2.listAllFiles(bucketId: credentials.bucketId, credentials: credentials,
+                                                             prefix: album + "/") else { return nil }
+                return Dictionary(files.map { (String($0.fileName.dropFirst(album.count + 1)), $0) },
+                                  uniquingKeysWith: { first, _ in first })
+            }
+            await coordinator.catalogService.recordB2FileIds(updates)
+        }
+
+        /// Set these records' B2 ids from the catalog by the library's rule
+        /// (`ImageRecord.libraryB2FileId`) — after a delete, say: a photo still in
+        /// other albums may have kept the deleted album's (now dead) file id.
+        func refreshLibraryB2FileIds(of records: [ImageRecord]) async {
+            let live = records.filter(\.isLive)
+            guard !live.isEmpty else { return }
+            let shas = Set(live.map(\.sha256))
+            let ids = await coordinator.catalogService.currentCatalog().b2FileIdsByAlbum(for: shas)
+            for record in live where record.isLive {
+                let id = record.libraryB2FileId(from: ids[record.sha256] ?? [:])
+                if record.b2FileId != id { record.b2FileId = id }
+            }
+        }
+    }
+
+    /// Every B2 file id the shared catalog records, in any album.
+    func catalogB2FileIds() async -> Set<String> {
+        await catalogService.currentCatalog().allB2FileIds
     }
 
     /// Run a catalog edit after files have already changed, and describe its
@@ -1270,6 +1312,7 @@ final class SyncCoordinator: @unchecked Sendable {
 
         var catalog = Catalog(version: 1, lastUpdated: .now, years: [:])
         for (slot, entry) in slots {
+            let slotKey = "\(slot.year)/\(slot.month)/\(slot.day)/\(slot.name)"
             let images = entry.records
                 .sorted { ($0.addedAt, $0.sha256) < ($1.addedAt, $1.sha256) }
                 .map { record in
@@ -1278,7 +1321,10 @@ final class SyncCoordinator: @unchecked Sendable {
                         sha256: record.sha256,
                         sizeBytes: record.sizeBytes,
                         par2Filename: record.par2Filename,
-                        b2FileId: record.b2FileId,
+                        // The library keeps one id per photo, its primary album's:
+                        // that album's entry records it, and no other album's — its
+                        // file is at that album's path only.
+                        b2FileId: record.primaryAlbumKey.map { $0 == slotKey } ?? true ? record.b2FileId : nil,
                         encryptionAlgorithm: record.isEncrypted ? "AES-256-GCM" : nil,
                         encryptionKeyId: record.encryptionKeyId,
                         encryptionNonce: record.encryptionNonce?.base64EncodedString(),
@@ -1569,7 +1615,6 @@ final class SyncCoordinator: @unchecked Sendable {
                     assignIfChanged(\.filename, catalogImage.filename, on: existing)
                     assignIfChanged(\.sizeBytes, catalogImage.sizeBytes, on: existing)
                     assignIfChanged(\.par2Filename, catalogImage.par2Filename, on: existing)
-                    assignIfChanged(\.b2FileId, catalogImage.b2FileId, on: existing)
                     // The catalog is authoritative for encryption, absent fields
                     // included: every released build writes them (encryption predates
                     // v1.0.0), so an entry without them describes a plaintext file —
@@ -1597,7 +1642,7 @@ final class SyncCoordinator: @unchecked Sendable {
                         filename: catalogImage.filename,
                         sizeBytes: catalogImage.sizeBytes,
                         par2Filename: catalogImage.par2Filename,
-                        b2FileId: catalogImage.b2FileId,
+                        b2FileId: nil,   // set below, once its albums are known
                         addedAt: catalogAlbum.addedAt,
                         albums: [album],
                         isEncrypted: isEncrypted,
@@ -1635,6 +1680,15 @@ final class SyncCoordinator: @unchecked Sendable {
             if record.albums.contains(where: undeclared) {
                 record.albums.removeAll(where: undeclared)
             }
+        }
+
+        // Each album's entry records its own album's B2 file; the record keeps its
+        // primary album's (`libraryB2FileId`), now that its albums are settled.
+        // Copied from whichever entry was read last, it could be another album's,
+        // and deleting that album broke the photo's B2 loads everywhere else.
+        let b2IdsBySHA = catalog.b2FileIdsByAlbum()
+        for record in imagesBySHA.values where catalogAlbumKeysBySHA[record.sha256] != nil {
+            assignIfChanged(\.b2FileId, record.libraryB2FileId(from: b2IdsBySHA[record.sha256] ?? [:]), on: record)
         }
 
         // Reflect deletions that arrived via merge: remove SwiftData records a
