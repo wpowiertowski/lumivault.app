@@ -10,6 +10,16 @@ private enum AlbumSortOrder: String, CaseIterable {
     case count = "Count"
 }
 
+/// What the picker's asset counts depend on: recount when any of them changes.
+private struct CountInputs: Equatable {
+    let albumCount: Int
+    let trackedIds: Set<String>
+    /// The import scope: the counts must cover the assets `importableCount`
+    /// compares them with, or turning videos off left an album with missing
+    /// photos synced (its videos still counted).
+    let includeVideos: Bool
+}
+
 private enum AlbumPickerDefaults {
     static let sortOrder = "albumPicker.sortOrder"
     static let sortAscending = "albumPicker.sortAscending"
@@ -23,6 +33,21 @@ enum AlbumSyncStatus {
     case needsUpdate(catalogCount: Int)
     /// Album not found in catalog.
     case notSynced
+
+    /// `target`: the assets an import of the album would ingest. `imported`: how
+    /// many of them the catalog tracks by asset id. `catalogCount`: the catalog's
+    /// image count under the album's title, for albums imported before asset ids
+    /// were tracked. The title count undercounts an album holding byte-identical
+    /// copies (they share one image), so it is consulted only when no asset is
+    /// tracked: an album whose every asset is tracked is synced whatever it says.
+    static func status(target: Int, imported: Int, catalogCount: Int?) -> AlbumSyncStatus {
+        // imported ≤ target always, so equality means fully synced.
+        if imported > 0 {
+            return imported >= target ? .synced : .needsUpdate(catalogCount: imported)
+        }
+        guard let catalogCount else { return .notSynced }
+        return catalogCount >= target ? .synced : .needsUpdate(catalogCount: catalogCount)
+    }
 }
 
 struct PhotosAlbumPicker: View {
@@ -36,13 +61,17 @@ struct PhotosAlbumPicker: View {
     let globalTrackedIds: Set<String>
     @State private var albums: [PhotosAlbum] = []
     /// Photos-album localIdentifier → number of its current assets already
-    /// tracked in the catalog. Computed on load; `syncStatus` reads it.
+    /// tracked in the catalog. Recomputed when the albums load and whenever the
+    /// tracked ids change; `syncStatus` reads it.
     @State private var importedCounts: [String: Int] = [:]
     @State private var searchText = ""
     @AppStorage(AlbumPickerDefaults.sortOrder) private var sortOrder: AlbumSortOrder = .name
     @AppStorage(AlbumPickerDefaults.sortAscending) private var sortAscending = true
-    @State private var authStatus: PHAuthorizationStatus = .notDetermined
-    @State private var isLoading = false
+    // A view's `@State` initial value is evaluated on every init, not just the first.
+    @State private var authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    /// Set once the albums are fetched; until then the list shows a spinner —
+    /// also before the fetch starts, which would otherwise flash "No Albums".
+    @State private var albumsLoaded = false
     @AppStorage(ImportSettings.includeVideosDefaultsKey) private var includeVideosDefault = true
 
     /// Assets in the current import scope — what an import of this album would
@@ -84,18 +113,39 @@ struct PhotosAlbumPicker: View {
                 requestAccessView
             }
         }
-        .task {
-            let service = PhotosImportService()
-            authStatus = service.authorizationStatus()
-            if authStatus == .authorized || authStatus == .limited {
-                await loadAlbums()
+        .task(id: isAuthorized) {
+            if isAuthorized && !albumsLoaded { await loadAlbums() }
+        }
+        // Rerun when the tracked ids change, not just once: the sheet reads them
+        // from the store after this view appears, so a count made on appear used
+        // an empty set, and every album fell back to its title count — an album
+        // with byte-identical copies stayed "needs update" however often it was
+        // imported. The only place counts are made: a superseded count still runs
+        // to the end (PhotoKit can't be interrupted), but its result is dropped.
+        .task(id: CountInputs(
+            albumCount: albums.count, trackedIds: globalTrackedIds, includeVideos: includeVideosDefault
+        )) {
+            guard !albums.isEmpty else { return }
+            // Nothing tracked counts zero everywhere: skip walking every album
+            // (Recents is the whole library) for it — the ids usually arrive a
+            // moment after the albums, and that count couldn't be stopped.
+            guard !globalTrackedIds.isEmpty else {
+                importedCounts = [:]
+                return
             }
+            let counts = await PhotosImportService().importedAssetCounts(
+                albumIds: albums.map(\.id), trackedIds: globalTrackedIds,
+                includeVideos: includeVideosDefault
+            )
+            // Superseded by newer ids while counting: their task sets the counts.
+            guard !Task.isCancelled else { return }
+            importedCounts = counts
         }
     }
 
     private var albumList: some View {
         VStack(spacing: 0) {
-            if isLoading {
+            if !albumsLoaded {
                 ProgressView("Loading albums...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if albums.isEmpty {
@@ -160,10 +210,8 @@ struct PhotosAlbumPicker: View {
             Button("Grant Access") {
                 Task {
                     let service = PhotosImportService()
+                    // The albums and their counts load in the tasks keyed on it.
                     authStatus = await service.requestAuthorization()
-                    if authStatus == .authorized || authStatus == .limited {
-                        await loadAlbums()
-                    }
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -183,36 +231,21 @@ struct PhotosAlbumPicker: View {
         }
     }
 
+    private var isAuthorized: Bool {
+        authStatus == .authorized || authStatus == .limited
+    }
+
     private func loadAlbums() async {
-        isLoading = true
-        let service = PhotosImportService()
-        let fetched = await service.fetchAlbums()
-        albums = fetched
-        importedCounts = await service.importedAssetCounts(
-            albumIds: fetched.map(\.id), trackedIds: globalTrackedIds
-        )
-        isLoading = false
+        albums = await PhotosImportService().fetchAlbums()
+        albumsLoaded = true
     }
 
     private func syncStatus(for album: PhotosAlbum) -> AlbumSyncStatus {
-        // Asset-id intersection is the source of truth when any of the album's
-        // assets are tracked; imported ≤ importableCount always, so equality
-        // means fully synced.
-        let target = importableCount(for: album)
-        let imported = importedCounts[album.id] ?? 0
-        if imported > 0 {
-            return imported >= target
-                ? .synced
-                : .needsUpdate(catalogCount: imported)
-        }
-        // No id-tracked assets — fall back to the legacy title-based count for
-        // albums imported before asset-id tracking existed.
-        guard let catalogCount = catalogAlbumCounts[album.title] else {
-            return .notSynced
-        }
-        return catalogCount >= target
-            ? .synced
-            : .needsUpdate(catalogCount: catalogCount)
+        .status(
+            target: importableCount(for: album),
+            imported: importedCounts[album.id] ?? 0,
+            catalogCount: catalogAlbumCounts[album.title]
+        )
     }
 }
 
