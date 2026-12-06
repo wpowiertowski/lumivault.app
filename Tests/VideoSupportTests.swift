@@ -242,7 +242,8 @@ final class DelayedPartStubURLProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let isPartOne = request.url?.path.contains("/part/") == true
             && request.value(forHTTPHeaderField: "X-Bz-Part-Number") == "1"
-        let deliver = { [self] in
+        // Annotated for Xcode 26, which doesn't infer it Sendable for the queue.
+        let deliver: @Sendable () -> Void = { [self] in
             guard !stopped.value else { return }
             guard let responder = Self.responder else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
