@@ -110,8 +110,8 @@ struct PhotosAlbumPicker: View {
                     // label it shared those 200 points and wrapped onto two lines.
                     Text("Sort")
                         .font(Constants.Design.monoBody)
-                        .lineLimit(1)
                         .fixedSize()
+                        .accessibilityHidden(true)   // the picker reads as "Sort" already
                     Picker("Sort", selection: $sortOrder) {
                         ForEach(AlbumSortOrder.allCases, id: \.self) { order in
                             Text(order.rawValue).tag(order)
