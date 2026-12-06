@@ -257,16 +257,19 @@ actor PhotosImportService {
         return refs
     }
 
-    /// For each album id, how many of its current image assets are already
-    /// tracked in the catalog (present in `trackedIds`). Computed from the
+    /// For each album id, how many of its current in-scope assets (images, and
+    /// videos when `includeVideos`) are already tracked in the catalog (present in `trackedIds`). Computed from the
     /// album's live Photos asset ids intersected with the global tracked set, so
     /// it stays correct when byte-identical duplicates dedup to a single stored
     /// image owned by a different album — counting a record's ids per owning
     /// album miscounts both albums in that case.
-    func importedAssetCounts(albumIds: [String], trackedIds: Set<String>) -> [String: Int] {
+    func importedAssetCounts(
+        albumIds: [String], trackedIds: Set<String>,
+        includeVideos: Bool = ImportSettings.includeVideosDefault
+    ) -> [String: Int] {
         var result: [String: Int] = [:]
         for albumId in albumIds {
-            guard let assets = fetchAssets(in: albumId) else { continue }
+            guard let assets = fetchAssets(in: albumId, includeVideos: includeVideos) else { continue }
             result[albumId] = assets.reduce(0) { count, asset in
                 count + (trackedIds.contains(asset.localIdentifier) ? 1 : 0)
             }
