@@ -106,12 +106,19 @@ struct PhotosAlbumPicker: View {
                 }
             } else {
                 HStack(spacing: 8) {
+                    // Its own label, outside the segments' width cap: as the picker's
+                    // label it shared those 200 points and wrapped onto two lines.
+                    Text("Sort")
+                        .font(Constants.Design.monoBody)
+                        .lineLimit(1)
+                        .fixedSize()
                     Picker("Sort", selection: $sortOrder) {
                         ForEach(AlbumSortOrder.allCases, id: \.self) { order in
                             Text(order.rawValue).tag(order)
                         }
                     }
                     .pickerStyle(.segmented)
+                    .labelsHidden()
                     .frame(maxWidth: 200)
                     .accessibilityIdentifier("albums.sortPicker")
 
