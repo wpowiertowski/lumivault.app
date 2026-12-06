@@ -1285,7 +1285,9 @@ final class FakeB2URLProtocol: URLProtocol, @unchecked Sendable {
             let name = encoded.removingPercentEncoding ?? encoded
             let size = Int(request.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
             state.beginUpload()
-            let deliver = { [weak self] in
+            // Annotated: Xcode 26's compiler doesn't infer a `[weak self]` closure
+            // Sendable, and the dispatch queue needs it to be.
+            let deliver: @Sendable () -> Void = { [weak self] in
                 let id = state.endUpload(name: name, size: size)
                 self?.respond(200, ["fileId": id, "fileName": name, "contentSha1": "none"])
             }
