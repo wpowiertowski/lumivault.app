@@ -143,12 +143,16 @@ actor EncryptionService {
     }
 
     /// Encrypt without actor hop — caller must pass the key. Safe for concurrent use.
+    /// `nonce`: an archived photo's recorded nonce, to reproduce its stored bytes
+    /// exactly — the same key, nonce, plaintext and associated data (its sha256)
+    /// give the same ciphertext, so reusing a nonce for the same photo reveals
+    /// nothing new. Never pass one for different bytes. Nil: a fresh nonce.
     nonisolated static func encryptFileWithKey(
-        at source: URL, to destination: URL, sha256: String, key: SymmetricKey
+        at source: URL, to destination: URL, sha256: String, key: SymmetricKey, nonce nonceData: Data? = nil
     ) throws -> (nonce: Data, encryptedSize: Int64) {
         let rawData = try Data(contentsOf: source)
         let associatedData = Data(sha256.utf8)
-        let nonce = AES.GCM.Nonce()
+        let nonce = try nonceData.map(AES.GCM.Nonce.init(data:)) ?? AES.GCM.Nonce()
         let sealedBox = try AES.GCM.seal(rawData, using: key, nonce: nonce, authenticating: associatedData)
         guard let combined = sealedBox.combined else {
             throw EncryptionError.sealFailed
