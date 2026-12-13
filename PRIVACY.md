@@ -22,11 +22,11 @@ Imported photos and videos are written to:
 
 - the external volumes you add in **Settings → Volumes**;
 - your own Backblaze B2 bucket, only if you set up B2 in **Settings → B2**;
-- or, when an import has no connected volume and no B2 upload to go to, the library folder `~/Pictures/LumiVault` on your Mac.
+- or, when an import has no reachable volume selected and doesn't upload to B2, the library folder `~/Pictures/LumiVault` on your Mac.
 
 The app also keeps a local database (photo, album and volume records, Photos asset and album identifiers, perceptual hashes and storage locations) and a thumbnail cache inside its own sandbox container on your Mac.
 
-An index of your archive, `catalog.json`, is written to `~/Pictures/LumiVault`. It lists album names, dates, file names, sizes, media types, hashes, PAR2 file names, B2 file IDs, records of deleted photos (album, date and hash) and, for encrypted files, the encryption key ID and nonce. It contains no EXIF or location data. If iCloud sync is on, it is synced through your own iCloud Drive container (`iCloud.app.lumivault`). A backup copy is also written to each of your volumes and, if you set up B2, to your B2 bucket. The catalog itself is not encrypted, even when file encryption is on.
+An index of your archive, `catalog.json`, is written to `~/Pictures/LumiVault`. It lists album names, dates, file names, sizes, media types, hashes, PAR2 file names, B2 file IDs, records of deleted photos (album, date and hash) and, for encrypted files, the encryption key ID and nonce. It contains no EXIF or location data. If iCloud sync is on, it is synced through your own iCloud Drive container (`iCloud.app.lumivault`). A backup copy is also written to each of your volumes and, if B2 is set up and turned on, to your B2 bucket. The catalog itself is not encrypted, even when file encryption is on.
 
 ### Settings sync (iCloud)
 
@@ -43,11 +43,23 @@ It never contains photos, thumbnails, your B2 application key, your encryption p
 
 If you set up B2, your B2 application key ID and key are stored in the macOS Keychain. By default that Keychain item stays on your Mac. You can turn on **Sync credentials via iCloud Keychain** in **Settings → B2** (off by default) so your other Macs can use B2 without entering the key again. That sync is handled entirely by Apple.
 
+Turning off **Enable B2 cloud uploads** doesn't remove saved credentials, and files you drag in, or that a re-sync adds to an album, still upload while they're saved. To stop all uploads, delete the credentials as described under Deleting your data.
+
 The credentials are sent only to Backblaze (`api.backblazeb2.com` and the servers Backblaze assigns to your account). The developer cannot read them.
 
 ### Encryption
 
-If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. Photos and videos you import from Apple Photos with encryption on are encrypted before they are written to your volumes or uploaded. Some files are archived unencrypted: files larger than 2 GB (in practice, large videos), with a warning when it happens; files you drag in or choose yourself; and photos archived before you turned encryption on. The catalog and the thumbnail cache are not encrypted. Neither the passphrase nor any key is written to disk or sent anywhere. Unlocked keys are held in memory only until you lock them or quit the app, and you unlock them again after every launch.
+If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. Photos and videos you import from Apple Photos with **Encrypt files at rest** on (offered once your key is unlocked) are encrypted before they are stored or uploaded. These are archived unencrypted:
+
+- imports run with that option off, including while your key is locked;
+- photos added when you re-sync an album;
+- files you drag in or choose yourself;
+- files larger than 2 GB (in practice, large videos), with a warning when it happens;
+- photos already archived unencrypted, even if you import them again later.
+
+The catalog and the thumbnail cache are not encrypted either.
+
+Neither the passphrase nor any key is written to disk or sent anywhere. Unlocked keys are held in memory only until you lock them or quit the app, and you unlock them again after every launch.
 
 If iCloud sync is on, each key's identifier and salt are included in `settings.json`, so the same passphrase derives the same key on your other Macs. Neither one is secret: neither reveals your passphrase or your key. As with any passphrase-based encryption, choose a strong passphrase.
 
