@@ -12,7 +12,8 @@ struct ImportSheet: View {
     @Query private var volumes: [VolumeRecord]
     @AppStorage("b2Enabled") private var b2Enabled = false
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
-    /// Read when the sheet opens, for the locked-key hint; the import checks again.
+    /// Read when the sheet opens and whenever its window comes back to the front
+    /// (the key is unlocked in the Settings window); the import checks again.
     @State private var keyUnlocked: Bool?
 
     @State private var selectedURLs: [URL] = []
@@ -104,7 +105,7 @@ struct ImportSheet: View {
 
                     Button("Import \(selectedURLs.count) Files") { startImport() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(selectedURLs.isEmpty)
+                        .disabled(selectedURLs.isEmpty || (encrypts && keyUnlocked == false))
                         .accessibilityIdentifier("import.importButton")
                 }
 
@@ -117,6 +118,9 @@ struct ImportSheet: View {
         .padding(24)
         .frame(width: 480, height: 360)
         .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            Task { keyUnlocked = await encryptionService.isKeyAvailable }
+        }
     }
 
     private var dropZone: some View {
