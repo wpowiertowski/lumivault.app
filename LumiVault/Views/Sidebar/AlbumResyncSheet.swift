@@ -302,7 +302,8 @@ struct AlbumResyncSheet: View {
                     // deletion) or some of the photos it would remove, and reading
                     // a deleted model traps.
                     guard resolvedAlbum.isLive else { throw AlbumRemovedError() }
-                    // Before the removals, so a refused resync changes nothing.
+                    // Checked here too, before `resyncStarted`: refused, it changed
+                    // nothing and there is nothing to push.
                     if settings.encryptFiles, !appliedDelta.added.isEmpty, await !encryptionService.isKeyAvailable {
                         throw PipelinedImportCoordinator.EncryptionKeyLockedError(offersTurningOff: false)
                     }

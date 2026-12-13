@@ -1,4 +1,5 @@
 import Testing
+import Photos
 import Foundation
 import SwiftData
 import AppKit
@@ -608,6 +609,32 @@ struct PipelineOrchestrationTests {
         }
         #expect(try h.records().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: h.albumDirectory.path))
+    }
+
+    /// A resync that would add photos with encryption on and the key locked is
+    /// refused before its removals: refused part-way, it deleted photos and then
+    /// couldn't add the ones it was asked to. Its message offers no per-import
+    /// toggle, since a resync has none.
+    @Test func aResyncThatWouldEncryptWithTheKeyLockedRemovesNothing() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: try h.makeImages(count: 1), settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: h.progress)
+        let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
+        let image = try #require(try h.records().first)
+
+        var settings = h.settings(albumName: "Trip")
+        settings.applyArchiveDefaults(b2Enabled: false, b2Credentials: nil, encryptionEnabled: true, hasEncryptionKey: true)
+        let refusal = await #expect(throws: PipelinedImportCoordinator.EncryptionKeyLockedError.self) {
+            try await coordinator.resyncAlbum(
+                albumRecord: trip,
+                delta: AlbumDelta(added: [PHAsset()], removed: [image], untrackable: [], albumMissing: false),
+                settings: settings, modelContext: h.context, progress: h.progress
+            )
+        }
+        #expect(refusal?.offersTurningOff == false)
+        #expect(try h.records().first?.albums.map(\.name) == ["Trip"], "the removal ran before the refusal")
     }
 
     @Test func conversionStageRenamesToTheConvertedExtensionEverywhere() async throws {

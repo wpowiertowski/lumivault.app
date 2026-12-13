@@ -61,7 +61,7 @@ struct ImportSheet: View {
                 ContentUnavailableView {
                     Label("No Archive Storage Configured", systemImage: "externaldrive.trianglebadge.exclamationmark")
                 } description: {
-                    Text("LumiVault archives photos to external volumes and Backblaze B2, but none are set up yet. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
+                    Text("LumiVault archives photos to external volumes and Backblaze B2, but no volume is connected and B2 uploads aren't set up or turned on. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
                 } actions: {
                     Button("Open Settings...") {
                         dismiss()
@@ -296,9 +296,6 @@ struct ImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
-                    if importSettings.encryptFiles, await !encryptionService.isKeyAvailable {
-                        throw PipelinedImportCoordinator.EncryptionKeyLockedError(offersTurningOff: false)
-                    }
                     try await coordinator.importFiles(
                         urls: urls,
                         settings: importSettings,
@@ -315,6 +312,13 @@ struct ImportSheet: View {
                 // returns normally and pushes above), so there is nothing to push.
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")
+            } catch is PipelinedImportCoordinator.EncryptionKeyLockedError {
+                // Refused before any work: back to the chosen files, with the
+                // locked-key hint, so the import can be retried once it's unlocked.
+                progress = PhotosImportProgress()
+                keyUnlocked = false
+                isProcessing = false
+                return
             } catch {
                 progress.phase = .failed
                 progress.errors.append("Import failed: \(error.localizedDescription)")

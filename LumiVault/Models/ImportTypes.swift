@@ -43,6 +43,9 @@ struct ImportSettings: Sendable {
     var detectNearDuplicates: Bool = true
     var nearDuplicateThreshold: Int = Constants.Dedup.nearDuplicateThreshold
     var encryptFiles: Bool = false
+    /// The import has an encryption option of its own to turn off (the Photos
+    /// import's form). Imports without one follow the encryption setting.
+    var offersEncryptionChoice: Bool = true
     var uploadToB2: Bool = false
     var targetVolumeIDs: [String] = []
     var b2Credentials: B2Credentials?
@@ -61,6 +64,7 @@ struct ImportSettings: Sendable {
         uploadToB2 = b2Enabled && b2Credentials != nil
         self.b2Credentials = uploadToB2 ? b2Credentials : nil
         encryptFiles = encryptionEnabled && hasEncryptionKey
+        offersEncryptionChoice = false
     }
 }
 

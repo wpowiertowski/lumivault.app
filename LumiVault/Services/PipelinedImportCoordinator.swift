@@ -275,7 +275,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         let encryptionKeyAvailable = await encryptionService.isKeyAvailable
         // Asked to encrypt with the key locked: refused, not imported unencrypted
         // (it did that silently, while the user believed the files encrypted).
-        if settings.encryptFiles && !encryptionKeyAvailable { throw EncryptionKeyLockedError() }
+        if settings.encryptFiles && !encryptionKeyAvailable {
+            throw EncryptionKeyLockedError(offersTurningOff: settings.offersEncryptionChoice)
+        }
         let needsEncryption = settings.encryptFiles && encryptionKeyAvailable
         let needsPAR2 = settings.generatePAR2
         let needsUpload = settings.uploadToB2 && settings.b2Credentials != nil
@@ -775,6 +777,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         mountedVolumes: [(volumeID: String, mountURL: URL)] = [],
         b2Credentials: B2Credentials? = nil
     ) async throws {
+        // Before the removals: refused part-way, a resync deleted photos and then
+        // couldn't add the ones it was asked to.
+        if settings.encryptFiles, !delta.added.isEmpty, await !encryptionService.isKeyAvailable {
+            throw EncryptionKeyLockedError(offersTurningOff: settings.offersEncryptionChoice)
+        }
         // Inherit album coordinates so the catalog sink updates the existing
         // AlbumRecord rather than creating a new one.
         var albumSettings = settings
