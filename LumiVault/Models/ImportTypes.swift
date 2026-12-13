@@ -49,6 +49,19 @@ struct ImportSettings: Sendable {
     var imageFormat: ImageFormat = .original
     var jpegQuality: Double = 0.85
     var maxDimension: MaxDimension = .original
+
+    /// For imports with no settings form (files you drag in, photos an album
+    /// re-sync adds): the rules the Photos import's form applies. They upload
+    /// only while B2 uploads are turned on, not whenever credentials are saved,
+    /// and encrypt whenever encryption is set up and on: they stored files
+    /// unencrypted, and uploaded them with B2 turned off.
+    mutating func applyArchiveDefaults(
+        b2Enabled: Bool, b2Credentials: B2Credentials?, encryptionEnabled: Bool, hasEncryptionKey: Bool
+    ) {
+        uploadToB2 = b2Enabled && b2Credentials != nil
+        self.b2Credentials = uploadToB2 ? b2Credentials : nil
+        encryptFiles = encryptionEnabled && hasEncryptionKey
+    }
 }
 
 enum PipelineHealth: Sendable, Equatable {

@@ -10,6 +10,10 @@ struct ImportSheet: View {
     @Environment(SyncCoordinator.self) private var syncCoordinator
     @Environment(\.encryptionService) private var encryptionService
     @Query private var volumes: [VolumeRecord]
+    @AppStorage("b2Enabled") private var b2Enabled = false
+    @AppStorage("encryptionEnabled") private var encryptionEnabled = false
+    /// Read when the sheet opens, for the locked-key hint; the import checks again.
+    @State private var keyUnlocked: Bool?
 
     @State private var selectedURLs: [URL] = []
     @State private var isProcessing = false
@@ -20,8 +24,13 @@ struct ImportSheet: View {
 
     private let catalogService = CatalogService()
 
+    /// Only while B2 uploads are turned on: turned off, saved credentials don't count.
     private var b2Credentials: B2Credentials? {
-        B2Credentials.load()
+        b2Enabled ? B2Credentials.load() : nil
+    }
+
+    private var encrypts: Bool {
+        encryptionEnabled && EncryptionService.storedKeyId() != nil
     }
 
     private var connectedVolumes: [VolumeRecord] {
@@ -69,6 +78,11 @@ struct ImportSheet: View {
                 progressView
             } else {
                 dropZone
+                if encrypts, keyUnlocked == false {
+                    Text("Encryption is on, but the key is locked: unlock it in Settings > Encryption to import.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             HStack {
@@ -102,6 +116,7 @@ struct ImportSheet: View {
         }
         .padding(24)
         .frame(width: 480, height: 360)
+        .task { keyUnlocked = await encryptionService.isKeyAvailable }
     }
 
     private var dropZone: some View {
@@ -252,10 +267,11 @@ struct ImportSheet: View {
         )
         importSettings.generatePAR2 = true
         importSettings.detectNearDuplicates = true
-        importSettings.encryptFiles = false
-        importSettings.uploadToB2 = creds != nil
+        importSettings.applyArchiveDefaults(
+            b2Enabled: b2Enabled, b2Credentials: creds,
+            encryptionEnabled: encryptionEnabled, hasEncryptionKey: EncryptionService.storedKeyId() != nil
+        )
         importSettings.targetVolumeIDs = volumeIDs
-        importSettings.b2Credentials = creds
         importSettings.imageFormat = .original
         importSettings.maxDimension = .original
 
@@ -280,6 +296,9 @@ struct ImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
+                    if importSettings.encryptFiles, await !encryptionService.isKeyAvailable {
+                        throw PipelinedImportCoordinator.EncryptionKeyLockedError(offersTurningOff: false)
+                    }
                     try await coordinator.importFiles(
                         urls: urls,
                         settings: importSettings,
