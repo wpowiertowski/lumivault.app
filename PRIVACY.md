@@ -9,22 +9,24 @@ LumiVault is a local-first photo archiving app. Your photos, their metadata and 
 
 - LumiVault does not collect, transmit or share any personal information with the developer.
 - There is no analytics, telemetry, crash reporting, advertising or third-party SDK of any kind.
-- Your photos and catalog stay on your Mac and on external drives you choose. They go to your own iCloud Drive and your own Backblaze B2 bucket only if you turn those on.
+- Your photos stay on your Mac and on external drives you choose. They go to your own Backblaze B2 bucket only if you turn B2 on. Your catalog and settings go to your own iCloud only if you turn iCloud sync on.
 - The developer never sees your photos, your catalog, your B2 credentials, your encryption passphrase or your payment information.
 
 ## Data the app handles
 
 ### Photos and metadata
 
-When you import an album, LumiVault reads photos and videos from your Apple Photos library, or from files you drag in, along with their metadata (EXIF, including location if the photo has it, and file dates). It computes SHA-256 and perceptual hashes and generates PAR2 error-correction data, all on your Mac. LumiVault never modifies or deletes anything in your Apple Photos library.
+When you import an album, LumiVault reads photos and videos from your Apple Photos library, or from files you drag in or choose, along with their metadata (EXIF, including location if the photo has it, and file dates). It computes SHA-256 and perceptual hashes and generates PAR2 error-correction data, all on your Mac. LumiVault never modifies or deletes anything in your Apple Photos library.
 
 Imported photos and videos are written to:
 
-- the library folder `~/Pictures/LumiVault` on your Mac;
 - the external volumes you add in **Settings → Volumes**;
-- your own Backblaze B2 bucket, only if you turn on B2 in **Settings → B2**.
+- your own Backblaze B2 bucket, only if you turn on B2 in **Settings → B2**;
+- or, if you have set up neither, the library folder `~/Pictures/LumiVault` on your Mac.
 
-An index of your archive, `catalog.json`, is written to `~/Pictures/LumiVault`. It lists album names, dates, file names, sizes, hashes, B2 file IDs and, for encrypted files, the encryption key ID and nonce. If iCloud sync is on, it is synced through your own iCloud Drive container (`iCloud.app.lumivault`). A backup copy is also written to each of your volumes and, if B2 is on, to your B2 bucket.
+The app also keeps a local database (photo records, Photos asset identifiers, perceptual hashes and storage locations) and a thumbnail cache inside its own sandbox container on your Mac.
+
+An index of your archive, `catalog.json`, is written to `~/Pictures/LumiVault`. It lists album names, dates, file names, sizes, media types, hashes, PAR2 file names, B2 file IDs, records of deleted photos (album, date and hash) and, for encrypted files, the encryption key ID and nonce. It contains no EXIF or location data. If iCloud sync is on, it is synced through your own iCloud Drive container (`iCloud.app.lumivault`). A backup copy is also written to each of your volumes and, if B2 is on, to your B2 bucket. The catalog itself is not encrypted, even when file encryption is on.
 
 ### Settings sync (iCloud)
 
@@ -45,9 +47,9 @@ The credentials are sent only to Backblaze (`api.backblazeb2.com` and the upload
 
 ### Encryption
 
-If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. Neither the passphrase nor any key is written to disk or sent anywhere. Unlocked keys are held in memory only until you lock them or quit the app, and you unlock them again after every launch.
+If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. Photos and videos are encrypted before they are written to your volumes or uploaded; videos larger than 2 GB are archived unencrypted, and the app warns you when that happens. Neither the passphrase nor any key is written to disk or sent anywhere. Unlocked keys are held in memory only until you lock them or quit the app, and you unlock them again after every launch.
 
-If iCloud sync is on, each key's identifier and salt are included in `settings.json`, so the same passphrase derives the same key on your other Macs. Neither one is secret: neither reveals your passphrase or your key.
+If iCloud sync is on, each key's identifier and salt are included in `settings.json`, so the same passphrase derives the same key on your other Macs. Neither one is secret: neither reveals your passphrase or your key. As with any passphrase-based encryption, choose a strong passphrase.
 
 ### Apple Photos library access
 
@@ -63,11 +65,12 @@ LumiVault connects only to:
 
 | Destination | When | Purpose |
 | --- | --- | --- |
-| Backblaze B2 (`*.backblazeb2.com`) | Only if you turn on B2 | Upload, list, download, verify and delete files in **your** bucket, using **your** credentials |
+| Backblaze B2 (`api.backblazeb2.com` and the servers Backblaze assigns to your account) | Only if you turn on B2 | Upload, list, download, verify and delete files in **your** bucket, using **your** credentials |
+| Apple iCloud Photos | When you import or re-sync an album whose originals are stored only in iCloud | Apple Photos downloads the originals from **your** iCloud Photos library |
 | Apple iCloud Drive | Only if iCloud sync is on | Sync `catalog.json` and `settings.json` through **your** iCloud account |
 | Apple iCloud Keychain | Only if you turn on **Sync credentials via iCloud Keychain** | Sync your B2 credentials to your other Macs |
 | Apple Maps | When you view a photo that has location data in the inspector | Show where the photo was taken; MapKit loads map tiles for that area from Apple |
-| Apple App Store | Only when you choose a tip jar item | Process the purchase |
+| Apple App Store | When you open **Settings → Support**, and when you buy a tip | Show tip prices and process the purchase |
 
 LumiVault does not contact any server run by the developer. There is no analytics endpoint, no update server and no "phone home" of any kind.
 
@@ -83,9 +86,9 @@ The app runs in the macOS App Sandbox and uses only these permissions:
 
 - **Photos library**: to import the albums you choose.
 - **Pictures folder**: to store the library and `catalog.json` in `~/Pictures/LumiVault`.
-- **Files you select**: to read files you drag in and write to the volumes you add.
+- **Files you select**: to read files you drag in or choose, and to write to the volumes and export folders you choose.
 - **App-scoped bookmarks**: to remember your volumes between launches.
-- **Outgoing network connections**: for Backblaze B2, iCloud, Apple Maps and the App Store, as listed above.
+- **Outgoing network connections**: for Backblaze B2 and map display, as listed above.
 - **iCloud container** (`iCloud.app.lumivault`): for catalog and settings sync, only if iCloud sync is on.
 
 ## Children
@@ -97,7 +100,7 @@ LumiVault is a general-purpose archiving tool. It is not directed at children un
 Nothing is sent to the developer, so there is nothing to ask the developer to delete. To remove LumiVault's data:
 
 - **From your Mac**: delete the app and the `~/Pictures/LumiVault` folder. You can also remove the app's container at `~/Library/Containers/app.lumivault`. To remove B2 credentials, delete the `app.lumivault.credentials` item in Keychain Access; if iCloud Keychain sync was on, this removes it from all your Macs.
-- **From iCloud Drive**: delete LumiVault's data from iCloud Drive in Finder, or in **System Settings → Apple Account → iCloud**.
+- **From iCloud**: LumiVault's catalog and settings don't appear in iCloud Drive in Finder. Delete them in **System Settings**: open your iCloud storage settings, choose LumiVault, and delete its data.
 - **From a volume**: delete the photo files, their `.par2` files and the `catalog.json` copy on that volume.
 - **From Backblaze B2**: delete files in the Backblaze web console, or with LumiVault's own delete tools.
 
