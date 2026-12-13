@@ -17,6 +17,8 @@ struct AlbumResyncSheet: View {
     @Environment(PhotosLibraryMonitor.self) private var photosMonitor
     @Environment(SyncCoordinator.self) private var syncCoordinator
     @Query private var volumes: [VolumeRecord]
+    @AppStorage("b2Enabled") private var b2Enabled = false
+    @AppStorage("encryptionEnabled") private var encryptionEnabled = false
 
     @State private var includeAdditions = true
     @State private var includeRemovals = true
@@ -256,15 +258,20 @@ struct AlbumResyncSheet: View {
             day: resolvedAlbum.day
         )
         settings.targetVolumeIDs = mountedVolumes.map(\.volumeID)
-        settings.uploadToB2 = b2Credentials != nil
-        settings.b2Credentials = b2Credentials
+        // Additions follow the Photos import's rules. Removals still delete from B2
+        // with the saved credentials (`capturedCreds`), B2 uploads on or off: left
+        // there, the files would be orphaned in the bucket.
+        settings.applyArchiveDefaults(
+            b2Enabled: b2Enabled, b2Credentials: b2Credentials,
+            encryptionEnabled: encryptionEnabled, hasEncryptionKey: EncryptionService.storedKeyId() != nil
+        )
         settings.detectNearDuplicates = UserDefaults.standard.object(forKey: "importDetectNearDuplicates") as? Bool ?? true
         settings.nearDuplicateThreshold = UserDefaults.standard.object(forKey: "importNearDuplicateThreshold") as? Int ?? Constants.Dedup.nearDuplicateThreshold
         settings.generatePAR2 = UserDefaults.standard.object(forKey: "importGeneratePAR2") as? Bool ?? true
 
         // The library is always a removal target (so deleted files don't linger), but it is NOT
-        // added to settings.targetVolumeIDs above — runImportPipeline already mirrors additions to
-        // it unconditionally.
+        // added to settings.targetVolumeIDs above — runImportPipeline puts additions there itself
+        // when they have no other destination.
         let capturedMounted = [StorageResolver.libraryMounted()] + mountedVolumes
         let capturedCreds = b2Credentials
 
@@ -295,6 +302,11 @@ struct AlbumResyncSheet: View {
                     // deletion) or some of the photos it would remove, and reading
                     // a deleted model traps.
                     guard resolvedAlbum.isLive else { throw AlbumRemovedError() }
+                    // Checked here too, before `resyncStarted`: refused, it changed
+                    // nothing and there is nothing to push.
+                    if settings.encryptFiles, !appliedDelta.added.isEmpty, await !encryptionService.isKeyAvailable {
+                        throw PipelinedImportCoordinator.EncryptionKeyLockedError(offersTurningOff: false)
+                    }
                     let liveDelta = AlbumDelta(
                         added: appliedDelta.added,
                         removed: appliedDelta.removed.filter(\.isLive),

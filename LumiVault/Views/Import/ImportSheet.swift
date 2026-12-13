@@ -10,6 +10,11 @@ struct ImportSheet: View {
     @Environment(SyncCoordinator.self) private var syncCoordinator
     @Environment(\.encryptionService) private var encryptionService
     @Query private var volumes: [VolumeRecord]
+    @AppStorage("b2Enabled") private var b2Enabled = false
+    @AppStorage("encryptionEnabled") private var encryptionEnabled = false
+    /// Read when the sheet opens and whenever its window comes back to the front
+    /// (the key is unlocked in the Settings window); the import checks again.
+    @State private var keyUnlocked: Bool?
 
     @State private var selectedURLs: [URL] = []
     @State private var isProcessing = false
@@ -20,8 +25,13 @@ struct ImportSheet: View {
 
     private let catalogService = CatalogService()
 
+    /// Only while B2 uploads are turned on: turned off, saved credentials don't count.
     private var b2Credentials: B2Credentials? {
-        B2Credentials.load()
+        b2Enabled ? B2Credentials.load() : nil
+    }
+
+    private var encrypts: Bool {
+        encryptionEnabled && EncryptionService.storedKeyId() != nil
     }
 
     private var connectedVolumes: [VolumeRecord] {
@@ -52,7 +62,7 @@ struct ImportSheet: View {
                 ContentUnavailableView {
                     Label("No Archive Storage Configured", systemImage: "externaldrive.trianglebadge.exclamationmark")
                 } description: {
-                    Text("LumiVault archives photos to external volumes and Backblaze B2, but none are set up yet. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
+                    Text("LumiVault archives photos to external volumes and Backblaze B2, but no volume is connected and B2 uploads aren't set up or turned on. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
                 } actions: {
                     Button("Open Settings...") {
                         dismiss()
@@ -69,6 +79,11 @@ struct ImportSheet: View {
                 progressView
             } else {
                 dropZone
+                if encrypts, keyUnlocked == false {
+                    Text("Encryption is on, but the key is locked: unlock it in Settings > Encryption to import.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             HStack {
@@ -90,7 +105,7 @@ struct ImportSheet: View {
 
                     Button("Import \(selectedURLs.count) Files") { startImport() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(selectedURLs.isEmpty)
+                        .disabled(selectedURLs.isEmpty || (encrypts && keyUnlocked == false))
                         .accessibilityIdentifier("import.importButton")
                 }
 
@@ -102,6 +117,10 @@ struct ImportSheet: View {
         }
         .padding(24)
         .frame(width: 480, height: 360)
+        .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            Task { keyUnlocked = await encryptionService.isKeyAvailable }
+        }
     }
 
     private var dropZone: some View {
@@ -252,10 +271,11 @@ struct ImportSheet: View {
         )
         importSettings.generatePAR2 = true
         importSettings.detectNearDuplicates = true
-        importSettings.encryptFiles = false
-        importSettings.uploadToB2 = creds != nil
+        importSettings.applyArchiveDefaults(
+            b2Enabled: b2Enabled, b2Credentials: creds,
+            encryptionEnabled: encryptionEnabled, hasEncryptionKey: EncryptionService.storedKeyId() != nil
+        )
         importSettings.targetVolumeIDs = volumeIDs
-        importSettings.b2Credentials = creds
         importSettings.imageFormat = .original
         importSettings.maxDimension = .original
 
@@ -296,6 +316,13 @@ struct ImportSheet: View {
                 // returns normally and pushes above), so there is nothing to push.
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")
+            } catch is PipelinedImportCoordinator.EncryptionKeyLockedError {
+                // Refused before any work: back to the chosen files, with the
+                // locked-key hint, so the import can be retried once it's unlocked.
+                progress = PhotosImportProgress()
+                keyUnlocked = false
+                isProcessing = false
+                return
             } catch {
                 progress.phase = .failed
                 progress.errors.append("Import failed: \(error.localizedDescription)")

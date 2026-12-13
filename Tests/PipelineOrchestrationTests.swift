@@ -1,4 +1,5 @@
 import Testing
+import Photos
 import Foundation
 import SwiftData
 import AppKit
@@ -608,6 +609,32 @@ struct PipelineOrchestrationTests {
         }
         #expect(try h.records().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: h.albumDirectory.path))
+    }
+
+    /// A resync that would add photos with encryption on and the key locked is
+    /// refused before its removals: refused part-way, it deleted photos and then
+    /// couldn't add the ones it was asked to. Its message offers no per-import
+    /// toggle, since a resync has none.
+    @Test func aResyncThatWouldEncryptWithTheKeyLockedRemovesNothing() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: try h.makeImages(count: 1), settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: h.progress)
+        let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
+        let image = try #require(try h.records().first)
+
+        var settings = h.settings(albumName: "Trip")
+        settings.applyArchiveDefaults(b2Enabled: false, b2Credentials: nil, encryptionEnabled: true, hasEncryptionKey: true)
+        let refusal = await #expect(throws: PipelinedImportCoordinator.EncryptionKeyLockedError.self) {
+            try await coordinator.resyncAlbum(
+                albumRecord: trip,
+                delta: AlbumDelta(added: [PHAsset()], removed: [image], untrackable: [], albumMissing: false),
+                settings: settings, modelContext: h.context, progress: h.progress
+            )
+        }
+        #expect(refusal?.offersTurningOff == false)
+        #expect(try h.records().first?.albums.map(\.name) == ["Trip"], "the removal ran before the refusal")
     }
 
     @Test func conversionStageRenamesToTheConvertedExtensionEverywhere() async throws {
@@ -1555,5 +1582,48 @@ struct PipelineB2UploadTests {
             index: index, protecting: fileURL, logicalName: logical, staging: dir
         )
         #expect(Set(carried.map(\.lastPathComponent)) == written)
+    }
+}
+
+/// Imports with no settings form (files you drag in, album re-syncs) take their
+/// B2 and encryption choices from `ImportSettings.applyArchiveDefaults`.
+@MainActor
+struct ArchiveDefaultsTests {
+    private let creds = B2Credentials(applicationKeyId: "k", applicationKey: "s", bucketId: "b", bucketName: "n")
+
+    private func applied(b2Enabled: Bool, creds: B2Credentials?, encryptionEnabled: Bool, hasKey: Bool) -> ImportSettings {
+        var settings = ImportSettings(albumName: "A", year: "2026", month: "12", day: "13")
+        settings.applyArchiveDefaults(
+            b2Enabled: b2Enabled, b2Credentials: creds, encryptionEnabled: encryptionEnabled, hasEncryptionKey: hasKey
+        )
+        return settings
+    }
+
+    /// Credentials stay saved when B2 uploads are turned off; they used to upload anyway.
+    @Test func savedCredentialsDoNotUploadWithB2TurnedOff() {
+        let settings = applied(b2Enabled: false, creds: creds, encryptionEnabled: false, hasKey: false)
+        #expect(!settings.uploadToB2)
+        #expect(settings.b2Credentials == nil)
+    }
+
+    @Test func uploadsWithB2OnAndCredentials() {
+        let settings = applied(b2Enabled: true, creds: creds, encryptionEnabled: false, hasKey: false)
+        #expect(settings.uploadToB2)
+        #expect(settings.b2Credentials?.bucketId == "b")
+        #expect(!applied(b2Enabled: true, creds: nil, encryptionEnabled: false, hasKey: false).uploadToB2)
+    }
+
+    /// These imports never encrypted; with encryption set up and on, they must.
+    @Test func encryptsWhenEncryptionIsSetUpAndOn() {
+        #expect(applied(b2Enabled: false, creds: nil, encryptionEnabled: true, hasKey: true).encryptFiles)
+        #expect(!applied(b2Enabled: false, creds: nil, encryptionEnabled: true, hasKey: false).encryptFiles)
+        #expect(!applied(b2Enabled: false, creds: nil, encryptionEnabled: false, hasKey: true).encryptFiles)
+    }
+
+    @Test func lockedKeyMessageOffersNoPerImportToggleWhereThereIsNone() {
+        let formless = PipelinedImportCoordinator.EncryptionKeyLockedError(offersTurningOff: false)
+        #expect(formless.errorDescription?.contains("turn encryption off for this import") == false)
+        #expect(PipelinedImportCoordinator.EncryptionKeyLockedError().errorDescription?
+            .contains("turn encryption off for this import") == true)
     }
 }
