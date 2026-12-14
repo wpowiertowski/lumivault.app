@@ -30,6 +30,16 @@ struct AlbumResyncSheet: View {
     private let catalogService = CatalogService()
 
     private var hasAdditions: Bool { !delta.added.isEmpty }
+
+    /// Whether the additions will be encrypted, as the album decides (nil until
+    /// read), and whether the key is unlocked: for the notice under them. The
+    /// resync decides again after the catalog wait.
+    @State private var additionsEncrypted: Bool?
+    @State private var keyUnlocked: Bool?
+
+    private var encryptionConfigured: Bool {
+        encryptionEnabled && EncryptionService.storedKeyId() != nil
+    }
     private var hasRemovals: Bool { !delta.removed.isEmpty }
 
     var body: some View {
@@ -105,6 +115,21 @@ struct AlbumResyncSheet: View {
                 }
             }
             .frame(height: 64)
+            if let encrypted = additionsEncrypted {
+                Text(!encrypted ? "This album isn't encrypted, so new items stay unencrypted."
+                     : keyUnlocked == false
+                        ? "New items are encrypted, but the encryption key is locked: unlock it in Settings > Encryption to add them."
+                        : "New items are encrypted, as this album is.")
+                    .font(Constants.Design.monoCaption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .task(id: includeRemovals) {
+            if album.isLive {
+                additionsEncrypted = album.encryptsNewPhotos(newAlbumChoice: encryptionConfigured,
+                                                             excluding: includeRemovals ? delta.removed : [])
+            }
+            keyUnlocked = await encryptionService.isKeyAvailable
         }
     }
 
@@ -263,7 +288,7 @@ struct AlbumResyncSheet: View {
         // there, the files would be orphaned in the bucket. Encryption follows the
         // album, decided below once the key's state is read.
         settings.applyArchiveDefaults(b2Enabled: b2Enabled, b2Credentials: b2Credentials)
-        let encryptionConfigured = encryptionEnabled && EncryptionService.storedKeyId() != nil
+        let encryptionConfigured = encryptionConfigured
         settings.detectNearDuplicates = UserDefaults.standard.object(forKey: "importDetectNearDuplicates") as? Bool ?? true
         settings.nearDuplicateThreshold = UserDefaults.standard.object(forKey: "importNearDuplicateThreshold") as? Int ?? Constants.Dedup.nearDuplicateThreshold
         settings.generatePAR2 = UserDefaults.standard.object(forKey: "importGeneratePAR2") as? Bool ?? true
@@ -301,13 +326,15 @@ struct AlbumResyncSheet: View {
                     // deletion) or some of the photos it would remove, and reading
                     // a deleted model traps.
                     guard resolvedAlbum.isLive else { throw AlbumRemovedError() }
-                    // The album keeps its encryption: only an album holding encrypted
-                    // photos needs the key. Refused here, before `resyncStarted`, it
-                    // changed nothing and there is nothing to push.
+                    // The album keeps its encryption, decided without the photos this
+                    // resync removes; an empty one, with encryption on, is encrypted.
+                    // Either way they wait for the key. Refused here, before
+                    // `resyncStarted`, it changed nothing and there is nothing to push.
                     let keyUnlocked = await encryptionService.isKeyAvailable
                     var resyncSettings = settings
                     resyncSettings.encryptFiles = resolvedAlbum.encryptsNewPhotos(
-                        newAlbumChoice: encryptionConfigured && keyUnlocked
+                        newAlbumChoice: encryptionConfigured,
+                        excluding: appliedDelta.removed.filter(\.isLive)
                     )
                     if resyncSettings.encryptFiles, !keyUnlocked, !appliedDelta.added.isEmpty {
                         throw PipelinedImportCoordinator.EncryptionKeyLockedError()

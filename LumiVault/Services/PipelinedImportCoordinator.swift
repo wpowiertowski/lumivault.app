@@ -593,8 +593,12 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                     let reason = if item.nameTakenInAlbum {
                         "it's already archived in another album under that name, and a different photo has the "
                             + "same name here."
+                    } else if record.isEncrypted, item.encryptionNonce == nil, item.error == nil,
+                              record.encryptionNonce == nil || record.encryptionKeyId == nil {
+                        // Its stored bytes can be reproduced only from its recorded key and nonce.
+                        "it's archived encrypted by an older version that didn't record which key sealed it, "
+                            + "so its copies can't be reproduced here."
                     } else if record.isEncrypted, item.encryptionNonce == nil, item.error == nil {
-                        // Its stored bytes can be reproduced only with its key unlocked.
                         "it's archived encrypted, and its key isn't unlocked. Unlock it in Settings > Encryption, "
                             + "then import it again."
                     } else {
@@ -1345,10 +1349,14 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         progress: PhotosImportProgress
     ) async {
         defer { outputCh.finish() }
-        await MainActor.run {
-            progress.phase = .encrypting
-            progress.currentFile = 0
-            progress.activeStages.insert(.encrypting)
+        // Shown only when this import encrypts its new photos: re-sealing a few
+        // duplicates for an unencrypted album isn't "encrypting files".
+        if encryptsNewPhotos {
+            await MainActor.run {
+                progress.phase = .encrypting
+                progress.currentFile = 0
+                progress.activeStages.insert(.encrypting)
+            }
         }
 
         for await item in inputCh.stream {
@@ -1378,10 +1386,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 let recorded = await MainActor.run {
                     recordsBySHA[sha].map { ($0.isEncrypted, $0.encryptionNonce, $0.encryptionKeyId) }
                 }
-                // A record with no key id predates them: this Mac's key, as when
-                // decrypting (`EncryptionService.key(forKeyId:)`).
+                // A record with no key id predates them: which key sealed it isn't
+                // known, and re-sealing it under the wrong one would put copies here
+                // that don't match the archived bytes. It's left out.
                 guard let (isEncrypted, nonce, keyId) = recorded, isEncrypted, let nonce,
-                      let key = keyId.flatMap({ encKeys[$0] }) ?? (keyId == nil ? encKey : nil) else {
+                      let keyId, let key = encKeys[keyId] else {
                     await outputCh.send(mutableItem)
                     continue
                 }

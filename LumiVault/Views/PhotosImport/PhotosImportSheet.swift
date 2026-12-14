@@ -41,6 +41,7 @@ struct PhotosImportSheet: View {
     /// Read when the sheet opens and whenever its window comes back to the front
     /// (the key is unlocked in the Settings window). Nil until read.
     @State private var keyUnlocked: Bool?
+    @AppStorage("encryptionEnabled") private var encryptionEnabled = false
 
     /// The encryption of the existing album a single-album import adds to: an
     /// album keeps its own (nil for a new or empty album, which takes the toggle).
@@ -199,6 +200,13 @@ struct PhotosImportSheet: View {
         }
         .frame(width: 600, height: 500)
         .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        // The settings form forces new albums back to encrypted when the key locks,
+        // but it isn't on screen during Confirm Dates: so here too.
+        .onChange(of: keyUnlocked) { _, unlocked in
+            if unlocked == false, encryptionEnabled, EncryptionService.storedKeyId() != nil {
+                settings.encryptFiles = true
+            }
+        }
         .task(id: [settings.albumName, settings.year, settings.month, settings.day]) {
             singleAlbumEncryption = lookUpSingleAlbumEncryption()
         }

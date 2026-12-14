@@ -35,8 +35,9 @@ struct ImportSheet: View {
     }
 
     /// The album's encryption (nil while it holds no photos, or once a sync has
-    /// deleted it: reading a deleted model traps). Read with `keyUnlocked`, not on
-    /// every render: it reads all the album's photos.
+    /// deleted it: reading a deleted model traps). Read when the sheet opens and
+    /// after a refusal, not on every render or focus change: it reads all the
+    /// album's photos.
     @State private var albumEncryption: Bool?
 
     private func refreshAlbumAndKeyState() async {
@@ -44,10 +45,10 @@ struct ImportSheet: View {
         keyUnlocked = await encryptionService.isKeyAvailable
     }
 
-    /// The album is encrypted, so new photos must be too: the only import here
-    /// that waits for the key.
-    private var albumNeedsKey: Bool {
-        albumEncryption == true
+    /// These files are encrypted: the album is, or it's new or empty and
+    /// encryption is on. Then they wait for the key.
+    private var encrypts: Bool {
+        albumEncryption ?? encryptionConfigured
     }
 
     private var connectedVolumes: [VolumeRecord] {
@@ -95,12 +96,13 @@ struct ImportSheet: View {
                 progressView
             } else {
                 dropZone
-                if keyUnlocked == false, albumNeedsKey {
-                    Text("This album is encrypted, but the key is locked: unlock it in Settings > Encryption to import.")
+                if keyUnlocked == false, encrypts {
+                    Text("These files are encrypted, but the key is locked: unlock it in Settings > Encryption to import.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
-                } else if keyUnlocked == false, encryptionConfigured, albumEncryption == nil {
-                    Text("The encryption key is locked, so these files will be stored unencrypted.")
+                } else if let encrypted = albumEncryption {
+                    Text(encrypted ? "This album is encrypted, so these files are encrypted too."
+                         : "This album isn't encrypted, so these files stay unencrypted.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
                 }
@@ -125,7 +127,7 @@ struct ImportSheet: View {
 
                     Button("Import \(selectedURLs.count) Files") { startImport() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(selectedURLs.isEmpty || (albumNeedsKey && keyUnlocked == false))
+                        .disabled(selectedURLs.isEmpty || (encrypts && keyUnlocked == false))
                         .accessibilityIdentifier("import.importButton")
                 }
 
@@ -138,8 +140,10 @@ struct ImportSheet: View {
         .padding(24)
         .frame(width: 480, height: 360)
         .task { await refreshAlbumAndKeyState() }
+        // Any window coming to the front may be the user back from unlocking the key
+        // in Settings: re-read it (cheap). The album isn't re-read here.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            Task { await refreshAlbumAndKeyState() }
+            Task { keyUnlocked = await encryptionService.isKeyAvailable }
         }
     }
 
@@ -319,13 +323,14 @@ struct ImportSheet: View {
                 }) {
                     progress.waitingForCatalog = false
                     // The album keeps its encryption; a new or empty one follows the
-                    // setting while the key is unlocked. The pipeline refuses an
-                    // import that must encrypt while the key is locked. Looked up after
+                    // setting. The pipeline refuses an import that must encrypt while
+                    // the key is locked. Looked up after
                     // the wait, by name and date as the pipeline files the photos: a sync
                     // may have changed, deleted or re-created the album meanwhile.
-                    let keyUnlocked = await encryptionService.isKeyAvailable
                     var settings = importSettings
-                    let newAlbumChoice = encryptionConfigured && keyUnlocked
+                    // An empty album, with encryption on, is encrypted: it waits for
+                    // the key rather than start out unencrypted for good.
+                    let newAlbumChoice = encryptionConfigured
                     let target = AlbumRecord.existing(name: settings.albumName, year: settings.year,
                                                       month: settings.month, day: settings.day, in: ctx)
                     settings.encryptFiles = target?.encryptsNewPhotos(newAlbumChoice: newAlbumChoice) ?? newAlbumChoice

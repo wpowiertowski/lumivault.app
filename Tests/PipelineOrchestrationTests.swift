@@ -301,10 +301,11 @@ struct PipelineOrchestrationTests {
         #expect(try Data(contentsOf: beach.appendingPathComponent(newRecord.filename)).prefix(2) == Data([0xFF, 0xD8]))
     }
 
-    /// A duplicate whose record predates key ids takes this Mac's key, as
-    /// decrypting does, and one under a key unlocked only for viewing (another
-    /// Mac's, this Mac's own still locked) takes that key. Both were left out,
-    /// with advice to unlock a key that was unlocked.
+    /// A duplicate under a key unlocked only for viewing (another Mac's, this
+    /// Mac's own still locked) takes that key: it was left out, with advice to
+    /// unlock a key that was unlocked. One whose record predates key ids is left
+    /// out (which key sealed it isn't known, and the wrong one would put copies
+    /// that don't match the archive), with a message that says so.
     @Test func encryptedDuplicatesUseTheKeyTheirRecordNeeds() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -325,10 +326,10 @@ struct PipelineOrchestrationTests {
         try await coordinator.importFiles(urls: urls.filter { $0.lastPathComponent == legacy.filename },
                                           settings: h.settings(albumName: "Beach"),
                                           modelContext: h.context, progress: h.progress)
-        #expect(legacy.albums.map(\.name).sorted() == ["Beach", "Trip"], "a record with no key id was left out")
-        let legacyArchived = try Data(contentsOf: h.albumDirectory.appendingPathComponent(legacy.filename))
+        #expect(legacy.albums.map(\.name) == ["Trip"], "re-sealed a record from before key ids with a guessed key")
         let beach = h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(legacy.filename)")
-        #expect(try Data(contentsOf: beach) == legacyArchived)
+        #expect(!FileManager.default.fileExists(atPath: beach.path))
+        #expect(h.progress.errors.contains { $0.contains("didn't record which key sealed it") })
 
         // Only another Mac's key unlocked: this Mac's own is locked.
         await h.encryptionService.clearKey()
@@ -1758,6 +1759,26 @@ struct ArchiveDefaultsTests {
         #expect(trip.photosEncryption == false)
         for small in photos[0...1] { small.sizeBytes = Constants.Media.encryptionSizeLimit + 1 }
         #expect(trip.photosEncryption == nil, "only big files: the album takes the setting")
+    }
+
+    /// Photos filed in other albums too keep the encryption they were first
+    /// archived with, so they don't vote: two unencrypted duplicates outvoted an
+    /// encrypted album's one photo. Nor do photos a resync is about to remove.
+    @Test func sharedAndLeavingPhotosDontVote() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let urls = try h.makeImages(count: 3)
+        let coordinator = h.makeCoordinator()
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Trip"),
+                                          modelContext: h.context, progress: h.progress)
+        try await coordinator.importFiles(urls: Array(urls[1...]), settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: h.progress)
+        let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
+        let only = try #require(try h.records().first { $0.albums.count == 1 })
+        only.isEncrypted = true
+        #expect(trip.photosEncryption == true, "photos also filed in Beach outvoted Trip's own")
+        #expect(trip.photosEncryption(excluding: [only]) == nil, "a photo being removed still voted")
+        #expect(trip.encryptsNewPhotos(newAlbumChoice: false, excluding: [only]) == false)
     }
 
     /// A new or empty album takes the setting (or the Photos import's toggle).

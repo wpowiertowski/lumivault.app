@@ -60,8 +60,8 @@ extension AlbumRecord {
     /// `newAlbumChoice` (the encryption setting with the key unlocked, or the
     /// Photos import's toggle). Encryption on in Settings used to lock every
     /// update, an unencrypted album's included.
-    func encryptsNewPhotos(newAlbumChoice: Bool) -> Bool {
-        photosEncryption ?? newAlbumChoice
+    func encryptsNewPhotos(newAlbumChoice: Bool, excluding leaving: [ImageRecord] = []) -> Bool {
+        photosEncryption(excluding: leaving) ?? newAlbumChoice
     }
 
     /// Whether the album is stored encrypted: at least half its photos are (nil
@@ -71,10 +71,16 @@ extension AlbumRecord {
     /// 1.2.1's re-syncs and drag-ins, which encrypted whenever encryption was on).
     /// Files over the 2 GB encryption limit, stored unencrypted whatever the album,
     /// don't count: an encrypted album of big videos would otherwise read as
-    /// unencrypted.
-    var photosEncryption: Bool? {
-        let voters = images.filter {
-            $0.isLive && ($0.isEncrypted || $0.sizeBytes <= Constants.Media.encryptionSizeLimit)
+    /// unencrypted. Nor do photos filed in other albums too: they keep the
+    /// encryption they were first archived with, so a few unencrypted duplicates
+    /// could outvote an encrypted album.
+    var photosEncryption: Bool? { photosEncryption(excluding: []) }
+
+    /// `photosEncryption` without `leaving` (photos a resync is about to remove).
+    func photosEncryption(excluding leaving: [ImageRecord]) -> Bool? {
+        let voters = images.filter { photo in
+            photo.isLive && photo.albums.count == 1 && !leaving.contains { $0 === photo }
+                && (photo.isEncrypted || photo.sizeBytes <= Constants.Media.encryptionSizeLimit)
         }
         guard !voters.isEmpty else { return nil }
         return voters.filter(\.isEncrypted).count * 2 >= voters.count
