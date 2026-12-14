@@ -624,7 +624,7 @@ struct PipelineOrchestrationTests {
         let image = try #require(try h.records().first)
 
         var settings = h.settings(albumName: "Trip")
-        settings.applyArchiveDefaults(b2Enabled: false, b2Credentials: nil, encryptionEnabled: true, hasEncryptionKey: true)
+        settings.encryptFiles = true   // what the sheet sets for an album holding encrypted photos
         await #expect(throws: PipelinedImportCoordinator.EncryptionKeyLockedError.self) {
             try await coordinator.resyncAlbum(
                 albumRecord: trip,
@@ -1584,42 +1584,68 @@ struct PipelineB2UploadTests {
 }
 
 /// Imports with no settings form (files you drag in, album re-syncs) take their
-/// B2 and encryption choices from `ImportSettings.applyArchiveDefaults`.
+/// B2 choice from `ImportSettings.applyArchiveDefaults`; every import's
+/// encryption follows the album (`AlbumRecord.encryptsNewPhotos`).
 @MainActor
 struct ArchiveDefaultsTests {
     private let creds = B2Credentials(applicationKeyId: "k", applicationKey: "s", bucketId: "b", bucketName: "n")
 
-    private func applied(b2Enabled: Bool, creds: B2Credentials?, encryptionEnabled: Bool, hasKey: Bool) -> ImportSettings {
+    private func applied(b2Enabled: Bool, creds: B2Credentials?) -> ImportSettings {
         var settings = ImportSettings(albumName: "A", year: "2026", month: "12", day: "13")
-        settings.applyArchiveDefaults(
-            b2Enabled: b2Enabled, b2Credentials: creds, encryptionEnabled: encryptionEnabled, hasEncryptionKey: hasKey
-        )
+        settings.applyArchiveDefaults(b2Enabled: b2Enabled, b2Credentials: creds)
         return settings
     }
 
     /// Credentials stay saved when B2 uploads are turned off; they used to upload anyway.
     @Test func savedCredentialsDoNotUploadWithB2TurnedOff() {
-        let settings = applied(b2Enabled: false, creds: creds, encryptionEnabled: false, hasKey: false)
+        let settings = applied(b2Enabled: false, creds: creds)
         #expect(!settings.uploadToB2)
         #expect(settings.b2Credentials == nil)
     }
 
     @Test func uploadsWithB2OnAndCredentials() {
-        let settings = applied(b2Enabled: true, creds: creds, encryptionEnabled: false, hasKey: false)
+        let settings = applied(b2Enabled: true, creds: creds)
         #expect(settings.uploadToB2)
         #expect(settings.b2Credentials?.bucketId == "b")
-        #expect(!applied(b2Enabled: true, creds: nil, encryptionEnabled: false, hasKey: false).uploadToB2)
+        #expect(!applied(b2Enabled: true, creds: nil).uploadToB2)
     }
 
-    /// These imports never encrypted; with encryption set up and on, they must.
-    @Test func encryptsWhenEncryptionIsSetUpAndOn() {
-        #expect(applied(b2Enabled: false, creds: nil, encryptionEnabled: true, hasKey: true).encryptFiles)
-        #expect(!applied(b2Enabled: false, creds: nil, encryptionEnabled: true, hasKey: false).encryptFiles)
-        #expect(!applied(b2Enabled: false, creds: nil, encryptionEnabled: false, hasKey: true).encryptFiles)
+    /// An album keeps its encryption. Encryption on in Settings locked every update,
+    /// an album holding only unencrypted photos included; only an album holding
+    /// encrypted photos now needs the key.
+    @Test func anAlbumKeepsTheEncryptionOfItsPhotos() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        try await h.makeCoordinator().importFiles(urls: try h.makeImages(count: 2), settings: h.settings(albumName: "Trip"),
+                                                  modelContext: h.context, progress: h.progress)
+        let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
+
+        // Unencrypted photos: new ones stay unencrypted, whatever the setting says.
+        #expect(trip.photosEncryption == false)
+        #expect(!trip.encryptsNewPhotos(newAlbumChoice: true))
+
+        // Any encrypted photo makes it an encrypted album.
+        try #require(try h.records().first).isEncrypted = true
+        #expect(trip.photosEncryption == true)
+        #expect(trip.encryptsNewPhotos(newAlbumChoice: false))
+
+        // The lookup the sheets use finds it as the pipeline does.
+        #expect(AlbumRecord.existing(name: "Trip", year: trip.year, month: trip.month, day: trip.day,
+                                     in: h.context) === trip)
     }
 
-    /// No import can be switched to unencrypted while the key is locked, so the
-    /// refusal never suggests it.
+    /// A new or empty album takes the setting (or the Photos import's toggle).
+    @Test func aNewOrEmptyAlbumTakesTheChoice() throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let empty = AlbumRecord(name: "Empty", year: "2026", month: "12", day: "13")
+        h.context.insert(empty)
+        #expect(empty.photosEncryption == nil)
+        #expect(empty.encryptsNewPhotos(newAlbumChoice: true))
+        #expect(!empty.encryptsNewPhotos(newAlbumChoice: false))
+        #expect(AlbumRecord.existing(name: "Nope", year: "2026", month: "12", day: "13", in: h.context) == nil)
+    }
+
     @Test func lockedKeyMessageSaysToUnlock() {
         let message = PipelinedImportCoordinator.EncryptionKeyLockedError().errorDescription ?? ""
         #expect(message.contains("Unlock it in Settings > Encryption"))

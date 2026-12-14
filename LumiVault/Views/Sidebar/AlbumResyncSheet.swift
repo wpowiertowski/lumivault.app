@@ -258,13 +258,12 @@ struct AlbumResyncSheet: View {
             day: resolvedAlbum.day
         )
         settings.targetVolumeIDs = mountedVolumes.map(\.volumeID)
-        // Additions follow the Photos import's rules. Removals still delete from B2
-        // with the saved credentials (`capturedCreds`), B2 uploads on or off: left
-        // there, the files would be orphaned in the bucket.
-        settings.applyArchiveDefaults(
-            b2Enabled: b2Enabled, b2Credentials: b2Credentials,
-            encryptionEnabled: encryptionEnabled, hasEncryptionKey: EncryptionService.storedKeyId() != nil
-        )
+        // Additions upload only while B2 uploads are on. Removals still delete from
+        // B2 with the saved credentials (`capturedCreds`), B2 uploads on or off: left
+        // there, the files would be orphaned in the bucket. Encryption follows the
+        // album, decided below once the key's state is read.
+        settings.applyArchiveDefaults(b2Enabled: b2Enabled, b2Credentials: b2Credentials)
+        let encryptionConfigured = encryptionEnabled && EncryptionService.storedKeyId() != nil
         settings.detectNearDuplicates = UserDefaults.standard.object(forKey: "importDetectNearDuplicates") as? Bool ?? true
         settings.nearDuplicateThreshold = UserDefaults.standard.object(forKey: "importNearDuplicateThreshold") as? Int ?? Constants.Dedup.nearDuplicateThreshold
         settings.generatePAR2 = UserDefaults.standard.object(forKey: "importGeneratePAR2") as? Bool ?? true
@@ -302,9 +301,15 @@ struct AlbumResyncSheet: View {
                     // deletion) or some of the photos it would remove, and reading
                     // a deleted model traps.
                     guard resolvedAlbum.isLive else { throw AlbumRemovedError() }
-                    // Checked here too, before `resyncStarted`: refused, it changed
-                    // nothing and there is nothing to push.
-                    if settings.encryptFiles, !appliedDelta.added.isEmpty, await !encryptionService.isKeyAvailable {
+                    // The album keeps its encryption: only an album holding encrypted
+                    // photos needs the key. Refused here, before `resyncStarted`, it
+                    // changed nothing and there is nothing to push.
+                    let keyUnlocked = await encryptionService.isKeyAvailable
+                    var resyncSettings = settings
+                    resyncSettings.encryptFiles = resolvedAlbum.encryptsNewPhotos(
+                        newAlbumChoice: encryptionConfigured && keyUnlocked
+                    )
+                    if resyncSettings.encryptFiles, !keyUnlocked, !appliedDelta.added.isEmpty {
                         throw PipelinedImportCoordinator.EncryptionKeyLockedError()
                     }
                     let liveDelta = AlbumDelta(
@@ -317,7 +322,7 @@ struct AlbumResyncSheet: View {
                     try await coordinator.resyncAlbum(
                         albumRecord: resolvedAlbum,
                         delta: liveDelta,
-                        settings: settings,
+                        settings: resyncSettings,
                         modelContext: ctx,
                         progress: progress,
                         mountedVolumes: capturedMounted,

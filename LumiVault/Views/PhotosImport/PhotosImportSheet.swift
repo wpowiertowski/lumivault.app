@@ -42,10 +42,29 @@ struct PhotosImportSheet: View {
     /// (the key is unlocked in the Settings window). Nil until read.
     @State private var keyUnlocked: Bool?
 
-    /// Encryption is on for this import but the key is locked: held until it's
-    /// unlocked, never imported unencrypted.
+    /// The encryption of the existing album a single-album import adds to: an
+    /// album keeps its own (nil for a new or empty album, which takes the toggle).
+    private var singleAlbumEncryption: Bool? {
+        AlbumRecord.existing(name: settings.albumName, year: settings.year, month: settings.month,
+                             day: settings.day, in: modelContext)?.photosEncryption
+    }
+
+    private func albumEncryption(of pending: PendingAlbumImport) -> Bool? {
+        AlbumRecord.existing(name: pending.albumName, year: pending.year, month: pending.month,
+                             day: pending.day, in: modelContext)?.photosEncryption
+    }
+
+    /// A single-album import into an encrypted album, with the key locked: it
+    /// waits for the key. The only import the lock holds.
     private var waitingForKey: Bool {
-        settings.encryptFiles && keyUnlocked == false
+        (singleAlbumEncryption ?? settings.encryptFiles) && keyUnlocked == false
+    }
+
+    /// Of a multi-album import, the albums already encrypted while the key is
+    /// locked: they're skipped (refused) and the rest import.
+    private var encryptedAlbumsWaitingForKey: Int {
+        guard keyUnlocked == false else { return 0 }
+        return pendingImports.filter { albumEncryption(of: $0) == true }.count
     }
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
@@ -157,7 +176,7 @@ struct PhotosImportSheet: View {
                     Button("Start Import") { startImport() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(isComputingDates || pendingImports.isEmpty
-                                  || pendingImports.contains(where: { $0.albumName.isEmpty }) || waitingForKey)
+                                  || pendingImports.contains(where: { $0.albumName.isEmpty }))
                         .accessibilityIdentifier("import.start")
 
                 case .importing:
@@ -314,7 +333,10 @@ struct PhotosImportSheet: View {
                     .padding(.horizontal)
             }
 
-            ImportSettingsView(settings: $settings, keyUnlocked: $keyUnlocked, showAlbumDetails: !isMultiAlbum)
+            ImportSettingsView(
+                settings: $settings, keyUnlocked: keyUnlocked,
+                albumEncryption: isMultiAlbum ? nil : singleAlbumEncryption, showAlbumDetails: !isMultiAlbum
+            )
         }
     }
 
@@ -329,6 +351,14 @@ struct PhotosImportSheet: View {
                 .font(Constants.Design.monoCaption)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal)
+
+            if encryptedAlbumsWaitingForKey > 0 {
+                let count = encryptedAlbumsWaitingForKey
+                Text("\(count) of these albums \(count == 1 ? "is" : "are") encrypted and will be skipped while the encryption key is locked: unlock it in Settings > Encryption to import \(count == 1 ? "it" : "them").")
+                    .font(Constants.Design.monoCaption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+            }
 
             if isComputingDates {
                 VStack(spacing: 8) {
@@ -697,11 +727,11 @@ struct PhotosImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
-                    if settings.encryptFiles, await !encryptionService.isKeyAvailable {
-                        // Refused once, before any album starts (each album refused it alike).
-                        progress.phase = .failed
-                        progress.errors.append(PipelinedImportCoordinator.EncryptionKeyLockedError().localizedDescription)
-                    } else if selectedAlbumIds.count > 1 {
+                    // Each album keeps its own encryption; a new or empty one takes the
+                    // toggle. `importAlbum` refuses an album that must encrypt while the
+                    // key is locked, before any export, and a multi-album run goes on
+                    // with the others.
+                    if selectedAlbumIds.count > 1 {
                         // Multi-album import — use the user-confirmed values from pendingImports.
                         totalImportAlbums = pendingImports.count
                         progress.beginRun(globalTotalFiles: pendingImports.reduce(0) { $0 + $1.assetCount })
@@ -715,6 +745,7 @@ struct PhotosImportSheet: View {
                             albumSettings.year = pending.year
                             albumSettings.month = pending.month
                             albumSettings.day = pending.day
+                            albumSettings.encryptFiles = albumEncryption(of: pending) ?? settings.encryptFiles
 
                             progress.beginAlbum()
 
@@ -752,10 +783,12 @@ struct PhotosImportSheet: View {
                         progress.beginRun(globalTotalFiles: 0)
                         progress.beginAlbum()
 
+                        var albumSettings = settings
+                        albumSettings.encryptFiles = singleAlbumEncryption ?? settings.encryptFiles
                         do {
                             try await coordinator.importAlbum(
                                 photosAlbumId: albumId,
-                                settings: settings,
+                                settings: albumSettings,
                                 modelContext: ctx,
                                 progress: progress
                             )

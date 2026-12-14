@@ -1073,11 +1073,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         return filename
     }
 
-    /// With encryption on, every import is encrypted or refused: none can be
-    /// switched to unencrypted while the key is locked.
+    /// An import that must encrypt (into an encrypted album, or with encryption
+    /// chosen for a new one) while the key is locked: refused, never stored
+    /// unencrypted in its place.
     struct EncryptionKeyLockedError: LocalizedError {
         var errorDescription: String? {
-            "Encryption is on, but the encryption key is locked. Unlock it in Settings > Encryption, then try again."
+            "These photos are to be encrypted, but the encryption key is locked. "
+                + "Unlock it in Settings > Encryption, then try again."
         }
     }
 

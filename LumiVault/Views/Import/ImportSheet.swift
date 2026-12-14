@@ -30,8 +30,14 @@ struct ImportSheet: View {
         b2Enabled ? B2Credentials.load() : nil
     }
 
-    private var encrypts: Bool {
+    private var encryptionConfigured: Bool {
         encryptionEnabled && EncryptionService.storedKeyId() != nil
+    }
+
+    /// The album holds encrypted photos, so new ones must be encrypted too: the
+    /// only import here that waits for the key.
+    private var albumNeedsKey: Bool {
+        album.encryptsNewPhotos(newAlbumChoice: false)
     }
 
     private var connectedVolumes: [VolumeRecord] {
@@ -79,8 +85,12 @@ struct ImportSheet: View {
                 progressView
             } else {
                 dropZone
-                if encrypts, keyUnlocked == false {
-                    Text("Encryption is on, but the key is locked: unlock it in Settings > Encryption to import.")
+                if keyUnlocked == false, albumNeedsKey {
+                    Text("This album is encrypted, but the key is locked: unlock it in Settings > Encryption to import.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.secondary)
+                } else if keyUnlocked == false, encryptionConfigured, album.images.isEmpty {
+                    Text("The encryption key is locked, so these files will be stored unencrypted.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
                 }
@@ -105,7 +115,7 @@ struct ImportSheet: View {
 
                     Button("Import \(selectedURLs.count) Files") { startImport() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(selectedURLs.isEmpty || (encrypts && keyUnlocked == false))
+                        .disabled(selectedURLs.isEmpty || (albumNeedsKey && keyUnlocked == false))
                         .accessibilityIdentifier("import.importButton")
                 }
 
@@ -271,10 +281,9 @@ struct ImportSheet: View {
         )
         importSettings.generatePAR2 = true
         importSettings.detectNearDuplicates = true
-        importSettings.applyArchiveDefaults(
-            b2Enabled: b2Enabled, b2Credentials: creds,
-            encryptionEnabled: encryptionEnabled, hasEncryptionKey: EncryptionService.storedKeyId() != nil
-        )
+        importSettings.applyArchiveDefaults(b2Enabled: b2Enabled, b2Credentials: creds)
+        let encryptionConfigured = encryptionConfigured
+        nonisolated(unsafe) let targetAlbum = album
         importSettings.targetVolumeIDs = volumeIDs
         importSettings.imageFormat = .original
         importSettings.maxDimension = .original
@@ -300,9 +309,15 @@ struct ImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
+                    // The album keeps its encryption; a new or empty one follows the
+                    // setting while the key is unlocked. The pipeline refuses an
+                    // import that must encrypt while the key is locked.
+                    let keyUnlocked = await encryptionService.isKeyAvailable
+                    var settings = importSettings
+                    settings.encryptFiles = targetAlbum.encryptsNewPhotos(newAlbumChoice: encryptionConfigured && keyUnlocked)
                     try await coordinator.importFiles(
                         urls: urls,
-                        settings: importSettings,
+                        settings: settings,
                         modelContext: ctx,
                         progress: progress
                     )

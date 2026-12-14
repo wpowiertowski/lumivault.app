@@ -52,4 +52,31 @@ extension AlbumRecord {
             return other.filename.lowercased() == name
         }
     }
+
+    /// Whether photos added to this album are encrypted. An album keeps the
+    /// encryption it was archived with: one holding encrypted photos encrypts
+    /// new ones too (and they wait for the key while it's locked), and one holding
+    /// only unencrypted photos stays unencrypted. A new or empty album takes
+    /// `newAlbumChoice` (the encryption setting with the key unlocked, or the
+    /// Photos import's toggle). Encryption on in Settings used to lock every
+    /// update, an unencrypted album's included.
+    func encryptsNewPhotos(newAlbumChoice: Bool) -> Bool {
+        photosEncryption ?? newAlbumChoice
+    }
+
+    /// Whether the album's photos are encrypted: nil while it holds none.
+    var photosEncryption: Bool? {
+        let live = images.filter(\.isLive)
+        return live.isEmpty ? nil : live.contains(where: \.isEncrypted)
+    }
+
+    /// The album an import with these coordinates adds to, matched the way the
+    /// import pipeline matches it: nil for a new album.
+    static func existing(name: String, year: String, month: String, day: String,
+                         in context: ModelContext) -> AlbumRecord? {
+        let descriptor = FetchDescriptor<AlbumRecord>(
+            predicate: #Predicate { $0.name == name && $0.year == year && $0.month == month && $0.day == day }
+        )
+        return try? context.fetch(descriptor).first
+    }
 }
