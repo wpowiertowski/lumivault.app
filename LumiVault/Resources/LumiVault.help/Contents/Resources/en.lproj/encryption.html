@@ -48,7 +48,12 @@
     </ol>
 
     <h2>Encrypting Photos</h2>
-    <p>During import, enable the <strong>Encryption</strong> toggle. Each file is encrypted individually:</p>
+    <p>Choose whether imports are encrypted with <strong>Encrypt imports by default</strong> in <strong>Settings &gt; Encryption</strong>. The setting syncs to your other Macs.</p>
+    <ul>
+        <li><strong>On</strong> &mdash; every import is encrypted, updates to existing albums included (Photos imports, drag &amp; drop, and album syncs). While the key is locked, imports wait or are refused until you unlock it. A Photos import can turn encryption off for that one import while the key is unlocked.</li>
+        <li><strong>Off</strong> &mdash; imports are stored unencrypted. Adding photos to an album whose photos are encrypted asks first: encrypt the new photos too (the key must be unlocked), or add them unencrypted.</li>
+    </ul>
+    <p>A photo already archived encrypted stays encrypted in every album you add it to. Each file is encrypted individually:</p>
     <ul>
         <li><strong>Algorithm</strong> &mdash; AES-256-GCM (authenticated encryption).</li>
         <li><strong>Key derivation</strong> &mdash; PBKDF2 with your passphrase and a per-key salt.</li>

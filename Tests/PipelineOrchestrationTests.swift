@@ -1663,7 +1663,7 @@ struct PipelineB2UploadTests {
 
 /// Imports with no settings form (files you drag in, album re-syncs) take their
 /// B2 choice from `ImportSettings.applyArchiveDefaults`; every import's
-/// encryption follows the album (`AlbumRecord.encryptsNewPhotos`).
+/// encryption from the default and the album (`ImportSettings.encryptionDecision`).
 @MainActor
 struct ArchiveDefaultsTests {
     private let creds = B2Credentials(applicationKeyId: "k", applicationKey: "s", bucketId: "b", bucketName: "n")
@@ -1688,24 +1688,20 @@ struct ArchiveDefaultsTests {
         #expect(!applied(b2Enabled: true, creds: nil).uploadToB2)
     }
 
-    /// An album keeps its encryption. Encryption on in Settings locked every update,
-    /// an album holding only unencrypted photos included; only an album holding
-    /// encrypted photos now needs the key.
-    @Test func anAlbumKeepsTheEncryptionOfItsPhotos() async throws {
+    /// Whether an album's photos are encrypted: what an import that isn't
+    /// encrypted asks about before adding to it.
+    @Test func anAlbumsPhotosEncryption() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
         try await h.makeCoordinator().importFiles(urls: try h.makeImages(count: 2), settings: h.settings(albumName: "Trip"),
                                                   modelContext: h.context, progress: h.progress)
         let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
 
-        // Unencrypted photos: new ones stay unencrypted, whatever the setting says.
         #expect(trip.photosEncryption == false)
-        #expect(!trip.encryptsNewPhotos(newAlbumChoice: true))
 
         // One encrypted photo of two is a tie, which counts as encrypted.
         try #require(try h.records().first).isEncrypted = true
         #expect(trip.photosEncryption == true)
-        #expect(trip.encryptsNewPhotos(newAlbumChoice: false))
 
         // The lookup the sheets use finds it as the pipeline does.
         #expect(AlbumRecord.existing(name: "Trip", year: trip.year, month: trip.month, day: trip.day,
@@ -1758,7 +1754,7 @@ struct ArchiveDefaultsTests {
         photos[1].isEncrypted = false
         #expect(trip.photosEncryption == false)
         for small in photos[0...1] { small.sizeBytes = Constants.Media.encryptionSizeLimit + 1 }
-        #expect(trip.photosEncryption == nil, "only big files: the album takes the setting")
+        #expect(trip.photosEncryption == nil, "only big files: the album has no encryption of its own")
     }
 
     /// Photos filed in other albums too keep the encryption they were first
@@ -1780,24 +1776,52 @@ struct ArchiveDefaultsTests {
         only.isEncrypted = true
         #expect(trip.photosEncryption == true, "photos also filed in Beach outvoted Trip's own")
         #expect(trip.photosEncryption(excluding: [only]) == false, "a photo being removed still voted")
-        #expect(!trip.encryptsNewPhotos(newAlbumChoice: true, excluding: [only]))
 
         // Beach holds only photos Trip holds too: all of them vote.
         let beach = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Beach" })
         #expect(beach.photosEncryption == false, "an album of shared photos read as new")
-        #expect(!beach.encryptsNewPhotos(newAlbumChoice: true))
     }
 
-    /// A new or empty album takes the setting (or the Photos import's toggle).
-    @Test func aNewOrEmptyAlbumTakesTheChoice() throws {
+    /// An empty album has no encryption of its own, and the lookup finds nothing
+    /// for an album that doesn't exist.
+    @Test func anEmptyAlbumHasNoEncryption() throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
         let empty = AlbumRecord(name: "Empty", year: "2026", month: "12", day: "13")
         h.context.insert(empty)
         #expect(empty.photosEncryption == nil)
-        #expect(empty.encryptsNewPhotos(newAlbumChoice: true))
-        #expect(!empty.encryptsNewPhotos(newAlbumChoice: false))
         #expect(AlbumRecord.existing(name: "Nope", year: "2026", month: "12", day: "13", in: h.context) == nil)
+    }
+
+    /// With encryption on by default (or the Photos import's switch on), every
+    /// import is encrypted, album updates included. Off, imports are stored
+    /// unencrypted, except that adding to an album whose photos are encrypted asks
+    /// first. The previous rule let an album keep its own encryption, which locked
+    /// nothing for an unencrypted album, but couldn't encrypt it either.
+    @Test func encryptionFollowsTheDefaultAndAsksForEncryptedAlbums() {
+        typealias D = ImportSettings.EncryptionDecision
+        for album in [nil, false, true] as [Bool?] {
+            #expect(ImportSettings.encryptionDecision(importEncrypts: true, albumEncrypted: album) == D.encrypt)
+        }
+        #expect(ImportSettings.encryptionDecision(importEncrypts: false, albumEncrypted: nil) == D.plaintext)
+        #expect(ImportSettings.encryptionDecision(importEncrypts: false, albumEncrypted: false) == D.plaintext)
+        #expect(ImportSettings.encryptionDecision(importEncrypts: false, albumEncrypted: true) == D.ask)
+    }
+
+    /// Decided again after the catalog wait. An encrypted import, or a "yes" when
+    /// asked, encrypts; a "no" adds unencrypted. An album a sync turned encrypted
+    /// while an unencrypted import waited, with nobody asked, is refused rather
+    /// than given plaintext without a word.
+    @Test func additionsAreDecidedAgainAfterTheWait() {
+        let decide = ImportSettings.encryptsAdditions
+        #expect(decide(true, true, nil) == true)
+        #expect(decide(true, false, false) == true, "with the default on, everything is encrypted")
+        #expect(decide(false, true, true) == true)
+        #expect(decide(false, false, true) == true, "a yes holds even if the album changed")
+        #expect(decide(false, true, false) == false)
+        #expect(decide(false, nil, nil) == false)
+        #expect(decide(false, false, nil) == false)
+        #expect(decide(false, true, nil) == nil, "an album turned encrypted got plaintext without asking")
     }
 
     @Test func lockedKeyMessageSaysToUnlock() {

@@ -1074,8 +1074,18 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         return filename
     }
 
-    /// An import that must encrypt (into an encrypted album, or with encryption
-    /// chosen for a new one) while the key is locked: refused, never stored
+    /// An unencrypted import into an album that holds encrypted photos, with
+    /// nobody asked how to store the new ones: a sync brought them, or turned the
+    /// default off, after the question would have been asked.
+    struct AlbumNowEncryptedError: LocalizedError {
+        var errorDescription: String? {
+            "This album holds encrypted photos, and this import isn't encrypted. "
+                + "Try again to choose how to store the new ones."
+        }
+    }
+
+    /// An import that must encrypt (with encryption on by default, or into an
+    /// encrypted album when asked) while the key is locked: refused, never stored
     /// unencrypted in its place.
     struct EncryptionKeyLockedError: LocalizedError {
         var errorDescription: String? {
