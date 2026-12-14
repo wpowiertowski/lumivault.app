@@ -47,6 +47,24 @@ struct EncryptionSettingsView: View {
                 }
             }
 
+            if storedKeyId != nil {
+                Section("Default") {
+                    Toggle("Encrypt imports by default", isOn: $encryptionEnabled)
+                        .accessibilityIdentifier("encryption.defaultToggle")
+                    Text(encryptionEnabled
+                         ? "Every import, album updates included, is encrypted and needs the key unlocked: while it's "
+                            + "locked, imports are refused. A Photos import can turn encryption off for that import "
+                            + "while the key is unlocked."
+                         : "Imports are stored unencrypted and don't need the key. Adding photos to an album whose "
+                            + "photos are encrypted asks first whether to encrypt them.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.secondary)
+                    Text("This setting syncs to your other Macs.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
             if isKeyLoaded, !lockedKeyIds.isEmpty {
                 Section("Other Keys") {
                     Text("Some photos are encrypted with keys that aren't unlocked on this Mac — another Mac's, or "
@@ -170,7 +188,8 @@ struct EncryptionSettingsView: View {
                 // passphrase change on another Mac): it becomes this Mac's own.
                 let unlocked = await unlock(with: entered, adoptingIfNoOwn: true)
                 if !unlocked.isEmpty {
-                    encryptionEnabled = true
+                    // Joining the other Macs' key keeps their encryption default (just
+                    // synced): set here, it turned a default they'd switched off back on.
                     passphrase = ""
                     confirmPassphrase = ""
                     successMessage = "Your other Macs' encryption key is unlocked here too."
@@ -205,8 +224,8 @@ struct EncryptionSettingsView: View {
                                                     ownKeyId: EncryptionService.storedKeyId(),
                                                     adoptingIfNoOwn: adoptingIfNoOwn)
         if let adopted = result.adoptedOwn {
+            // Not the encryption default: that's the user's, synced from the other Macs.
             EncryptionService.adoptOwnIdentity(adopted)
-            encryptionEnabled = true
         }
         return result.unlocked
     }
@@ -245,10 +264,10 @@ struct EncryptionSettingsView: View {
         guard let identity = EncryptionService.knownIdentities().first(where: { $0.keyId == keyId }) else { return }
         Task {
             guard await encryptionService.makeCurrent(keyId: keyId) else { return }
+            // Which key new photos use; whether they're encrypted is the default's call.
             EncryptionService.adoptOwnIdentity(identity)
-            encryptionEnabled = true
             switchableKeyId = nil
-            successMessage = "New photos are encrypted with key \(keyId)."
+            successMessage = "New encrypted photos use key \(keyId)."
             refreshState()
         }
     }

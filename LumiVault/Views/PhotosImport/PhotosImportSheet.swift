@@ -38,6 +38,62 @@ struct PhotosImportSheet: View {
     @State private var pendingImports: [PendingAlbumImport] = []
     @State private var isComputingDates = false
     @State private var storageWarningAcknowledged = false
+    /// Read when the sheet opens and whenever its window comes back to the front
+    /// (the key is unlocked in the Settings window). Nil until read.
+    @State private var keyUnlocked: Bool?
+    @AppStorage("encryptionEnabled") private var encryptionEnabled = false
+
+    /// Whether the existing album a single-album import adds to holds encrypted
+    /// photos (nil for a new or empty album): an import that isn't encrypted asks
+    /// first. Looked up when the name or date changes, not on every render (it
+    /// reads the album's photos); the import looks it up again after the wait.
+    @State private var singleAlbumEncryption: Bool?
+    /// The same for each album of a multi-album import, by its id (absent: new).
+    @State private var pendingEncryptions: [String: Bool] = [:]
+
+    private func lookUpSingleAlbumEncryption() -> Bool? {
+        AlbumRecord.existing(name: settings.albumName, year: settings.year, month: settings.month,
+                             day: settings.day, in: modelContext)?.photosEncryption
+    }
+
+    private func albumEncryption(of pending: PendingAlbumImport) -> Bool? {
+        AlbumRecord.existing(name: pending.albumName, year: pending.year, month: pending.month,
+                             day: pending.day, in: modelContext)?.photosEncryption
+    }
+
+    /// Whether this import is encrypted: the switch, or encryption on by default
+    /// with the key not unlocked (the switch can be turned off only while it's
+    /// unlocked). Derived rather than read from the switch alone: encryption
+    /// arriving by settings sync while the key is locked left it off, and the
+    /// import was stored unencrypted.
+    private func newAlbumsEncrypt(keyUnlocked: Bool?) -> Bool {
+        settings.encryptFiles
+            || (encryptionEnabled && EncryptionService.storedKeyId() != nil && keyUnlocked != true)
+    }
+
+    /// An encrypted import with the key locked: it waits for the key.
+    private var waitingForKey: Bool {
+        newAlbumsEncrypt(keyUnlocked: keyUnlocked) && keyUnlocked == false
+    }
+
+    /// Asking how to store photos added to encrypted albums by an import that
+    /// isn't encrypted.
+    @State private var askingEncryption = false
+
+    /// How many of this import's existing albums hold encrypted photos.
+    private var encryptedTargetCount: Int {
+        isMultiAlbum ? pendingEncryptions.values.filter { $0 }.count : (singleAlbumEncryption == true ? 1 : 0)
+    }
+
+    /// Start, asking first when this import isn't encrypted but adds to albums
+    /// whose photos are.
+    private func requestStart() {
+        if !newAlbumsEncrypt(keyUnlocked: keyUnlocked), encryptedTargetCount > 0 {
+            askingEncryption = true
+        } else {
+            startImport(answer: nil)
+        }
+    }
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
 
@@ -136,19 +192,19 @@ struct PhotosImportSheet: View {
                             .keyboardShortcut(.defaultAction)
                             .accessibilityIdentifier("import.next")
                     } else {
-                        Button("Start Import") { startImport() }
+                        Button("Start Import") { requestStart() }
                             .keyboardShortcut(.defaultAction)
-                            .disabled(settings.albumName.isEmpty)
+                            .disabled(settings.albumName.isEmpty || waitingForKey)
                             .accessibilityIdentifier("import.start")
                     }
 
                 case .confirmDates:
                     Button("Back") { step = .configure }
                         .accessibilityIdentifier("import.back")
-                    Button("Start Import") { startImport() }
+                    Button("Start Import") { requestStart() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(isComputingDates || pendingImports.isEmpty
-                                  || pendingImports.contains(where: { $0.albumName.isEmpty }))
+                                  || pendingImports.contains(where: { $0.albumName.isEmpty }) || waitingForKey)
                         .accessibilityIdentifier("import.start")
 
                 case .importing:
@@ -163,6 +219,43 @@ struct PhotosImportSheet: View {
             .padding()
         }
         .frame(width: 600, height: 500)
+        .confirmationDialog(isMultiAlbum ? "Some albums are encrypted" : "This album is encrypted",
+                            isPresented: $askingEncryption) {
+            Button("Encrypt New Photos") { startImport(answer: true) }
+            Button("Add Unencrypted") { startImport(answer: false) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text((isMultiAlbum
+                  ? "\(encryptedTargetCount) of these albums \(encryptedTargetCount == 1 ? "holds" : "hold") encrypted photos, but this import isn't encrypted."
+                  : "This album's photos are encrypted, but this import isn't.")
+                 + " Encrypt the new photos in \(isMultiAlbum ? "those albums" : "it") too (the key must be "
+                 + "unlocked), or add them unencrypted?")
+        }
+        .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        // The default changed (in Settings, or synced from another Mac) while the
+        // sheet is open: the switch follows it.
+        .onChange(of: encryptionEnabled) { _, enabled in
+            settings.encryptFiles = enabled && EncryptionService.storedKeyId() != nil
+        }
+        // With encryption on by default, the settings form turns the import back to
+        // encrypted when the key locks, but it isn't on screen during Confirm Dates:
+        // so here too.
+        .onChange(of: keyUnlocked) { _, unlocked in
+            if unlocked == false, encryptionEnabled, EncryptionService.storedKeyId() != nil {
+                settings.encryptFiles = true
+            }
+        }
+        .task(id: [settings.albumName, settings.year, settings.month, settings.day]) {
+            singleAlbumEncryption = lookUpSingleAlbumEncryption()
+        }
+        .task(id: pendingImports.map { [$0.id, $0.albumName, $0.year, $0.month, $0.day] }) {
+            pendingEncryptions = pendingImports.reduce(into: [:]) { result, pending in
+                if let encryption = albumEncryption(of: pending) { result[pending.id] = encryption }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            Task { keyUnlocked = await encryptionService.isKeyAvailable }
+        }
         .task(id: syncCoordinator.isCatalogPaused) {
             // Both after the launch load: the counts come from the catalog, and the
             // tracked ids from the store, which launch hydration may still be
@@ -301,7 +394,10 @@ struct PhotosImportSheet: View {
                     .padding(.horizontal)
             }
 
-            ImportSettingsView(settings: $settings, showAlbumDetails: !isMultiAlbum)
+            ImportSettingsView(
+                settings: $settings, keyUnlocked: keyUnlocked,
+                albumEncryption: isMultiAlbum ? nil : singleAlbumEncryption, showAlbumDetails: !isMultiAlbum
+            )
         }
     }
 
@@ -316,6 +412,13 @@ struct PhotosImportSheet: View {
                 .font(Constants.Design.monoCaption)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal)
+
+            if waitingForKey {
+                Text("Encryption is on, but the key is locked: unlock it in Settings > Encryption to import.")
+                    .font(Constants.Design.monoCaption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+            }
 
             if isComputingDates {
                 VStack(spacing: 8) {
@@ -654,7 +757,16 @@ struct PhotosImportSheet: View {
         pendingImports = built
     }
 
-    private func startImport() {
+    /// `answer`: whether to encrypt, when asked about albums whose photos are
+    /// encrypted for an import that isn't (nil if not asked). Each album is decided
+    /// after the catalog wait (`ImportSettings.encryptsAdditions`): one that a sync
+    /// turned encrypted meanwhile, with nobody asked, is refused. The pipeline
+    /// refuses an album that is to encrypt while the key is locked, before any export.
+    private func startImport(answer: Bool?) {
+        // The answer covers the albums asked about only: a "yes" encrypted every
+        // album in the run, and a "no" let one that turned encrypted meanwhile take
+        // plaintext with nobody asked.
+        let askedAbout = Set(pendingEncryptions.filter(\.value).keys)
         guard !selectedAlbumIds.isEmpty else { return }
         showGamesOffer = false
         showingGames = false
@@ -684,11 +796,12 @@ struct PhotosImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
-                    if settings.encryptFiles, await !encryptionService.isKeyAvailable {
-                        // Refused once, before any album starts (each album refused it alike).
-                        progress.phase = .failed
-                        progress.errors.append(PipelinedImportCoordinator.EncryptionKeyLockedError().localizedDescription)
-                    } else if selectedAlbumIds.count > 1 {
+                    let encryptsImport = newAlbumsEncrypt(keyUnlocked: await encryptionService.isKeyAvailable)
+                    // Encrypted when this import is, and in an album holding encrypted
+                    // photos when asked to be. `importAlbum` refuses an album that is to
+                    // encrypt while the key is locked, before any export, and a
+                    // multi-album run goes on with the others.
+                    if selectedAlbumIds.count > 1 {
                         // Multi-album import — use the user-confirmed values from pendingImports.
                         totalImportAlbums = pendingImports.count
                         progress.beginRun(globalTotalFiles: pendingImports.reduce(0) { $0 + $1.assetCount })
@@ -706,6 +819,11 @@ struct PhotosImportSheet: View {
                             progress.beginAlbum()
 
                             do {
+                                guard let encrypt = ImportSettings.encryptsAdditions(
+                                    importEncrypts: encryptsImport, albumEncrypted: albumEncryption(of: pending),
+                                    answer: askedAbout.contains(pending.id) ? answer : nil
+                                ) else { throw PipelinedImportCoordinator.AlbumNowEncryptedError() }
+                                albumSettings.encryptFiles = encrypt
                                 try await coordinator.importAlbum(
                                     photosAlbumId: pending.id,
                                     settings: albumSettings,
@@ -739,10 +857,16 @@ struct PhotosImportSheet: View {
                         progress.beginRun(globalTotalFiles: 0)
                         progress.beginAlbum()
 
+                        var albumSettings = settings
                         do {
+                            guard let encrypt = ImportSettings.encryptsAdditions(
+                                importEncrypts: encryptsImport, albumEncrypted: lookUpSingleAlbumEncryption(),
+                                answer: answer
+                            ) else { throw PipelinedImportCoordinator.AlbumNowEncryptedError() }
+                            albumSettings.encryptFiles = encrypt
                             try await coordinator.importAlbum(
                                 photosAlbumId: albumId,
-                                settings: settings,
+                                settings: albumSettings,
                                 modelContext: ctx,
                                 progress: progress
                             )

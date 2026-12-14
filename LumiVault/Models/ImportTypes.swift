@@ -43,9 +43,6 @@ struct ImportSettings: Sendable {
     var detectNearDuplicates: Bool = true
     var nearDuplicateThreshold: Int = Constants.Dedup.nearDuplicateThreshold
     var encryptFiles: Bool = false
-    /// The import has an encryption option of its own to turn off (the Photos
-    /// import's form). Imports without one follow the encryption setting.
-    var offersEncryptionChoice: Bool = true
     var uploadToB2: Bool = false
     var targetVolumeIDs: [String] = []
     var b2Credentials: B2Credentials?
@@ -54,17 +51,50 @@ struct ImportSettings: Sendable {
     var maxDimension: MaxDimension = .original
 
     /// For imports with no settings form (files you drag in, photos an album
-    /// re-sync adds): the rules the Photos import's form applies. They upload
-    /// only while B2 uploads are turned on, not whenever credentials are saved,
-    /// and encrypt whenever encryption is set up and on: they stored files
-    /// unencrypted, and uploaded them with B2 turned off.
-    mutating func applyArchiveDefaults(
-        b2Enabled: Bool, b2Credentials: B2Credentials?, encryptionEnabled: Bool, hasEncryptionKey: Bool
-    ) {
+    /// re-sync adds): upload only while B2 uploads are turned on, as the Photos
+    /// import's form does, not whenever credentials are saved. Their encryption
+    /// follows the encryption default (`encryptionDecision`).
+    mutating func applyArchiveDefaults(b2Enabled: Bool, b2Credentials: B2Credentials?) {
         uploadToB2 = b2Enabled && b2Credentials != nil
         self.b2Credentials = uploadToB2 ? b2Credentials : nil
-        encryptFiles = encryptionEnabled && hasEncryptionKey
-        offersEncryptionChoice = false
+    }
+
+    /// Whether encryption is on by default (Settings > Encryption): every import
+    /// is then encrypted, album updates included, and refused while the key is
+    /// locked; the Photos import can turn it off for one import while the key is
+    /// unlocked. Off, imports are stored unencrypted.
+    nonisolated static var encryptsByDefault: Bool {
+        UserDefaults.standard.bool(forKey: "encryptionEnabled") && EncryptionService.storedKeyId() != nil
+    }
+
+    enum EncryptionDecision: Equatable {
+        case encrypt
+        case plaintext
+        /// Ask: this import is unencrypted, but the album's photos are encrypted.
+        case ask
+    }
+
+    /// How photos added to an album are stored. An import that encrypts (the
+    /// default, or the Photos import's switch) encrypts them, whatever the album
+    /// holds. One that doesn't stores them unencrypted, except in an album whose
+    /// photos are encrypted (`AlbumRecord.photosEncryption`): there it asks first,
+    /// rather than mix the album without a word.
+    nonisolated static func encryptionDecision(importEncrypts: Bool, albumEncrypted: Bool?) -> EncryptionDecision {
+        if importEncrypts { return .encrypt }
+        return albumEncrypted == true ? .ask : .plaintext
+    }
+
+    /// Decided again after the catalog wait, when a sync may have changed the
+    /// album or the default: whether to encrypt photos added to it, given this
+    /// import's encryption (the default or the switch, read now), whether the
+    /// album's photos are encrypted now, and the answer if the user was asked
+    /// (nil if not). Nil means refuse: the album holds encrypted photos and nobody
+    /// was asked. Decided only before the wait, an album a sync turned encrypted
+    /// meanwhile got plaintext added without a word.
+    nonisolated static func encryptsAdditions(importEncrypts: Bool, albumEncrypted: Bool?, answer: Bool?) -> Bool? {
+        if importEncrypts || answer == true { return true }
+        if albumEncrypted == true, answer == nil { return nil }
+        return false
     }
 }
 

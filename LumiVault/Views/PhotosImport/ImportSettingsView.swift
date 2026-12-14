@@ -3,15 +3,18 @@ import SwiftData
 
 struct ImportSettingsView: View {
     @Binding var settings: ImportSettings
+    /// Whether the encryption key is unlocked, as the sheet last read it (nil
+    /// until read: the hints wait rather than flash "locked"). The sheet owns it
+    /// so its Start Import button and these hints agree.
+    let keyUnlocked: Bool?
+    /// Whether the existing album this import adds to holds encrypted photos (nil
+    /// for a new or empty album, and for a multi-album import): if it does and
+    /// this import isn't encrypted, the sheet asks first.
+    var albumEncryption: Bool? = nil
     var showAlbumDetails: Bool = true
     @Query private var volumes: [VolumeRecord]
     @AppStorage("b2Enabled") private var b2Enabled = false
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
-    @Environment(\.encryptionService) private var encryptionService
-    /// The key is unlocked this session: set up but locked (after every launch),
-    /// an import offered "encrypted" stored the files unencrypted.
-    /// Nil until read: the hint waits for it rather than flash "locked".
-    @State private var keyUnlocked: Bool?
 
     @AppStorage("importFormat") private var defaultFormat = ImageFormat.original.rawValue
     @AppStorage("importJpegQuality") private var defaultJpegQuality = 0.85
@@ -21,8 +24,15 @@ struct ImportSettingsView: View {
     @AppStorage("importDetectNearDuplicates") private var defaultDetectNearDuplicates = true
     @AppStorage("importNearDuplicateThreshold") private var defaultNearDuplicateThreshold = Constants.Dedup.nearDuplicateThreshold
 
+    /// Encryption on by default (Settings > Encryption).
+    private var encryptionConfigured: Bool {
+        encryptionEnabled && EncryptionService.storedKeyId() != nil
+    }
+
+    /// The switch can be changed only while a key is unlocked: on by default, it
+    /// then turns encryption off for this one import; off, it turns it on.
     private var encryptionKeyAvailable: Bool {
-        encryptionEnabled && EncryptionService.storedKeyId() != nil && keyUnlocked == true
+        EncryptionService.storedKeyId() != nil && keyUnlocked == true
     }
 
     var body: some View {
@@ -116,11 +126,20 @@ struct ImportSettingsView: View {
                         .foregroundStyle(.tertiary)
                 }
                 if !encryptionKeyAvailable, keyUnlocked != nil {
-                    Text(encryptionEnabled && EncryptionService.storedKeyId() != nil
-                         ? "The encryption key is locked: unlock it in Settings > Encryption to encrypt this import."
-                         : "Set up encryption passphrase in Settings > Encryption first.")
+                    Text(EncryptionService.storedKeyId() == nil
+                         ? "Set up an encryption passphrase in Settings > Encryption to encrypt imports."
+                         : encryptionConfigured || settings.encryptFiles
+                            ? "Encryption is on, but the key is locked: unlock it in Settings > Encryption to import."
+                            : "The encryption key is locked, so this import is stored unencrypted.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
+                }
+                if !settings.encryptFiles, albumEncryption == true || !showAlbumDetails {
+                    Text(showAlbumDetails
+                         ? "This album's photos are encrypted: you'll be asked how to store the new ones."
+                         : "If an album already in your archive holds encrypted photos, you'll be asked how to store its new ones.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.tertiary)
                 }
             }
 
@@ -176,15 +195,12 @@ struct ImportSettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear { applyDefaults() }
-        .task {
-            let unlocked = await encryptionService.isKeyAvailable
-            keyUnlocked = unlocked
-            // Offered only with the key unlocked; a locked key never stays "on".
-            if unlocked, encryptionEnabled, EncryptionService.storedKeyId() != nil, !settings.encryptFiles {
-                settings.encryptFiles = true
-            } else if !unlocked, settings.encryptFiles {
-                settings.encryptFiles = false
-            }
+        .task(id: keyUnlocked) {
+            // With encryption on by default, the switch turns it off for one import
+            // only while the key is unlocked; locked, it's back on and the sheet
+            // holds Start Import until the key is unlocked.
+            guard keyUnlocked != nil, encryptionConfigured else { return }
+            settings.encryptFiles = true
         }
     }
 
@@ -203,10 +219,8 @@ struct ImportSettingsView: View {
             settings.targetVolumeIDs = volumes.map(\.volumeID)
         }
 
-        // Enable encryption if key is configured
-        if !settings.encryptFiles && encryptionKeyAvailable {
-            settings.encryptFiles = true
-        }
+        // The encryption default (Settings > Encryption)
+        settings.encryptFiles = encryptionConfigured
 
         // Enable B2 upload if credentials are configured
         if !settings.uploadToB2 && b2Enabled {
