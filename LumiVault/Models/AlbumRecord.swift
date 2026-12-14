@@ -71,18 +71,23 @@ extension AlbumRecord {
     /// 1.2.1's re-syncs and drag-ins, which encrypted whenever encryption was on).
     /// Files over the 2 GB encryption limit, stored unencrypted whatever the album,
     /// don't count: an encrypted album of big videos would otherwise read as
-    /// unencrypted. Nor do photos filed in other albums too: they keep the
-    /// encryption they were first archived with, so a few unencrypted duplicates
-    /// could outvote an encrypted album.
+    /// unencrypted. Photos filed in this album alone decide when there are any:
+    /// photos filed in other albums too keep the encryption they were first
+    /// archived with, so a few unencrypted duplicates could outvote an encrypted
+    /// album. An album of nothing but such photos (a "best of" subset of another
+    /// album) goes by all of them; read as new, it turned encrypted.
     var photosEncryption: Bool? { photosEncryption(excluding: []) }
 
     /// `photosEncryption` without `leaving` (photos a resync is about to remove).
     func photosEncryption(excluding leaving: [ImageRecord]) -> Bool? {
-        let voters = images.filter { photo in
-            photo.isLive && photo.albums.count == 1 && !leaving.contains { $0 === photo }
+        let leavingIDs = Set(leaving.map(ObjectIdentifier.init))
+        let candidates = images.filter { photo in
+            photo.isLive && !leavingIDs.contains(ObjectIdentifier(photo))
                 && (photo.isEncrypted || photo.sizeBytes <= Constants.Media.encryptionSizeLimit)
         }
-        guard !voters.isEmpty else { return nil }
+        guard !candidates.isEmpty else { return nil }
+        let own = candidates.filter { $0.albums.count == 1 }
+        let voters = own.isEmpty ? candidates : own
         return voters.filter(\.isEncrypted).count * 2 >= voters.count
     }
 

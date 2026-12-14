@@ -119,10 +119,14 @@ struct AlbumResyncSheet: View {
                 Text(!encrypted ? "This album isn't encrypted, so new items stay unencrypted."
                      : keyUnlocked == false
                         ? "New items are encrypted, but the encryption key is locked: unlock it in Settings > Encryption to add them."
-                        : "New items are encrypted, as this album is.")
+                        : "New items are encrypted.")
                     .font(Constants.Design.monoCaption2)
                     .foregroundStyle(.secondary)
             }
+        }
+        // Back from unlocking the key in Settings: re-read it.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            Task { keyUnlocked = await encryptionService.isKeyAvailable }
         }
         .task(id: includeRemovals) {
             if album.isLive {

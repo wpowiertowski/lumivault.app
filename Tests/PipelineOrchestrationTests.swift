@@ -1762,8 +1762,10 @@ struct ArchiveDefaultsTests {
     }
 
     /// Photos filed in other albums too keep the encryption they were first
-    /// archived with, so they don't vote: two unencrypted duplicates outvoted an
-    /// encrypted album's one photo. Nor do photos a resync is about to remove.
+    /// archived with, so they don't vote while the album has photos of its own:
+    /// two unencrypted duplicates outvoted an encrypted album's one photo. An
+    /// album with none of its own goes by all its photos (it read as new, and
+    /// turned encrypted). Photos a resync is about to remove don't vote.
     @Test func sharedAndLeavingPhotosDontVote() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -1777,8 +1779,13 @@ struct ArchiveDefaultsTests {
         let only = try #require(try h.records().first { $0.albums.count == 1 })
         only.isEncrypted = true
         #expect(trip.photosEncryption == true, "photos also filed in Beach outvoted Trip's own")
-        #expect(trip.photosEncryption(excluding: [only]) == nil, "a photo being removed still voted")
-        #expect(trip.encryptsNewPhotos(newAlbumChoice: false, excluding: [only]) == false)
+        #expect(trip.photosEncryption(excluding: [only]) == false, "a photo being removed still voted")
+        #expect(!trip.encryptsNewPhotos(newAlbumChoice: true, excluding: [only]))
+
+        // Beach holds only photos Trip holds too: all of them vote.
+        let beach = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Beach" })
+        #expect(beach.photosEncryption == false, "an album of shared photos read as new")
+        #expect(!beach.encryptsNewPhotos(newAlbumChoice: true))
     }
 
     /// A new or empty album takes the setting (or the Photos import's toggle).

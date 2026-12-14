@@ -1446,9 +1446,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         record.encryptionNonce = nonce
                         record.encryptionKeyId = encKeyId
                     }
-                    if isNew { progress.filesEncrypted += 1 }
-                    progress.currentFile = progress.filesEncrypted
-                    progress.currentFilename = fname
+                    // Counted and shown for new photos only: a duplicate re-sealed for
+                    // an unencrypted album isn't "encrypting files", and its count is 0.
+                    if isNew {
+                        progress.filesEncrypted += 1
+                        progress.currentFile = progress.filesEncrypted
+                        progress.currentFilename = fname
+                    }
                 }
             } catch {
                 let errMsg = "Encrypt failed: \(snap.filename) — \(error.localizedDescription)"
