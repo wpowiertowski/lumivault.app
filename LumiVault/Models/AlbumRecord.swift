@@ -54,9 +54,9 @@ extension AlbumRecord {
     }
 
     /// Whether photos added to this album are encrypted. An album keeps the
-    /// encryption it was archived with: one holding encrypted photos encrypts
-    /// new ones too (and they wait for the key while it's locked), and one holding
-    /// only unencrypted photos stays unencrypted. A new or empty album takes
+    /// encryption its photos have (`photosEncryption`): an encrypted album
+    /// encrypts new ones too, and they wait for the key while it's locked; an
+    /// unencrypted one stays unencrypted. A new or empty album takes
     /// `newAlbumChoice` (the encryption setting with the key unlocked, or the
     /// Photos import's toggle). Encryption on in Settings used to lock every
     /// update, an unencrypted album's included.
@@ -64,10 +64,16 @@ extension AlbumRecord {
         photosEncryption ?? newAlbumChoice
     }
 
-    /// Whether the album's photos are encrypted: nil while it holds none.
+    /// Whether the album is stored encrypted: at least half its photos are (nil
+    /// while it holds none). By majority, not by any one photo: an encrypted album
+    /// holds some unencrypted files (over the 2 GB limit, or duplicates archived
+    /// unencrypted), and an unencrypted one may hold a few encrypted (a duplicate
+    /// archived encrypted, or 1.2.1's re-syncs and drag-ins, which encrypted
+    /// whenever encryption was on).
     var photosEncryption: Bool? {
         let live = images.filter(\.isLive)
-        return live.isEmpty ? nil : live.contains(where: \.isEncrypted)
+        guard !live.isEmpty else { return nil }
+        return live.filter(\.isEncrypted).count * 2 >= live.count
     }
 
     /// The album an import with these coordinates adds to, matched the way the

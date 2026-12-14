@@ -274,6 +274,38 @@ struct PipelineOrchestrationTests {
     /// new album's folder under a record that says encrypted — and B2 Sync could
     /// upload it from there. Re-encrypted under its recorded nonce, the copy is
     /// byte-for-byte the archived ciphertext.
+    /// An album that isn't encrypted still takes a photo archived encrypted
+    /// elsewhere, as its encrypted bytes, while its own new photos stay
+    /// unencrypted. The encryption stage ran only when the import encrypted new
+    /// photos, so that photo was left out of the album.
+    @Test func anUnencryptedAlbumTakesAnEncryptedDuplicateAsItsCiphertext() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let urls = try h.makeImages(count: 2)
+        let coordinator = h.makeCoordinator()
+        var trip = h.settings(albumName: "Trip")
+        trip.encryptFiles = true
+        try await coordinator.importFiles(urls: [urls[0]], settings: trip, modelContext: h.context, progress: h.progress)
+        let archivedRecord = try #require(try h.records().first)
+
+        // Beach isn't encrypted: its import leaves new photos unencrypted.
+        try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: h.progress)
+
+        #expect(archivedRecord.albums.map(\.name).sorted() == ["Beach", "Trip"], "the encrypted photo was left out")
+        let archived = try Data(contentsOf: h.albumDirectory.appendingPathComponent(archivedRecord.filename))
+        let beach = h.volumeURL.appendingPathComponent("2026/07/28/Beach")
+        #expect(try Data(contentsOf: beach.appendingPathComponent(archivedRecord.filename)) == archived)
+
+        let newRecord = try #require(try h.records().first { $0.sha256 != archivedRecord.sha256 })
+        #expect(!newRecord.isEncrypted)
+        #expect(try Data(contentsOf: beach.appendingPathComponent(newRecord.filename)).prefix(2) == Data([0xFF, 0xD8]))
+    }
+
     @Test func anEncryptedPhotoImportedIntoASecondAlbumIsCopiedEncrypted() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -329,9 +361,9 @@ struct PipelineOrchestrationTests {
         #expect(Set(record.albums.map(\.name)) == ["Trip", "Beach"])
     }
 
-    /// The same, with encryption off (or another key): the bytes can't be
-    /// reproduced, so nothing is copied into the second album's folder, and the
-    /// photo isn't added to it. Its existing copies are unchanged.
+    /// The same, with its key not unlocked: the bytes can't be reproduced, so
+    /// nothing is copied into the second album's folder, and the photo isn't added
+    /// to it. Its existing copies are unchanged.
     @Test func anEncryptedPhotoIsNotCopiedAsPlaintextWhenItCantBeReencrypted() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -346,6 +378,8 @@ struct PipelineOrchestrationTests {
         try await coordinator.importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
         let record = try #require(try h.records().first)
 
+        // Its key locked (as after every launch): its bytes can't be reproduced.
+        await h.encryptionService.clearKey()
         try await coordinator.importFiles(urls: urls, settings: h.settings(albumName: "Beach"),
                                           modelContext: h.context, progress: h.progress)
 
@@ -623,8 +657,10 @@ struct PipelineOrchestrationTests {
         let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
         let image = try #require(try h.records().first)
 
+        image.isEncrypted = true   // an encrypted album: the sheet sets its additions to encrypt
+        #expect(trip.photosEncryption == true)
         var settings = h.settings(albumName: "Trip")
-        settings.encryptFiles = true   // what the sheet sets for an album holding encrypted photos
+        settings.encryptFiles = true
         await #expect(throws: PipelinedImportCoordinator.EncryptionKeyLockedError.self) {
             try await coordinator.resyncAlbum(
                 albumRecord: trip,
@@ -1632,6 +1668,34 @@ struct ArchiveDefaultsTests {
         // The lookup the sheets use finds it as the pipeline does.
         #expect(AlbumRecord.existing(name: "Trip", year: trip.year, month: trip.month, day: trip.day,
                                      in: h.context) === trip)
+    }
+
+    /// By majority: a few stragglers don't flip an album. An unencrypted album
+    /// that 1.2.1 added a few encrypted photos to stays unencrypted, and an
+    /// encrypted one with an unencrypted big video stays encrypted. A tie counts
+    /// as encrypted; a deleted photo doesn't count.
+    @Test func anAlbumsEncryptionIsWhatMostOfItsPhotosHave() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        try await h.makeCoordinator().importFiles(urls: try h.makeImages(count: 4), settings: h.settings(albumName: "Trip"),
+                                                  modelContext: h.context, progress: h.progress)
+        let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
+        let photos = try h.records()
+        #expect(photos.count == 4)
+
+        photos[0].isEncrypted = true
+        #expect(trip.photosEncryption == false, "one encrypted photo of four flipped the album")
+        photos[1].isEncrypted = true
+        #expect(trip.photosEncryption == true, "a tie counts as encrypted")
+        photos[2].isEncrypted = true
+        #expect(trip.photosEncryption == true)
+
+        // Deleted (not yet saved) photos don't count: 1 encrypted of 2 left... then 0 of 1.
+        h.context.delete(photos[0])
+        h.context.delete(photos[1])
+        #expect(trip.photosEncryption == true, "1 of 2 live photos encrypted is a tie")
+        h.context.delete(photos[2])
+        #expect(trip.photosEncryption == false, "a deleted encrypted photo still counted")
     }
 
     /// A new or empty album takes the setting (or the Photos import's toggle).

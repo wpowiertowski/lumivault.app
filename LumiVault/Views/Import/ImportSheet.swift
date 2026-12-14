@@ -34,10 +34,16 @@ struct ImportSheet: View {
         encryptionEnabled && EncryptionService.storedKeyId() != nil
     }
 
-    /// The album holds encrypted photos, so new ones must be encrypted too: the
-    /// only import here that waits for the key.
+    /// The album's encryption (nil while it holds no photos, or once a sync has
+    /// deleted it: reading a deleted model traps).
+    private var albumEncryption: Bool? {
+        album.isLive ? album.photosEncryption : nil
+    }
+
+    /// The album is encrypted, so new photos must be too: the only import here
+    /// that waits for the key.
     private var albumNeedsKey: Bool {
-        album.encryptsNewPhotos(newAlbumChoice: false)
+        albumEncryption == true
     }
 
     private var connectedVolumes: [VolumeRecord] {
@@ -89,7 +95,7 @@ struct ImportSheet: View {
                     Text("This album is encrypted, but the key is locked: unlock it in Settings > Encryption to import.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
-                } else if keyUnlocked == false, encryptionConfigured, album.images.isEmpty {
+                } else if keyUnlocked == false, encryptionConfigured, albumEncryption == nil {
                     Text("The encryption key is locked, so these files will be stored unencrypted.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
@@ -312,9 +318,13 @@ struct ImportSheet: View {
                     // The album keeps its encryption; a new or empty one follows the
                     // setting while the key is unlocked. The pipeline refuses an
                     // import that must encrypt while the key is locked.
+                    // Checked after the wait: a sync may have deleted the album meanwhile
+                    // (the pipeline then files the photos under a new one).
                     let keyUnlocked = await encryptionService.isKeyAvailable
                     var settings = importSettings
-                    settings.encryptFiles = targetAlbum.encryptsNewPhotos(newAlbumChoice: encryptionConfigured && keyUnlocked)
+                    let newAlbumChoice = encryptionConfigured && keyUnlocked
+                    settings.encryptFiles = targetAlbum.isLive
+                        ? targetAlbum.encryptsNewPhotos(newAlbumChoice: newAlbumChoice) : newAlbumChoice
                     try await coordinator.importFiles(
                         urls: urls,
                         settings: settings,

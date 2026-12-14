@@ -281,6 +281,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             throw EncryptionKeyLockedError()
         }
         let needsEncryption = settings.encryptFiles && encryptionKeyAvailable
+        // The stage also reproduces an encrypted duplicate's stored bytes under its
+        // record's key, so it runs whenever a key is unlocked, even when this import
+        // leaves its new photos unencrypted (an album that isn't encrypted taking a
+        // photo archived encrypted elsewhere). Skipped, that photo was left out.
+        let runsEncryptionStage = encryptionKeyAvailable
         let needsPAR2 = settings.generatePAR2
         let needsUpload = settings.uploadToB2 && settings.b2Credentials != nil
 
@@ -332,7 +337,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // combination of enabled phases — a mis-wired hand-rolled ternary chain
         // silently drops items into a stage nobody is consuming.
         let phases = PipelinePhases(
-            encryption: needsEncryption,
+            encryption: runsEncryptionStage,
             par2: needsPAR2,
             copy: needsCopy,
             upload: needsUpload
@@ -369,11 +374,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         }
 
         // Encryption key (captured once)
-        let encKey = needsEncryption ? await encryptionService.cachedKey : nil
-        let encKeyId = needsEncryption ? await encryptionService.cachedKeyId : nil
+        let encKey = runsEncryptionStage ? await encryptionService.cachedKey : nil
+        let encKeyId = runsEncryptionStage ? await encryptionService.cachedKeyId : nil
         // Every unlocked key: an archived photo coming through again is encrypted
         // with the key its record names, which may not be the current one.
-        let encKeys = needsEncryption ? await encryptionService.keys : [:]
+        let encKeys = runsEncryptionStage ? await encryptionService.keys : [:]
 
         // Wrap non-Sendable values for Task capture. Always read inside MainActor.run.
         let ctx = UnsafeSendable(value: modelContext)
@@ -438,12 +443,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         }
 
         var encryptionTask: Task<Void, Never>?
-        if needsEncryption, let key = encKey {
+        if runsEncryptionStage, let key = encKey {
             encryptionTask = Task.detached(priority: .userInitiated) { [self] in
                 await self.runEncryptionStage(
                     inputCh: encryptionCh,
                     outputCh: postEncryption,
                     staging: staging,
+                    encryptsNewPhotos: needsEncryption,
                     encKey: key,
                     encKeyId: encKeyId,
                     encKeys: encKeys,
@@ -522,15 +528,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             let albumYear = settings.year
             let albumMonth = settings.month
             let albumDay = settings.day
-            let existingDescriptor = FetchDescriptor<AlbumRecord>(
-                predicate: #Predicate {
-                    $0.name == albumName && $0.year == albumYear &&
-                    $0.month == albumMonth && $0.day == albumDay
-                }
-            )
             let albumRecord: AlbumRecord
             let isNewAlbum: Bool
-            if let existing = try? modelContext.fetch(existingDescriptor).first {
+            if let existing = AlbumRecord.existing(name: albumName, year: albumYear, month: albumMonth,
+                                                   day: albumDay, in: modelContext) {
                 albumRecord = existing
                 isNewAlbum = false
             } else {
@@ -596,10 +597,9 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                         "it's already archived in another album under that name, and a different photo has the "
                             + "same name here."
                     } else if record.isEncrypted, item.encryptionNonce == nil, item.error == nil {
-                        // Drag and drop and resync never encrypt: the Photos import does.
-                        "it's archived encrypted, and this import couldn't encrypt it with its key (encryption "
-                            + "off, or that key not unlocked). Import it from Photos with encryption on and that "
-                            + "key unlocked."
+                        // Its stored bytes can be reproduced only with its key unlocked.
+                        "it's archived encrypted, and its key isn't unlocked. Unlock it in Settings > Encryption, "
+                            + "then import it again."
                     } else {
                         "it couldn't be copied or uploaded there (see the errors above), and it's already "
                             + "archived in another album."
@@ -1136,13 +1136,8 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         let albumYear = settings.year
         let albumMonth = settings.month
         let albumDay = settings.day
-        let descriptor = FetchDescriptor<AlbumRecord>(
-            predicate: #Predicate {
-                $0.name == albumName && $0.year == albumYear &&
-                $0.month == albumMonth && $0.day == albumDay
-            }
-        )
-        guard let album = try? ctx.fetch(descriptor).first else { return }
+        guard let album = AlbumRecord.existing(name: albumName, year: albumYear, month: albumMonth,
+                                               day: albumDay, in: ctx) else { return }
         for image in album.images {
             let key = image.filename.lowercased()
             if let owner = registry.owners[key] {
@@ -1338,11 +1333,13 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         await MainActor.run { _ = progress.activeStages.remove(.hashing) }
     }
 
-    /// Encrypts new files. Synchronous AES-GCM runs off-main.
+    /// Encrypts new files when `encryptsNewPhotos`, and reproduces encrypted
+    /// duplicates' stored bytes either way. Synchronous AES-GCM runs off-main.
     private nonisolated func runEncryptionStage(
         inputCh: AsyncChannel<PipelineItem>,
         outputCh: AsyncChannel<PipelineItem>,
         staging: URL,
+        encryptsNewPhotos: Bool,
         encKey: SymmetricKey,
         encKeyId: String?,
         encKeys: [String: SymmetricKey],
@@ -1373,6 +1370,10 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             // record that says encrypted — and B2 Sync could upload it from there.
             // With a key that isn't unlocked (or none recorded) its bytes can't be
             // reproduced; the copy and upload stages then leave it out.
+            if snap.isNew, !encryptsNewPhotos {
+                await outputCh.send(mutableItem)
+                continue
+            }
             var recordedNonce: Data?
             var sealingKey = encKey
             if !snap.isNew {

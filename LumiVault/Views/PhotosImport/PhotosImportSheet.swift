@@ -60,11 +60,12 @@ struct PhotosImportSheet: View {
         (singleAlbumEncryption ?? settings.encryptFiles) && keyUnlocked == false
     }
 
-    /// Of a multi-album import, the albums already encrypted while the key is
-    /// locked: they're skipped (refused) and the rest import.
+    /// Of a multi-album import, the albums that would encrypt while the key is
+    /// locked (encrypted ones, and new ones if the toggle is on): they're skipped
+    /// (refused) and the rest import.
     private var encryptedAlbumsWaitingForKey: Int {
         guard keyUnlocked == false else { return 0 }
-        return pendingImports.filter { albumEncryption(of: $0) == true }.count
+        return pendingImports.filter { albumEncryption(of: $0) ?? settings.encryptFiles }.count
     }
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
@@ -352,9 +353,10 @@ struct PhotosImportSheet: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal)
 
-            if encryptedAlbumsWaitingForKey > 0 {
-                let count = encryptedAlbumsWaitingForKey
-                Text("\(count) of these albums \(count == 1 ? "is" : "are") encrypted and will be skipped while the encryption key is locked: unlock it in Settings > Encryption to import \(count == 1 ? "it" : "them").")
+            let waitingCount = encryptedAlbumsWaitingForKey
+            if waitingCount > 0 {
+                let count = waitingCount
+                Text("\(count) of these albums would be encrypted, so \(count == 1 ? "it's" : "they're") skipped while the encryption key is locked: unlock it in Settings > Encryption to import \(count == 1 ? "it" : "them").")
                     .font(Constants.Design.monoCaption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal)
