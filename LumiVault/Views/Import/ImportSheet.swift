@@ -170,7 +170,14 @@ struct ImportSheet: View {
         // Any window coming to the front may be the user back from unlocking the key
         // in Settings: re-read it (cheap). The album isn't re-read here.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            Task { keyUnlocked = await encryptionService.isKeyAvailable }
+            Task {
+                keyUnlocked = await encryptionService.isKeyAvailable
+                // Unlocked: a locked-key refusal no longer applies.
+                if keyUnlocked == true,
+                   refusal == PipelinedImportCoordinator.EncryptionKeyLockedError().localizedDescription {
+                    refusal = nil
+                }
+            }
         }
     }
 

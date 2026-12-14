@@ -235,6 +235,11 @@ struct PhotosImportSheet: View {
         // With encryption on by default, the settings form turns the import back to
         // encrypted when the key locks, but it isn't on screen during Confirm Dates:
         // so here too.
+        // The default changed (in Settings, or synced from another Mac) while the
+        // sheet is open: the switch follows it.
+        .onChange(of: encryptionEnabled) { _, enabled in
+            settings.encryptFiles = enabled && EncryptionService.storedKeyId() != nil
+        }
         .onChange(of: keyUnlocked) { _, unlocked in
             if unlocked == false, encryptionEnabled, EncryptionService.storedKeyId() != nil {
                 settings.encryptFiles = true
@@ -758,6 +763,10 @@ struct PhotosImportSheet: View {
     /// turned encrypted meanwhile, with nobody asked, is refused. The pipeline
     /// refuses an album that is to encrypt while the key is locked, before any export.
     private func startImport(answer: Bool?) {
+        // The answer covers the albums asked about only: a "yes" encrypted every
+        // album in the run, and a "no" let one that turned encrypted meanwhile take
+        // plaintext with nobody asked.
+        let askedAbout = Set(pendingEncryptions.filter(\.value).keys)
         guard !selectedAlbumIds.isEmpty else { return }
         showGamesOffer = false
         showingGames = false
@@ -812,7 +821,7 @@ struct PhotosImportSheet: View {
                             do {
                                 guard let encrypt = ImportSettings.encryptsAdditions(
                                     importEncrypts: encryptsImport, albumEncrypted: albumEncryption(of: pending),
-                                    answer: answer
+                                    answer: askedAbout.contains(pending.id) ? answer : nil
                                 ) else { throw PipelinedImportCoordinator.AlbumNowEncryptedError() }
                                 albumSettings.encryptFiles = encrypt
                                 try await coordinator.importAlbum(

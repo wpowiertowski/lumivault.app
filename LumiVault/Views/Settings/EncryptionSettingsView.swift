@@ -267,7 +267,7 @@ struct EncryptionSettingsView: View {
             // Which key new photos use; whether they're encrypted is the default's call.
             EncryptionService.adoptOwnIdentity(identity)
             switchableKeyId = nil
-            successMessage = "New photos are encrypted with key \(keyId)."
+            successMessage = "New encrypted photos use key \(keyId)."
             refreshState()
         }
     }
