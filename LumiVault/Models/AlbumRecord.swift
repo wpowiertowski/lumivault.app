@@ -53,17 +53,6 @@ extension AlbumRecord {
         }
     }
 
-    /// Whether photos added to this album are encrypted. An album keeps the
-    /// encryption its photos have (`photosEncryption`): an encrypted album
-    /// encrypts new ones too, and they wait for the key while it's locked; an
-    /// unencrypted one stays unencrypted. A new or empty album takes
-    /// `newAlbumChoice` (the encryption setting with the key unlocked, or the
-    /// Photos import's toggle). Encryption on in Settings used to lock every
-    /// update, an unencrypted album's included.
-    func encryptsNewPhotos(newAlbumChoice: Bool, excluding leaving: [ImageRecord] = []) -> Bool {
-        photosEncryption(excluding: leaving) ?? newAlbumChoice
-    }
-
     /// Whether the album is stored encrypted: at least half its photos are (nil
     /// while it holds none). By majority, not by any one photo: an encrypted album
     /// holds some unencrypted files (duplicates archived unencrypted), and an

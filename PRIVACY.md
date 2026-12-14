@@ -34,7 +34,7 @@ If iCloud sync is on, a `settings.json` document is synced through the same iClo
 
 - import preferences (format, JPEG quality, maximum dimension, near-duplicate detection, PAR2 redundancy);
 - whether B2 is on, your bucket name, and whether B2 credentials sync through iCloud Keychain;
-- whether encryption is on, and the key identifier and PBKDF2 salt of each encryption key your Macs use;
+- whether imports are encrypted by default, and the key identifier and PBKDF2 salt of each encryption key your Macs use;
 - the names and identifiers of the volumes registered on each Mac.
 
 It never contains photos, thumbnails, your B2 application key, your encryption passphrase or any encryption key.
@@ -49,13 +49,13 @@ The credentials are sent only to Backblaze (`api.backblazeb2.com` and the server
 
 ### Encryption
 
-If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. With encryption on, a new album's photos and videos are encrypted before they are stored or uploaded; a Photos import lets you turn that off for its new albums while your key is unlocked. Photos added to an existing album follow how that album is stored: if at least half of its photos are encrypted (counting only the photos filed in that album alone, when it has any), new ones are encrypted too, and otherwise they stay unencrypted. A photo already archived encrypted stays encrypted in every album you add it to. The exceptions:
+If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. Whether imports are encrypted is a default you set in **Settings → Encryption** (it syncs to your other Macs). With it on, every import, updates to existing albums included, is encrypted before anything is stored or uploaded; a Photos import can turn encryption off for that one import while your key is unlocked. With it off, imports are stored unencrypted, and adding photos to an album whose photos are encrypted asks you first whether to encrypt them. A photo already archived encrypted stays encrypted in every album you add it to. The exceptions:
 
 - files larger than 2 GB (in practice, large videos) are archived unencrypted, and the app warns you when it happens;
 - a photo already archived unencrypted keeps its unencrypted copies when you add it to another album;
 - a photo archived encrypted by an older version, which didn't record its key, can't be added to another album.
 
-Your key is locked after every launch until you unlock it. While it's locked, photos that are to be encrypted (for an encrypted album, or a new one with encryption on) wait, or are refused, and photos already archived encrypted are left out of other albums, until you unlock it (or their key): none of them is archived unencrypted instead.
+Your key is locked after every launch until you unlock it. While it's locked, imports that are to be encrypted are refused, and photos already archived encrypted are left out of other albums, until you unlock it (or their key): none of them is archived unencrypted instead.
 
 The catalog and the thumbnail cache are not encrypted.
 
