@@ -78,7 +78,7 @@ struct PhotosImportSheet: View {
     }
 
     /// Of a multi-album import, the albums that would encrypt while the key is
-    /// locked (encrypted ones, and new ones if the toggle is on): they're skipped
+    /// locked (encrypted ones, and new ones per `newAlbumsEncrypt`): they're skipped
     /// (refused) and the rest import.
     private var encryptedAlbumsWaitingForKey: Int {
         guard keyUnlocked == false else { return 0 }
@@ -762,8 +762,8 @@ struct PhotosImportSheet: View {
                 }) {
                     progress.waitingForCatalog = false
                     let encryptsNewAlbums = newAlbumsEncrypt(keyUnlocked: await encryptionService.isKeyAvailable)
-                    // Each album keeps its own encryption; a new or empty one takes the
-                    // toggle. `importAlbum` refuses an album that must encrypt while the
+                    // Each album keeps its own encryption; a new or empty one takes
+                    // `encryptsNewAlbums`. `importAlbum` refuses an album that must encrypt while the
                     // key is locked, before any export, and a multi-album run goes on
                     // with the others.
                     if selectedAlbumIds.count > 1 {
