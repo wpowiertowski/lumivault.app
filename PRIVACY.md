@@ -49,7 +49,7 @@ The credentials are sent only to Backblaze (`api.backblazeb2.com` and the server
 
 ### Encryption
 
-If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. With encryption on, a new album's photos and videos are encrypted before they are stored or uploaded; the Photos import lets you turn that off for the new albums in one import. Photos added to an existing album follow how that album is stored: if most of its photos are encrypted, new ones are encrypted too, and otherwise they stay unencrypted. A photo already archived encrypted stays encrypted in every album you add it to. The exceptions:
+If you turn on encryption, the passphrase you enter is used to derive an AES-256-GCM key with PBKDF2, on your Mac. With encryption on, a new album's photos and videos are encrypted before they are stored or uploaded; the Photos import lets you turn that off for the new albums in one import. Photos added to an existing album follow how that album is stored: if at least half its photos are encrypted, new ones are encrypted too, and otherwise they stay unencrypted. A photo already archived encrypted stays encrypted in every album you add it to. The exceptions:
 
 - files larger than 2 GB (in practice, large videos) are archived unencrypted, and the app warns you when it happens;
 - a photo already archived unencrypted keeps its unencrypted copies when you add it to another album.

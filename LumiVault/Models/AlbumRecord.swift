@@ -66,14 +66,18 @@ extension AlbumRecord {
 
     /// Whether the album is stored encrypted: at least half its photos are (nil
     /// while it holds none). By majority, not by any one photo: an encrypted album
-    /// holds some unencrypted files (over the 2 GB limit, or duplicates archived
-    /// unencrypted), and an unencrypted one may hold a few encrypted (a duplicate
-    /// archived encrypted, or 1.2.1's re-syncs and drag-ins, which encrypted
-    /// whenever encryption was on).
+    /// holds some unencrypted files (duplicates archived unencrypted), and an
+    /// unencrypted one may hold a few encrypted (a duplicate archived encrypted, or
+    /// 1.2.1's re-syncs and drag-ins, which encrypted whenever encryption was on).
+    /// Files over the 2 GB encryption limit, stored unencrypted whatever the album,
+    /// don't count: an encrypted album of big videos would otherwise read as
+    /// unencrypted.
     var photosEncryption: Bool? {
-        let live = images.filter(\.isLive)
-        guard !live.isEmpty else { return nil }
-        return live.filter(\.isEncrypted).count * 2 >= live.count
+        let voters = images.filter {
+            $0.isLive && ($0.isEncrypted || $0.sizeBytes <= Constants.Media.encryptionSizeLimit)
+        }
+        guard !voters.isEmpty else { return nil }
+        return voters.filter(\.isEncrypted).count * 2 >= voters.count
     }
 
     /// The album an import with these coordinates adds to, matched the way the

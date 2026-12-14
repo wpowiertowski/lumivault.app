@@ -44,7 +44,13 @@ struct PhotosImportSheet: View {
 
     /// The encryption of the existing album a single-album import adds to: an
     /// album keeps its own (nil for a new or empty album, which takes the toggle).
-    private var singleAlbumEncryption: Bool? {
+    /// Looked up when the name or date changes, not on every render (it reads the
+    /// album's photos); the import looks it up again after the catalog wait.
+    @State private var singleAlbumEncryption: Bool?
+    /// The same for each album of a multi-album import, by its id (absent: new).
+    @State private var pendingEncryptions: [String: Bool] = [:]
+
+    private func lookUpSingleAlbumEncryption() -> Bool? {
         AlbumRecord.existing(name: settings.albumName, year: settings.year, month: settings.month,
                              day: settings.day, in: modelContext)?.photosEncryption
     }
@@ -65,7 +71,7 @@ struct PhotosImportSheet: View {
     /// (refused) and the rest import.
     private var encryptedAlbumsWaitingForKey: Int {
         guard keyUnlocked == false else { return 0 }
-        return pendingImports.filter { albumEncryption(of: $0) ?? settings.encryptFiles }.count
+        return pendingImports.filter { pendingEncryptions[$0.id] ?? settings.encryptFiles }.count
     }
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
@@ -193,6 +199,14 @@ struct PhotosImportSheet: View {
         }
         .frame(width: 600, height: 500)
         .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        .task(id: [settings.albumName, settings.year, settings.month, settings.day]) {
+            singleAlbumEncryption = lookUpSingleAlbumEncryption()
+        }
+        .task(id: pendingImports.map { [$0.id, $0.albumName, $0.year, $0.month, $0.day] }) {
+            pendingEncryptions = pendingImports.reduce(into: [:]) { result, pending in
+                if let encryption = albumEncryption(of: pending) { result[pending.id] = encryption }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             Task { keyUnlocked = await encryptionService.isKeyAvailable }
         }
@@ -786,7 +800,7 @@ struct PhotosImportSheet: View {
                         progress.beginAlbum()
 
                         var albumSettings = settings
-                        albumSettings.encryptFiles = singleAlbumEncryption ?? settings.encryptFiles
+                        albumSettings.encryptFiles = lookUpSingleAlbumEncryption() ?? settings.encryptFiles
                         do {
                             try await coordinator.importAlbum(
                                 photosAlbumId: albumId,

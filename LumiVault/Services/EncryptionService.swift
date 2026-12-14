@@ -36,6 +36,13 @@ actor EncryptionService {
 
     var isKeyAvailable: Bool { cachedKey != nil }
 
+    /// This Mac's key and every unlocked key, read together: an import decides
+    /// its stages from one read, so a lock between separate reads can't leave a
+    /// stage wired with no key to run it.
+    var keySnapshot: (key: SymmetricKey?, keyId: String?, keys: [String: SymmetricKey]) {
+        (cachedKey, cachedKeyId, keys)
+    }
+
     // MARK: - Key Derivation
 
     nonisolated func deriveKey(passphrase: String, salt: Data) -> (key: SymmetricKey, keyId: String) {

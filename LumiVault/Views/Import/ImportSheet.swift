@@ -35,9 +35,13 @@ struct ImportSheet: View {
     }
 
     /// The album's encryption (nil while it holds no photos, or once a sync has
-    /// deleted it: reading a deleted model traps).
-    private var albumEncryption: Bool? {
-        album.isLive ? album.photosEncryption : nil
+    /// deleted it: reading a deleted model traps). Read with `keyUnlocked`, not on
+    /// every render: it reads all the album's photos.
+    @State private var albumEncryption: Bool?
+
+    private func refreshAlbumAndKeyState() async {
+        albumEncryption = album.isLive ? album.photosEncryption : nil
+        keyUnlocked = await encryptionService.isKeyAvailable
     }
 
     /// The album is encrypted, so new photos must be too: the only import here
@@ -133,9 +137,9 @@ struct ImportSheet: View {
         }
         .padding(24)
         .frame(width: 480, height: 360)
-        .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        .task { await refreshAlbumAndKeyState() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            Task { keyUnlocked = await encryptionService.isKeyAvailable }
+            Task { await refreshAlbumAndKeyState() }
         }
     }
 

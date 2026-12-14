@@ -269,11 +269,6 @@ struct PipelineOrchestrationTests {
         #expect(stored.prefix(2) != Data([0xFF, 0xD8]), "stored file still starts with a JPEG SOI marker")
     }
 
-    /// An archived encrypted photo imported into a second album. The encryption
-    /// stage used to skip it as a duplicate, so its plaintext was mirrored into the
-    /// new album's folder under a record that says encrypted — and B2 Sync could
-    /// upload it from there. Re-encrypted under its recorded nonce, the copy is
-    /// byte-for-byte the archived ciphertext.
     /// An album that isn't encrypted still takes a photo archived encrypted
     /// elsewhere, as its encrypted bytes, while its own new photos stay
     /// unencrypted. The encryption stage ran only when the import encrypted new
@@ -306,6 +301,49 @@ struct PipelineOrchestrationTests {
         #expect(try Data(contentsOf: beach.appendingPathComponent(newRecord.filename)).prefix(2) == Data([0xFF, 0xD8]))
     }
 
+    /// A duplicate whose record predates key ids takes this Mac's key, as
+    /// decrypting does, and one under a key unlocked only for viewing (another
+    /// Mac's, this Mac's own still locked) takes that key. Both were left out,
+    /// with advice to unlock a key that was unlocked.
+    @Test func encryptedDuplicatesUseTheKeyTheirRecordNeeds() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let (key, keyId) = h.encryptionService.deriveKey(
+            passphrase: "pipeline-test", salt: Data(repeating: 0x11, count: 32)
+        )
+        await h.encryptionService.setKey(key, keyId: keyId)
+        let urls = try h.makeImages(count: 2)
+        let coordinator = h.makeCoordinator()
+        var trip = h.settings(albumName: "Trip")
+        trip.encryptFiles = true
+        try await coordinator.importFiles(urls: urls, settings: trip, modelContext: h.context, progress: h.progress)
+        let records = try h.records()
+        let legacy = try #require(records.first)
+        let viewed = try #require(records.last)
+        legacy.encryptionKeyId = nil
+
+        try await coordinator.importFiles(urls: [urls[0], urls[1]].filter { $0.lastPathComponent == legacy.filename },
+                                          settings: h.settings(albumName: "Beach"),
+                                          modelContext: h.context, progress: h.progress)
+        #expect(legacy.albums.map(\.name).sorted() == ["Beach", "Trip"], "a record with no key id was left out")
+
+        // Only another Mac's key unlocked: this Mac's own is locked.
+        await h.encryptionService.clearKey()
+        await h.encryptionService.addKey(key, keyId: keyId)
+        try await coordinator.importFiles(urls: urls.filter { $0.lastPathComponent == viewed.filename },
+                                          settings: h.settings(albumName: "Cove"),
+                                          modelContext: h.context, progress: h.progress)
+        #expect(viewed.albums.map(\.name).sorted() == ["Cove", "Trip"], "a key unlocked for viewing went unused")
+        let archived = try Data(contentsOf: h.albumDirectory.appendingPathComponent(viewed.filename))
+        let cove = h.volumeURL.appendingPathComponent("2026/07/28/Cove/\(viewed.filename)")
+        #expect(try Data(contentsOf: cove) == archived)
+    }
+
+    /// An archived encrypted photo imported into a second album. The encryption
+    /// stage used to skip it as a duplicate, so its plaintext was mirrored into the
+    /// new album's folder under a record that says encrypted — and B2 Sync could
+    /// upload it from there. Re-encrypted under its recorded nonce, the copy is
+    /// byte-for-byte the archived ciphertext.
     @Test func anEncryptedPhotoImportedIntoASecondAlbumIsCopiedEncrypted() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -1660,7 +1698,7 @@ struct ArchiveDefaultsTests {
         #expect(trip.photosEncryption == false)
         #expect(!trip.encryptsNewPhotos(newAlbumChoice: true))
 
-        // Any encrypted photo makes it an encrypted album.
+        // One encrypted photo of two is a tie, which counts as encrypted.
         try #require(try h.records().first).isEncrypted = true
         #expect(trip.photosEncryption == true)
         #expect(trip.encryptsNewPhotos(newAlbumChoice: false))
@@ -1696,6 +1734,27 @@ struct ArchiveDefaultsTests {
         #expect(trip.photosEncryption == true, "1 of 2 live photos encrypted is a tie")
         h.context.delete(photos[2])
         #expect(trip.photosEncryption == false, "a deleted encrypted photo still counted")
+    }
+
+    /// Files over the 2 GB limit are stored unencrypted whatever the album, so
+    /// they don't vote: an encrypted album of big videos stays encrypted.
+    @Test func filesOverTheEncryptionLimitDontCount() async throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        try await h.makeCoordinator().importFiles(urls: try h.makeImages(count: 5), settings: h.settings(albumName: "Trip"),
+                                                  modelContext: h.context, progress: h.progress)
+        let trip = try #require(try h.context.fetch(FetchDescriptor<AlbumRecord>()).first { $0.name == "Trip" })
+        let photos = try h.records()
+        photos[0].isEncrypted = true
+        photos[1].isEncrypted = true
+        for big in photos[2...] { big.sizeBytes = Constants.Media.encryptionSizeLimit + 1 }
+        #expect(trip.photosEncryption == true, "three unencrypted big videos outvoted two encrypted photos")
+
+        photos[0].isEncrypted = false
+        photos[1].isEncrypted = false
+        #expect(trip.photosEncryption == false)
+        for small in photos[0...1] { small.sizeBytes = Constants.Media.encryptionSizeLimit + 1 }
+        #expect(trip.photosEncryption == nil, "only big files: the album takes the setting")
     }
 
     /// A new or empty album takes the setting (or the Photos import's toggle).

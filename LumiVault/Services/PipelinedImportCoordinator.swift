@@ -274,18 +274,22 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
         // Determine active phases
         let needsConversion = settings.imageFormat != .original || settings.maxDimension != .original
-        let encryptionKeyAvailable = await encryptionService.isKeyAvailable
+        // The keys, read once, together: everything below runs with these, so a lock
+        // mid-import can't leave the encryption stage wired with nothing running it.
+        // `encKeys` holds every unlocked key: an archived photo coming through again
+        // is encrypted with the key its record names, which may not be the current one.
+        let (encKey, encKeyId, encKeys) = await encryptionService.keySnapshot
         // Asked to encrypt with the key locked: refused, not imported unencrypted
         // (it did that silently, while the user believed the files encrypted).
-        if settings.encryptFiles && !encryptionKeyAvailable {
+        if settings.encryptFiles && encKey == nil {
             throw EncryptionKeyLockedError()
         }
-        let needsEncryption = settings.encryptFiles && encryptionKeyAvailable
+        let needsEncryption = settings.encryptFiles
         // The stage also reproduces an encrypted duplicate's stored bytes under its
-        // record's key, so it runs whenever a key is unlocked, even when this import
+        // record's key, so it runs whenever any key is unlocked, even when this import
         // leaves its new photos unencrypted (an album that isn't encrypted taking a
         // photo archived encrypted elsewhere). Skipped, that photo was left out.
-        let runsEncryptionStage = encryptionKeyAvailable
+        let runsEncryptionStage = encKey != nil || !encKeys.isEmpty
         let needsPAR2 = settings.generatePAR2
         let needsUpload = settings.uploadToB2 && settings.b2Credentials != nil
 
@@ -373,13 +377,6 @@ class PipelinedImportCoordinator: @unchecked Sendable {
             }
         }
 
-        // Encryption key (captured once)
-        let encKey = runsEncryptionStage ? await encryptionService.cachedKey : nil
-        let encKeyId = runsEncryptionStage ? await encryptionService.cachedKeyId : nil
-        // Every unlocked key: an archived photo coming through again is encrypted
-        // with the key its record names, which may not be the current one.
-        let encKeys = runsEncryptionStage ? await encryptionService.keys : [:]
-
         // Wrap non-Sendable values for Task capture. Always read inside MainActor.run.
         let ctx = UnsafeSendable(value: modelContext)
         let volRecordsBox = UnsafeSendable(value: volumeRecords)
@@ -443,14 +440,14 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         }
 
         var encryptionTask: Task<Void, Never>?
-        if runsEncryptionStage, let key = encKey {
+        if runsEncryptionStage {
             encryptionTask = Task.detached(priority: .userInitiated) { [self] in
                 await self.runEncryptionStage(
                     inputCh: encryptionCh,
                     outputCh: postEncryption,
                     staging: staging,
                     encryptsNewPhotos: needsEncryption,
-                    encKey: key,
+                    encKey: encKey,
                     encKeyId: encKeyId,
                     encKeys: encKeys,
                     recordsBySHA: recordsBySHA,
@@ -1340,7 +1337,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         outputCh: AsyncChannel<PipelineItem>,
         staging: URL,
         encryptsNewPhotos: Bool,
-        encKey: SymmetricKey,
+        encKey: SymmetricKey?,
         encKeyId: String?,
         encKeys: [String: SymmetricKey],
         recordsBySHA: RecordLookup,
@@ -1381,13 +1378,19 @@ class PipelinedImportCoordinator: @unchecked Sendable {
                 let recorded = await MainActor.run {
                     recordsBySHA[sha].map { ($0.isEncrypted, $0.encryptionNonce, $0.encryptionKeyId) }
                 }
+                // A record with no key id predates them: this Mac's key, as when
+                // decrypting (`EncryptionService.key(forKeyId:)`).
                 guard let (isEncrypted, nonce, keyId) = recorded, isEncrypted, let nonce,
-                      let keyId, let key = encKeys[keyId] else {
+                      let key = keyId.flatMap({ encKeys[$0] }) ?? (keyId == nil ? encKey : nil) else {
                     await outputCh.send(mutableItem)
                     continue
                 }
                 recordedNonce = nonce
                 sealingKey = key
+            }
+            guard let sealingKey else {
+                await outputCh.send(mutableItem)
+                continue
             }
 
             // CryptoKit AES-GCM is one-shot in-memory (~2x file size held at once).
