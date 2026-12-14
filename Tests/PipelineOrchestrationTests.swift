@@ -322,10 +322,13 @@ struct PipelineOrchestrationTests {
         let viewed = try #require(records.last)
         legacy.encryptionKeyId = nil
 
-        try await coordinator.importFiles(urls: [urls[0], urls[1]].filter { $0.lastPathComponent == legacy.filename },
+        try await coordinator.importFiles(urls: urls.filter { $0.lastPathComponent == legacy.filename },
                                           settings: h.settings(albumName: "Beach"),
                                           modelContext: h.context, progress: h.progress)
         #expect(legacy.albums.map(\.name).sorted() == ["Beach", "Trip"], "a record with no key id was left out")
+        let legacyArchived = try Data(contentsOf: h.albumDirectory.appendingPathComponent(legacy.filename))
+        let beach = h.volumeURL.appendingPathComponent("2026/07/28/Beach/\(legacy.filename)")
+        #expect(try Data(contentsOf: beach) == legacyArchived)
 
         // Only another Mac's key unlocked: this Mac's own is locked.
         await h.encryptionService.clearKey()

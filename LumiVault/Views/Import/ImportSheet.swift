@@ -293,7 +293,6 @@ struct ImportSheet: View {
         importSettings.detectNearDuplicates = true
         importSettings.applyArchiveDefaults(b2Enabled: b2Enabled, b2Credentials: creds)
         let encryptionConfigured = encryptionConfigured
-        nonisolated(unsafe) let targetAlbum = album
         importSettings.targetVolumeIDs = volumeIDs
         importSettings.imageFormat = .original
         importSettings.maxDimension = .original
@@ -321,14 +320,15 @@ struct ImportSheet: View {
                     progress.waitingForCatalog = false
                     // The album keeps its encryption; a new or empty one follows the
                     // setting while the key is unlocked. The pipeline refuses an
-                    // import that must encrypt while the key is locked.
-                    // Checked after the wait: a sync may have deleted the album meanwhile
-                    // (the pipeline then files the photos under a new one).
+                    // import that must encrypt while the key is locked. Looked up after
+                    // the wait, by name and date as the pipeline files the photos: a sync
+                    // may have changed, deleted or re-created the album meanwhile.
                     let keyUnlocked = await encryptionService.isKeyAvailable
                     var settings = importSettings
                     let newAlbumChoice = encryptionConfigured && keyUnlocked
-                    settings.encryptFiles = targetAlbum.isLive
-                        ? targetAlbum.encryptsNewPhotos(newAlbumChoice: newAlbumChoice) : newAlbumChoice
+                    let target = AlbumRecord.existing(name: settings.albumName, year: settings.year,
+                                                      month: settings.month, day: settings.day, in: ctx)
+                    settings.encryptFiles = target?.encryptsNewPhotos(newAlbumChoice: newAlbumChoice) ?? newAlbumChoice
                     try await coordinator.importFiles(
                         urls: urls,
                         settings: settings,
@@ -349,7 +349,9 @@ struct ImportSheet: View {
                 // Refused before any work: back to the chosen files, with the
                 // locked-key hint, so the import can be retried once it's unlocked.
                 progress = PhotosImportProgress()
-                keyUnlocked = false
+                // The album may have changed during the wait: read both again, so
+                // the hint and the button say why.
+                await refreshAlbumAndKeyState()
                 isProcessing = false
                 return
             } catch {

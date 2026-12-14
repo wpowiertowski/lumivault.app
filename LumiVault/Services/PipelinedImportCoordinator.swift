@@ -289,7 +289,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // record's key, so it runs whenever any key is unlocked, even when this import
         // leaves its new photos unencrypted (an album that isn't encrypted taking a
         // photo archived encrypted elsewhere). Skipped, that photo was left out.
-        let runsEncryptionStage = encKey != nil || !encKeys.isEmpty
+        let runsEncryptionStage = !encKeys.isEmpty   // this Mac's key is among them when unlocked
         let needsPAR2 = settings.generatePAR2
         let needsUpload = settings.uploadToB2 && settings.b2Credentials != nil
 
