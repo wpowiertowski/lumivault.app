@@ -305,7 +305,7 @@ struct AlbumResyncSheet: View {
                     // Checked here too, before `resyncStarted`: refused, it changed
                     // nothing and there is nothing to push.
                     if settings.encryptFiles, !appliedDelta.added.isEmpty, await !encryptionService.isKeyAvailable {
-                        throw PipelinedImportCoordinator.EncryptionKeyLockedError(offersTurningOff: false)
+                        throw PipelinedImportCoordinator.EncryptionKeyLockedError()
                     }
                     let liveDelta = AlbumDelta(
                         added: appliedDelta.added,

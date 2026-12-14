@@ -38,6 +38,15 @@ struct PhotosImportSheet: View {
     @State private var pendingImports: [PendingAlbumImport] = []
     @State private var isComputingDates = false
     @State private var storageWarningAcknowledged = false
+    /// Read when the sheet opens and whenever its window comes back to the front
+    /// (the key is unlocked in the Settings window). Nil until read.
+    @State private var keyUnlocked: Bool?
+
+    /// Encryption is on for this import but the key is locked: held until it's
+    /// unlocked, never imported unencrypted.
+    private var waitingForKey: Bool {
+        settings.encryptFiles && keyUnlocked == false
+    }
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
 
@@ -138,7 +147,7 @@ struct PhotosImportSheet: View {
                     } else {
                         Button("Start Import") { startImport() }
                             .keyboardShortcut(.defaultAction)
-                            .disabled(settings.albumName.isEmpty)
+                            .disabled(settings.albumName.isEmpty || waitingForKey)
                             .accessibilityIdentifier("import.start")
                     }
 
@@ -148,7 +157,7 @@ struct PhotosImportSheet: View {
                     Button("Start Import") { startImport() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(isComputingDates || pendingImports.isEmpty
-                                  || pendingImports.contains(where: { $0.albumName.isEmpty }))
+                                  || pendingImports.contains(where: { $0.albumName.isEmpty }) || waitingForKey)
                         .accessibilityIdentifier("import.start")
 
                 case .importing:
@@ -163,6 +172,10 @@ struct PhotosImportSheet: View {
             .padding()
         }
         .frame(width: 600, height: 500)
+        .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            Task { keyUnlocked = await encryptionService.isKeyAvailable }
+        }
         .task(id: syncCoordinator.isCatalogPaused) {
             // Both after the launch load: the counts come from the catalog, and the
             // tracked ids from the store, which launch hydration may still be
@@ -301,7 +314,7 @@ struct PhotosImportSheet: View {
                     .padding(.horizontal)
             }
 
-            ImportSettingsView(settings: $settings, showAlbumDetails: !isMultiAlbum)
+            ImportSettingsView(settings: $settings, keyUnlocked: $keyUnlocked, showAlbumDetails: !isMultiAlbum)
         }
     }
 

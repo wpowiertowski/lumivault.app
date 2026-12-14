@@ -3,15 +3,14 @@ import SwiftData
 
 struct ImportSettingsView: View {
     @Binding var settings: ImportSettings
+    /// Whether the encryption key is unlocked, as the sheet last read it (nil
+    /// until read: the hint waits rather than flash "locked"). The sheet owns it
+    /// so its Start Import button and this hint agree.
+    @Binding var keyUnlocked: Bool?
     var showAlbumDetails: Bool = true
     @Query private var volumes: [VolumeRecord]
     @AppStorage("b2Enabled") private var b2Enabled = false
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
-    @Environment(\.encryptionService) private var encryptionService
-    /// The key is unlocked this session: set up but locked (after every launch),
-    /// an import offered "encrypted" stored the files unencrypted.
-    /// Nil until read: the hint waits for it rather than flash "locked".
-    @State private var keyUnlocked: Bool?
 
     @AppStorage("importFormat") private var defaultFormat = ImageFormat.original.rawValue
     @AppStorage("importJpegQuality") private var defaultJpegQuality = 0.85
@@ -21,8 +20,14 @@ struct ImportSettingsView: View {
     @AppStorage("importDetectNearDuplicates") private var defaultDetectNearDuplicates = true
     @AppStorage("importNearDuplicateThreshold") private var defaultNearDuplicateThreshold = Constants.Dedup.nearDuplicateThreshold
 
+    private var encryptionConfigured: Bool {
+        encryptionEnabled && EncryptionService.storedKeyId() != nil
+    }
+
+    /// The toggle can be changed only while the key is unlocked: with encryption
+    /// on and the key locked, an import stays encrypted and waits for the key.
     private var encryptionKeyAvailable: Bool {
-        encryptionEnabled && EncryptionService.storedKeyId() != nil && keyUnlocked == true
+        encryptionConfigured && keyUnlocked == true
     }
 
     var body: some View {
@@ -115,10 +120,12 @@ struct ImportSettingsView: View {
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.tertiary)
                 }
-                if !encryptionKeyAvailable, keyUnlocked != nil {
-                    Text(encryptionEnabled && EncryptionService.storedKeyId() != nil
-                         ? "The encryption key is locked: unlock it in Settings > Encryption to encrypt this import."
-                         : "Set up encryption passphrase in Settings > Encryption first.")
+                if encryptionConfigured, keyUnlocked == false {
+                    Text("The encryption key is locked: unlock it in Settings > Encryption to import.")
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.secondary)
+                } else if !encryptionConfigured {
+                    Text("Set up encryption passphrase in Settings > Encryption first.")
                         .font(Constants.Design.monoCaption)
                         .foregroundStyle(.secondary)
                 }
@@ -176,16 +183,6 @@ struct ImportSettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear { applyDefaults() }
-        .task {
-            let unlocked = await encryptionService.isKeyAvailable
-            keyUnlocked = unlocked
-            // Offered only with the key unlocked; a locked key never stays "on".
-            if unlocked, encryptionEnabled, EncryptionService.storedKeyId() != nil, !settings.encryptFiles {
-                settings.encryptFiles = true
-            } else if !unlocked, settings.encryptFiles {
-                settings.encryptFiles = false
-            }
-        }
     }
 
     private func applyDefaults() {
@@ -203,8 +200,10 @@ struct ImportSettingsView: View {
             settings.targetVolumeIDs = volumes.map(\.volumeID)
         }
 
-        // Enable encryption if key is configured
-        if !settings.encryptFiles && encryptionKeyAvailable {
+        // With encryption on, an import encrypts. While the key is locked the toggle
+        // can't be turned off, and the sheet holds Start Import until it's unlocked:
+        // it used to switch encryption off and import unencrypted.
+        if encryptionConfigured {
             settings.encryptFiles = true
         }
 

@@ -53,7 +53,9 @@ If you turn on encryption, the passphrase you enter is used to derive an AES-256
 
 - files larger than 2 GB (in practice, large videos) are archived unencrypted, and the app warns you when it happens;
 - a photo already archived unencrypted keeps its unencrypted copies when you add it to another album;
-- a Photos import lets you turn encryption off for that import. While your key is locked (after every launch, until you unlock it), the Photos import tells you so and offers only unencrypted imports; files you drag in and photos added by re-syncing an album are refused until you unlock it.
+- a Photos import lets you turn encryption off for that import, while your key is unlocked.
+
+While your key is locked (after every launch, until you unlock it), imports wait for you to unlock it. Nothing is archived unencrypted in its place.
 
 The catalog and the thumbnail cache are not encrypted.
 

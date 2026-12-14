@@ -613,8 +613,7 @@ struct PipelineOrchestrationTests {
 
     /// A resync that would add photos with encryption on and the key locked is
     /// refused before its removals: refused part-way, it deleted photos and then
-    /// couldn't add the ones it was asked to. Its message offers no per-import
-    /// toggle, since a resync has none.
+    /// couldn't add the ones it was asked to.
     @Test func aResyncThatWouldEncryptWithTheKeyLockedRemovesNothing() async throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
@@ -626,14 +625,13 @@ struct PipelineOrchestrationTests {
 
         var settings = h.settings(albumName: "Trip")
         settings.applyArchiveDefaults(b2Enabled: false, b2Credentials: nil, encryptionEnabled: true, hasEncryptionKey: true)
-        let refusal = await #expect(throws: PipelinedImportCoordinator.EncryptionKeyLockedError.self) {
+        await #expect(throws: PipelinedImportCoordinator.EncryptionKeyLockedError.self) {
             try await coordinator.resyncAlbum(
                 albumRecord: trip,
                 delta: AlbumDelta(added: [PHAsset()], removed: [image], untrackable: [], albumMissing: false),
                 settings: settings, modelContext: h.context, progress: h.progress
             )
         }
-        #expect(refusal?.offersTurningOff == false)
         #expect(try h.records().first?.albums.map(\.name) == ["Trip"], "the removal ran before the refusal")
     }
 
@@ -1620,10 +1618,11 @@ struct ArchiveDefaultsTests {
         #expect(!applied(b2Enabled: false, creds: nil, encryptionEnabled: false, hasKey: true).encryptFiles)
     }
 
-    @Test func lockedKeyMessageOffersNoPerImportToggleWhereThereIsNone() {
-        let formless = PipelinedImportCoordinator.EncryptionKeyLockedError(offersTurningOff: false)
-        #expect(formless.errorDescription?.contains("turn encryption off for this import") == false)
-        #expect(PipelinedImportCoordinator.EncryptionKeyLockedError().errorDescription?
-            .contains("turn encryption off for this import") == true)
+    /// No import can be switched to unencrypted while the key is locked, so the
+    /// refusal never suggests it.
+    @Test func lockedKeyMessageSaysToUnlock() {
+        let message = PipelinedImportCoordinator.EncryptionKeyLockedError().errorDescription ?? ""
+        #expect(message.contains("Unlock it in Settings > Encryption"))
+        #expect(!message.contains("turn encryption off"))
     }
 }

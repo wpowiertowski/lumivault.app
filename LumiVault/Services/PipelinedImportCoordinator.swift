@@ -175,7 +175,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
     ) async throws {
         // Before any export from Photos (an iCloud download, maybe), not after.
         if settings.encryptFiles, await !encryptionService.isKeyAvailable {
-            throw EncryptionKeyLockedError(offersTurningOff: settings.offersEncryptionChoice)
+            throw EncryptionKeyLockedError()
         }
         let staging = try makeStagingDirectory()
         defer { try? FileManager.default.removeItem(at: staging) }
@@ -278,7 +278,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // Asked to encrypt with the key locked: refused, not imported unencrypted
         // (it did that silently, while the user believed the files encrypted).
         if settings.encryptFiles && !encryptionKeyAvailable {
-            throw EncryptionKeyLockedError(offersTurningOff: settings.offersEncryptionChoice)
+            throw EncryptionKeyLockedError()
         }
         let needsEncryption = settings.encryptFiles && encryptionKeyAvailable
         let needsPAR2 = settings.generatePAR2
@@ -782,7 +782,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         // Before the removals: refused part-way, a resync deleted photos and then
         // couldn't add the ones it was asked to.
         if settings.encryptFiles, !delta.added.isEmpty, await !encryptionService.isKeyAvailable {
-            throw EncryptionKeyLockedError(offersTurningOff: settings.offersEncryptionChoice)
+            throw EncryptionKeyLockedError()
         }
         // Inherit album coordinates so the catalog sink updates the existing
         // AlbumRecord rather than creating a new one.
@@ -1073,16 +1073,11 @@ class PipelinedImportCoordinator: @unchecked Sendable {
         return filename
     }
 
+    /// With encryption on, every import is encrypted or refused: none can be
+    /// switched to unencrypted while the key is locked.
     struct EncryptionKeyLockedError: LocalizedError {
-        /// False where the import has no encryption option of its own (files you
-        /// drag in, album re-syncs): encryption follows the setting there.
-        var offersTurningOff = true
-
         var errorDescription: String? {
-            offersTurningOff
-                ? "This import is set to encrypt, but the encryption key is locked. Unlock it in Settings > Encryption, "
-                    + "or turn encryption off for this import."
-                : "Encryption is on, but the encryption key is locked. Unlock it in Settings > Encryption, then try again."
+            "Encryption is on, but the encryption key is locked. Unlock it in Settings > Encryption, then try again."
         }
     }
 
