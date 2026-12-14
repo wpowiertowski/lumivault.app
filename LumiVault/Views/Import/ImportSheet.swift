@@ -14,6 +14,9 @@ struct ImportSheet: View {
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
     /// Asking how to store files added to an encrypted album, with encryption off.
     @State private var askingEncryption = false
+    /// Why the last import was refused before it started (key locked, or the album
+    /// turned encrypted while it waited): shown with the chosen files.
+    @State private var refusal: String?
     /// Read when the sheet opens and whenever its window comes back to the front
     /// (the key is unlocked in the Settings window); the import checks again.
     @State private var keyUnlocked: Bool?
@@ -98,6 +101,11 @@ struct ImportSheet: View {
                 progressView
             } else {
                 dropZone
+                if let refusal {
+                    Text(refusal)
+                        .font(Constants.Design.monoCaption)
+                        .foregroundStyle(.orange)
+                }
                 Group {
                     switch encryptionDecision {
                     case .encrypt where keyUnlocked == false:
@@ -134,8 +142,7 @@ struct ImportSheet: View {
                     Button("Import \(selectedURLs.count) Files") {
                         switch encryptionDecision {
                         case .ask: askingEncryption = true
-                        case .encrypt: startImport(encrypt: true)
-                        case .plaintext: startImport(encrypt: false)
+                        case .encrypt, .plaintext: startImport(answer: nil)
                         }
                     }
                         .keyboardShortcut(.defaultAction)
@@ -152,8 +159,8 @@ struct ImportSheet: View {
         .padding(24)
         .frame(width: 480, height: 360)
         .confirmationDialog("This album is encrypted", isPresented: $askingEncryption) {
-            Button("Encrypt New Files") { startImport(encrypt: true) }
-            Button("Add Unencrypted") { startImport(encrypt: false) }
+            Button("Encrypt New Files") { startImport(answer: true) }
+            Button("Add Unencrypted") { startImport(answer: false) }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Encryption is off by default, but this album's photos are encrypted. Encrypt the new files too "
@@ -302,9 +309,12 @@ struct ImportSheet: View {
         }
     }
 
-    /// `encrypt`: the default, or the answer when asked about an encrypted album.
-    /// The pipeline refuses an import that is to encrypt while the key is locked.
-    private func startImport(encrypt: Bool) {
+    /// `answer`: whether to encrypt, when asked about an encrypted album (nil if not
+    /// asked). Decided after the catalog wait (`ImportSettings.encryptsAdditions`):
+    /// a sync may have changed the album or the default meanwhile. The pipeline
+    /// refuses an import that is to encrypt while the key is locked.
+    private func startImport(answer: Bool?) {
+        refusal = nil
         isProcessing = true
 
         let creds = b2Credentials
@@ -318,7 +328,6 @@ struct ImportSheet: View {
         importSettings.generatePAR2 = true
         importSettings.detectNearDuplicates = true
         importSettings.applyArchiveDefaults(b2Enabled: b2Enabled, b2Credentials: creds)
-        importSettings.encryptFiles = encrypt
         importSettings.targetVolumeIDs = volumeIDs
         importSettings.imageFormat = .original
         importSettings.maxDimension = .original
@@ -344,9 +353,17 @@ struct ImportSheet: View {
                     progress.waitingForCatalog = true
                 }) {
                     progress.waitingForCatalog = false
+                    let target = AlbumRecord.existing(name: importSettings.albumName, year: importSettings.year,
+                                                      month: importSettings.month, day: importSettings.day, in: ctx)
+                    guard let encrypt = ImportSettings.encryptsAdditions(
+                        importEncrypts: ImportSettings.encryptsByDefault,
+                        albumEncrypted: target?.photosEncryption, answer: answer
+                    ) else { throw PipelinedImportCoordinator.AlbumNowEncryptedError() }
+                    var settings = importSettings
+                    settings.encryptFiles = encrypt
                     try await coordinator.importFiles(
                         urls: urls,
-                        settings: importSettings,
+                        settings: settings,
                         modelContext: ctx,
                         progress: progress
                     )
@@ -360,9 +377,16 @@ struct ImportSheet: View {
                 // returns normally and pushes above), so there is nothing to push.
                 progress.phase = .failed
                 progress.errors.append("Import cancelled")
-            } catch is PipelinedImportCoordinator.EncryptionKeyLockedError {
-                // Refused before any work: back to the chosen files, with the
-                // locked-key hint, so the import can be retried once it's unlocked.
+            } catch let error as PipelinedImportCoordinator.AlbumNowEncryptedError {
+                refusal = error.localizedDescription
+                progress = PhotosImportProgress()
+                await refreshAlbumAndKeyState()
+                isProcessing = false
+                return
+            } catch let error as PipelinedImportCoordinator.EncryptionKeyLockedError {
+                // Refused before any work: back to the chosen files, saying why, so
+                // the import can be retried once the key is unlocked.
+                refusal = error.localizedDescription
                 progress = PhotosImportProgress()
                 // The album may have changed during the wait: read both again, so
                 // the hint and the button say why.

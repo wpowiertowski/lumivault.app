@@ -1754,7 +1754,7 @@ struct ArchiveDefaultsTests {
         photos[1].isEncrypted = false
         #expect(trip.photosEncryption == false)
         for small in photos[0...1] { small.sizeBytes = Constants.Media.encryptionSizeLimit + 1 }
-        #expect(trip.photosEncryption == nil, "only big files: the album takes the setting")
+        #expect(trip.photosEncryption == nil, "only big files: the album has no encryption of its own")
     }
 
     /// Photos filed in other albums too keep the encryption they were first
@@ -1806,6 +1806,22 @@ struct ArchiveDefaultsTests {
         #expect(ImportSettings.encryptionDecision(importEncrypts: false, albumEncrypted: nil) == D.plaintext)
         #expect(ImportSettings.encryptionDecision(importEncrypts: false, albumEncrypted: false) == D.plaintext)
         #expect(ImportSettings.encryptionDecision(importEncrypts: false, albumEncrypted: true) == D.ask)
+    }
+
+    /// Decided again after the catalog wait. An encrypted import, or a "yes" when
+    /// asked, encrypts; a "no" adds unencrypted. An album a sync turned encrypted
+    /// while an unencrypted import waited, with nobody asked, is refused rather
+    /// than given plaintext without a word.
+    @Test func additionsAreDecidedAgainAfterTheWait() {
+        let decide = ImportSettings.encryptsAdditions
+        #expect(decide(true, true, nil) == true)
+        #expect(decide(true, false, false) == true, "with the default on, everything is encrypted")
+        #expect(decide(false, true, true) == true)
+        #expect(decide(false, false, true) == true, "a yes holds even if the album changed")
+        #expect(decide(false, true, false) == false)
+        #expect(decide(false, nil, nil) == false)
+        #expect(decide(false, false, nil) == false)
+        #expect(decide(false, true, nil) == nil, "an album turned encrypted got plaintext without asking")
     }
 
     @Test func lockedKeyMessageSaysToUnlock() {

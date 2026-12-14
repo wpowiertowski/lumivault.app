@@ -128,7 +128,7 @@ struct ImportSettingsView: View {
                 if !encryptionKeyAvailable, keyUnlocked != nil {
                     Text(EncryptionService.storedKeyId() == nil
                          ? "Set up an encryption passphrase in Settings > Encryption to encrypt imports."
-                         : encryptionConfigured
+                         : encryptionConfigured || settings.encryptFiles
                             ? "Encryption is on, but the key is locked: unlock it in Settings > Encryption to import."
                             : "The encryption key is locked, so this import is stored unencrypted.")
                         .font(Constants.Design.monoCaption)

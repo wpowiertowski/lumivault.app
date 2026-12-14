@@ -188,7 +188,8 @@ struct EncryptionSettingsView: View {
                 // passphrase change on another Mac): it becomes this Mac's own.
                 let unlocked = await unlock(with: entered, adoptingIfNoOwn: true)
                 if !unlocked.isEmpty {
-                    encryptionEnabled = true
+                    // Joining the other Macs' key keeps their encryption default (just
+                    // synced): set here, it turned a default they'd switched off back on.
                     passphrase = ""
                     confirmPassphrase = ""
                     successMessage = "Your other Macs' encryption key is unlocked here too."
@@ -223,8 +224,8 @@ struct EncryptionSettingsView: View {
                                                     ownKeyId: EncryptionService.storedKeyId(),
                                                     adoptingIfNoOwn: adoptingIfNoOwn)
         if let adopted = result.adoptedOwn {
+            // Not the encryption default: that's the user's, synced from the other Macs.
             EncryptionService.adoptOwnIdentity(adopted)
-            encryptionEnabled = true
         }
         return result.unlocked
     }

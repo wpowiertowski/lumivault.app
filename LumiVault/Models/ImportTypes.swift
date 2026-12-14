@@ -83,6 +83,19 @@ struct ImportSettings: Sendable {
         if importEncrypts { return .encrypt }
         return albumEncrypted == true ? .ask : .plaintext
     }
+
+    /// Decided again after the catalog wait, when a sync may have changed the
+    /// album or the default: whether to encrypt photos added to it, given this
+    /// import's encryption (the default or the switch, read now), whether the
+    /// album's photos are encrypted now, and the answer if the user was asked
+    /// (nil if not). Nil means refuse: the album holds encrypted photos and nobody
+    /// was asked. Decided only before the wait, an album a sync turned encrypted
+    /// meanwhile got plaintext added without a word.
+    nonisolated static func encryptsAdditions(importEncrypts: Bool, albumEncrypted: Bool?, answer: Bool?) -> Bool? {
+        if importEncrypts || answer == true { return true }
+        if albumEncrypted == true, answer == nil { return nil }
+        return false
+    }
 }
 
 enum PipelineHealth: Sendable, Equatable {

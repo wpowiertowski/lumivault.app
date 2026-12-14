@@ -91,7 +91,7 @@ struct PhotosImportSheet: View {
         if !newAlbumsEncrypt(keyUnlocked: keyUnlocked), encryptedTargetCount > 0 {
             askingEncryption = true
         } else {
-            startImport(encryptEncryptedAlbums: false)
+            startImport(answer: nil)
         }
     }
 
@@ -219,21 +219,22 @@ struct PhotosImportSheet: View {
             .padding()
         }
         .frame(width: 600, height: 500)
-        .confirmationDialog(encryptedTargetCount == 1 ? "This album is encrypted" : "Some albums are encrypted",
+        .confirmationDialog(isMultiAlbum ? "Some albums are encrypted" : "This album is encrypted",
                             isPresented: $askingEncryption) {
-            Button("Encrypt New Photos") { startImport(encryptEncryptedAlbums: true) }
-            Button("Add Unencrypted") { startImport(encryptEncryptedAlbums: false) }
+            Button("Encrypt New Photos") { startImport(answer: true) }
+            Button("Add Unencrypted") { startImport(answer: false) }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text((isMultiAlbum
-                  ? "\(encryptedTargetCount) of these albums hold encrypted photos, but this import isn't encrypted."
+                  ? "\(encryptedTargetCount) of these albums \(encryptedTargetCount == 1 ? "holds" : "hold") encrypted photos, but this import isn't encrypted."
                   : "This album's photos are encrypted, but this import isn't.")
                  + " Encrypt the new photos in \(isMultiAlbum ? "those albums" : "it") too (the key must be "
                  + "unlocked), or add them unencrypted?")
         }
         .task { keyUnlocked = await encryptionService.isKeyAvailable }
-        // The settings form forces new albums back to encrypted when the key locks,
-        // but it isn't on screen during Confirm Dates: so here too.
+        // With encryption on by default, the settings form turns the import back to
+        // encrypted when the key locks, but it isn't on screen during Confirm Dates:
+        // so here too.
         .onChange(of: keyUnlocked) { _, unlocked in
             if unlocked == false, encryptionEnabled, EncryptionService.storedKeyId() != nil {
                 settings.encryptFiles = true
@@ -751,10 +752,12 @@ struct PhotosImportSheet: View {
         pendingImports = built
     }
 
-    /// `encryptEncryptedAlbums`: the answer when asked about albums whose photos
-    /// are encrypted, for an import that isn't. The pipeline refuses an album that
-    /// is to encrypt while the key is locked, before any export.
-    private func startImport(encryptEncryptedAlbums: Bool) {
+    /// `answer`: whether to encrypt, when asked about albums whose photos are
+    /// encrypted for an import that isn't (nil if not asked). Each album is decided
+    /// after the catalog wait (`ImportSettings.encryptsAdditions`): one that a sync
+    /// turned encrypted meanwhile, with nobody asked, is refused. The pipeline
+    /// refuses an album that is to encrypt while the key is locked, before any export.
+    private func startImport(answer: Bool?) {
         guard !selectedAlbumIds.isEmpty else { return }
         showGamesOffer = false
         showingGames = false
@@ -803,12 +806,15 @@ struct PhotosImportSheet: View {
                             albumSettings.year = pending.year
                             albumSettings.month = pending.month
                             albumSettings.day = pending.day
-                            albumSettings.encryptFiles = encryptsImport
-                                || (encryptEncryptedAlbums && albumEncryption(of: pending) == true)
 
                             progress.beginAlbum()
 
                             do {
+                                guard let encrypt = ImportSettings.encryptsAdditions(
+                                    importEncrypts: encryptsImport, albumEncrypted: albumEncryption(of: pending),
+                                    answer: answer
+                                ) else { throw PipelinedImportCoordinator.AlbumNowEncryptedError() }
+                                albumSettings.encryptFiles = encrypt
                                 try await coordinator.importAlbum(
                                     photosAlbumId: pending.id,
                                     settings: albumSettings,
@@ -843,9 +849,12 @@ struct PhotosImportSheet: View {
                         progress.beginAlbum()
 
                         var albumSettings = settings
-                        albumSettings.encryptFiles = encryptsImport
-                            || (encryptEncryptedAlbums && lookUpSingleAlbumEncryption() == true)
                         do {
+                            guard let encrypt = ImportSettings.encryptsAdditions(
+                                importEncrypts: encryptsImport, albumEncrypted: lookUpSingleAlbumEncryption(),
+                                answer: answer
+                            ) else { throw PipelinedImportCoordinator.AlbumNowEncryptedError() }
+                            albumSettings.encryptFiles = encrypt
                             try await coordinator.importAlbum(
                                 photosAlbumId: albumId,
                                 settings: albumSettings,
