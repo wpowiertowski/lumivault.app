@@ -1076,7 +1076,7 @@ class PipelinedImportCoordinator: @unchecked Sendable {
 
     /// An unencrypted import into an album that holds encrypted photos, with
     /// nobody asked how to store the new ones: a sync brought them, or turned the
-    /// default off, while the import waited.
+    /// default off, after the question would have been asked.
     struct AlbumNowEncryptedError: LocalizedError {
         var errorDescription: String? {
             "This album holds encrypted photos, and this import isn't encrypted. "

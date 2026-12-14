@@ -232,14 +232,14 @@ struct PhotosImportSheet: View {
                  + "unlocked), or add them unencrypted?")
         }
         .task { keyUnlocked = await encryptionService.isKeyAvailable }
-        // With encryption on by default, the settings form turns the import back to
-        // encrypted when the key locks, but it isn't on screen during Confirm Dates:
-        // so here too.
         // The default changed (in Settings, or synced from another Mac) while the
         // sheet is open: the switch follows it.
         .onChange(of: encryptionEnabled) { _, enabled in
             settings.encryptFiles = enabled && EncryptionService.storedKeyId() != nil
         }
+        // With encryption on by default, the settings form turns the import back to
+        // encrypted when the key locks, but it isn't on screen during Confirm Dates:
+        // so here too.
         .onChange(of: keyUnlocked) { _, unlocked in
             if unlocked == false, encryptionEnabled, EncryptionService.storedKeyId() != nil {
                 settings.encryptFiles = true
