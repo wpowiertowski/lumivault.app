@@ -18,8 +18,24 @@ MINIMUM="${1:-0}"
 # hardcoded path made this report "no profdata — run swift test first" when
 # coverage had just been generated.
 BIN_DIR="$(swift build --show-bin-path)"
-BIN="$BIN_DIR/LumiVaultPackageTests.xctest/Contents/MacOS/LumiVaultPackageTests"
 PROF="$BIN_DIR/codecov/default.profdata"
+
+# The test bundle's name depends on the toolchain: SwiftPM up to Xcode 26 builds
+# `LumiVaultPackageTests.xctest`; Xcode 27's builds one per test target,
+# `LumiVaultTests.xctest`. CI runs both (GitHub's macos-26 runner, and the shared
+# Mac mini on Xcode 27.2).
+BIN=""
+for name in LumiVaultPackageTests LumiVaultTests; do
+  candidate="$BIN_DIR/$name.xctest/Contents/MacOS/$name"
+  if [ -f "$candidate" ]; then
+    BIN="$candidate"
+    break
+  fi
+done
+if [ -z "$BIN" ]; then
+  echo "::error::No test bundle in $BIN_DIR — run 'swift test --enable-code-coverage' first"
+  exit 1
+fi
 
 if [ ! -f "$PROF" ]; then
   echo "::error::No profdata at $PROF — run 'swift test --enable-code-coverage' first"
