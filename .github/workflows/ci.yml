@@ -94,6 +94,9 @@ jobs:
     name: SwiftPM Tests + Coverage
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    # The self-hosted VM serves LumiVault and HealthLoom one job at a time: a hang
+    # holds up both until this fires (normally ~1.5 min). GitHub's default is 6 hours.
+    timeout-minutes: 20
     env:
       XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
@@ -152,6 +155,9 @@ jobs:
     name: Xcode Build, Tests + Archive
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    # The self-hosted VM serves LumiVault and HealthLoom one job at a time: a hang
+    # holds up both until this fires (normally ~4 min; UI test retries can double that step). GitHub's default is 6 hours.
+    timeout-minutes: 45
     env:
       XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
