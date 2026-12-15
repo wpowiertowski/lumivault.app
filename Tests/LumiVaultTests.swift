@@ -4925,9 +4925,11 @@ struct ThumbnailCacheTests {
             #expect(CGImageDestinationFinalize(dest))
 
             let loaded = try #require(await service.thumbnail(for: sha, size: size))
-            let rep = try #require(loaded.representations.first)
-            #expect(rep.pixelsWide == dims.0)
-            #expect(rep.pixelsHigh == dims.1)
+            // The service sizes the image from the decoded pixels. Not the snapshot
+            // representation's pixel count: AppKit makes that at the main screen's
+            // backing scale, so on a 2x screen (Retina, or CI's virtual display) a
+            // 256x192 thumbnail's representation is 512x384.
+            #expect(loaded.size == NSSize(width: dims.0, height: dims.1))
 
             // Second read comes from the memory cache, not a fresh decode.
             let again = await service.thumbnail(for: sha, size: size)
