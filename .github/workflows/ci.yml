@@ -79,10 +79,85 @@ jobs:
           echo "mac=$mac" >> "$GITHUB_OUTPUT"
           echo "xcode=$xcode" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build (macOS)
+  # Two jobs on the Mac rather than six: the self-hosted runner takes one job at a
+  # time, alternating with HealthLoom's, and every job pays a turn in that queue, a
+  # fresh VM, a checkout and a cold build. Six jobs also compiled the same Debug app
+  # three times and ran the SwiftPM suite twice.
+
+  # SwiftPM: one `swift test` run serves both the tests and the coverage gate.
+  #
+  # `swift test` and `xcodebuild test` compile the app target under different
+  # isolation defaults (SwiftPM applies Package.swift's `.defaultIsolation`;
+  # Xcode needs the explicit OTHER_SWIFT_FLAGS in project.yml), so both run: this
+  # job, and the Xcode job below. Running only this one is what let #54 reach users.
+  swiftpm:
+    name: SwiftPM Tests + Coverage
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    # The self-hosted VM serves LumiVault and HealthLoom one job at a time: a hang
+    # holds up both until this fires (normally ~1.5 min). GitHub's default is 6 hours.
+    timeout-minutes: 20
+    env:
+      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Cache SwiftPM
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-
+
+      - name: Select Xcode ${{ env.XCODE_VERSION }}
+        run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+
+      # `xcode-select -s` succeeding is not proof the pinned version is active —
+      # a runner-image change can leave us silently on a different toolchain,
+      # which is how the Xcode Cloud data-race errors in #25 and #43 reached
+      # main while local Xcode and GH CI both stayed green.
+      - name: Verify Xcode version
+        run: |
+          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
+          echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
+          if [ "$actual" != "$XCODE_VERSION" ]; then
+            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
+            exit 1
+          fi
+
+      # Coverage from SwiftPM rather than xcodebuild on purpose: xcodebuild launches
+      # the app as a test host, so view code registers as partly covered by the
+      # launch alone and the figure drifts between runs. SwiftPM links the library
+      # with no host and reports only what the tests actually drive.
+      - name: Run tests with coverage
+        run: swift test --enable-code-coverage
+
+      # The headline coverage number is dominated by ~16,000 lines of SwiftUI view
+      # code that unit tests do not reach, so it moves for reasons unrelated to test
+      # quality — adding a settings screen lowers it. This gates the part unit tests
+      # are responsible for instead. The floor is a couple of points below the
+      # current figure so ordinary churn does not redden unrelated PRs, while a real
+      # regression (a deleted suite, a stubbed-out test) still fails the build.
+      - name: Enforce non-view coverage floor
+        run: ./Scripts/coverage-gate.sh 58
+
+  # Xcode: one Debug build-for-testing, then the unit and UI tests run against it
+  # without rebuilding, then the Release archive. The test and archive steps run
+  # even when an earlier one fails (`!cancelled()`), so one failure doesn't hide
+  # the others' results.
+  xcode:
+    name: Xcode Build, Tests + Archive
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    # The self-hosted VM serves LumiVault and HealthLoom one job at a time: a hang
+    # holds up both until this fires (normally ~4 min; UI test retries can double that step). GitHub's default is 6 hours.
+    timeout-minutes: 45
     env:
       XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
@@ -109,6 +184,7 @@ jobs:
       # which is how the Xcode Cloud data-race errors in #25 and #43 reached
       # main while local Xcode and GH CI both stayed green.
       - name: Verify Xcode version
+        id: verify
         run: |
           actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
           echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
@@ -117,16 +193,19 @@ jobs:
             exit 1
           fi
 
-      - name: Build macOS target
+      # Builds the app and both test bundles once. The LumiVault scheme's test
+      # action includes LumiVaultUITests (project.yml), so this compiles that target
+      # too and catches the Sendable/toolchain drift that broke #25 and #43 — which
+      # only ever showed up as a compile error.
+      - name: Build for testing (Debug)
+        id: build
         run: |
           set -o pipefail
-          xcodebuild \
+          xcodebuild build-for-testing \
             -project LumiVault.xcodeproj \
             -scheme LumiVault \
-            -destination "generic/platform=macOS" \
-            -configuration Debug \
-            CODE_SIGNING_ALLOWED=NO \
-            build | tee build.log
+            -destination 'platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO | tee build.log
 
       # Guards the root cause of #54: this toolchain silently ignores the
       # SWIFT_DEFAULT_ISOLATION build setting — it never reaches the compiler as
@@ -147,114 +226,57 @@ jobs:
           fi
           echo "OK: -default-isolation MainActor present in the compile invocation."
 
-  test:
-    name: Unit Tests
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
-    env:
-      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Cache SwiftPM
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.swiftpm
-            ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-${{ hashFiles('Package.resolved', 'Package.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-
-            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-
-
-      - name: Select Xcode ${{ env.XCODE_VERSION }}
-        run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-
-      - name: Verify Xcode version
+      - name: Unit tests (Xcode)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
-          echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
-          if [ "$actual" != "$XCODE_VERSION" ]; then
-            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
-            exit 1
-          fi
-
-      - name: Run tests (SwiftPM)
-        run: swift test
-
-  # `swift test` and `xcodebuild test` compile the app target under different
-  # isolation defaults (SwiftPM applies Package.swift's `.defaultIsolation`;
-  # Xcode needs the explicit OTHER_SWIFT_FLAGS in project.yml). Running only the
-  # former is what let #54 reach users. This job exercises the suite through the
-  # same toolchain that builds the shipped app.
-  xcode-test:
-    name: Unit Tests (Xcode)
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
-    env:
-      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Select Xcode ${{ env.XCODE_VERSION }}
-        run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-
-      - name: Verify Xcode version
-        run: |
-          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
-          if [ "$actual" != "$XCODE_VERSION" ]; then
-            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
-            exit 1
-          fi
-
-      # UI tests need a real app launch and are unreliable headless (see
-      # TEST-PLAN.md), so `-only-testing` runs just the unit bundle. It does not
-      # narrow the *build*: the LumiVault scheme's test action includes
-      # LumiVaultUITests (project.yml), so this step still compiles that target
-      # and catches the Sendable/toolchain drift that broke #25 and #43 — which
-      # only ever showed up as a compile error. A separate `build-for-testing`
-      # step for the same scheme would rebuild everything for no extra coverage.
-      - name: Run unit tests
-        run: |
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project LumiVault.xcodeproj \
             -scheme LumiVault \
             -destination 'platform=macOS' \
             -only-testing:LumiVaultTests \
             CODE_SIGNING_ALLOWED=NO
 
-  # Debug-only builds let `-O`-specific diagnostics reach Xcode Cloud first.
-  # The Makefile already archives Release locally; mirror it here.
-  release-archive:
-    name: Release Archive
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
-    env:
-      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Select Xcode ${{ env.XCODE_VERSION }}
-        run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-
-      # This job exists to match the toolchain Xcode Cloud ships with, so an
-      # unnoticed toolchain swap here defeats its entire purpose.
-      - name: Verify Xcode version
+      # UI tests gate. They were informational while five of them were red for
+      # reasons that had nothing to do with the app — assertions that depended on
+      # the developer's own UserDefaults, and window lookups by a title macOS does
+      # not use. A job nobody has to fix is a job nobody fixes, so it blocks now.
+      #
+      # `-retry-tests-on-failure -test-iterations 2` keeps a genuine regression
+      # failing while absorbing a single XCUIAutomation flake. Note the runner needs
+      # automation/accessibility permission; without it the run dies with "Timed
+      # out while enabling automation mode" before a single assertion — see
+      # TEST-PLAN.md.
+      - name: UI tests
+        id: ui
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
-          echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
-          if [ "$actual" != "$XCODE_VERSION" ]; then
-            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
-            exit 1
-          fi
+          set -o pipefail
+          xcodebuild test-without-building \
+            -project LumiVault.xcodeproj \
+            -scheme LumiVault \
+            -destination 'platform=macOS' \
+            -only-testing:LumiVaultUITests \
+            -resultBundlePath UITests.xcresult \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            CODE_SIGNING_ALLOWED=NO
 
+      # The accessibility hierarchy that explains a UI failure lives in the result
+      # bundle, and discarding it is what turned a one-run diagnosis into a week of
+      # guessing from timing lines.
+      - name: Upload UI test result bundle
+        if: ${{ !cancelled() && steps.ui.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-test-results
+          path: UITests.xcresult
+          retention-days: 7
+
+      # Debug-only builds let `-O`-specific diagnostics reach Xcode Cloud first.
+      # The Makefile already archives Release locally; mirror it here. Runs even if
+      # the Debug build or tests failed: it's an independent Release build.
       - name: Archive (Release)
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         run: |
           xcodebuild archive \
             -project LumiVault.xcodeproj \
@@ -336,99 +358,3 @@ jobs:
             exit 1
           fi
           echo "OK: committed project matches project.yml."
-
-
-  # The headline coverage number is dominated by ~16,000 lines of SwiftUI view
-  # code that unit tests do not reach, so it moves for reasons unrelated to test
-  # quality — adding a settings screen lowers it. This job gates the part unit
-  # tests are responsible for instead. Floor is set a couple of points below the
-  # current figure so ordinary churn does not redden unrelated PRs, while a real
-  # regression (a deleted suite, a stubbed-out test) still fails the build.
-  coverage:
-    name: Coverage (non-view floor)
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
-    env:
-      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Select Xcode ${{ env.XCODE_VERSION }}
-        run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-
-      - name: Verify Xcode version
-        run: |
-          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
-          echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
-          if [ "$actual" != "$XCODE_VERSION" ]; then
-            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
-            exit 1
-          fi
-
-      # SwiftPM rather than xcodebuild on purpose: xcodebuild launches the app as
-      # a test host, so view code registers as partly covered by the launch alone
-      # and the figure drifts between runs. SwiftPM links the library with no
-      # host and reports only what the tests actually drive.
-      - name: Run tests with coverage
-        run: swift test --enable-code-coverage
-
-      - name: Enforce non-view coverage floor
-        run: ./Scripts/coverage-gate.sh 58
-
-  # UI tests gate. They were informational while five of them were red for reasons
-  # that had nothing to do with the app — assertions that depended on the
-  # developer's own UserDefaults, and window lookups by a title macOS does not use.
-  # A job nobody has to fix is a job nobody fixes, so it blocks now.
-  #
-  # `-retry-tests-on-failure -test-iterations 2` keeps a genuine regression failing
-  # while absorbing a single XCUIAutomation flake. Note the runner needs
-  # automation/accessibility permission; without it the run dies with "Timed out
-  # while enabling automation mode" before a single assertion — see TEST-PLAN.md.
-  ui-test:
-    name: UI Tests
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
-    env:
-      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Select Xcode ${{ env.XCODE_VERSION }}
-        run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
-
-      - name: Verify Xcode version
-        run: |
-          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
-          echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
-          if [ "$actual" != "$XCODE_VERSION" ]; then
-            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
-            exit 1
-          fi
-
-      - name: Run UI tests
-        run: |
-          set -o pipefail
-          xcodebuild test \
-            -project LumiVault.xcodeproj \
-            -scheme LumiVault \
-            -destination 'platform=macOS' \
-            -only-testing:LumiVaultUITests \
-            -resultBundlePath UITests.xcresult \
-            -retry-tests-on-failure \
-            -test-iterations 2 \
-            CODE_SIGNING_ALLOWED=NO
-
-      # The accessibility hierarchy that explains a UI failure lives in the result
-      # bundle, and discarding it is what turned a one-run diagnosis into a week of
-      # guessing from timing lines.
-      - name: Upload result bundle
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-test-results
-          path: UITests.xcresult
-          retention-days: 7
