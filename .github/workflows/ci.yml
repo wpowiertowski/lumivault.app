@@ -120,7 +120,6 @@ jobs:
       # which is how the Xcode Cloud data-race errors in #25 and #43 reached
       # main while local Xcode and GH CI both stayed green.
       - name: Verify Xcode version
-        id: verify
         run: |
           actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
           echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
@@ -136,6 +135,12 @@ jobs:
       - name: Run tests with coverage
         run: swift test --enable-code-coverage
 
+      # The headline coverage number is dominated by ~16,000 lines of SwiftUI view
+      # code that unit tests do not reach, so it moves for reasons unrelated to test
+      # quality — adding a settings screen lowers it. This gates the part unit tests
+      # are responsible for instead. The floor is a couple of points below the
+      # current figure so ordinary churn does not redden unrelated PRs, while a real
+      # regression (a deleted suite, a stubbed-out test) still fails the build.
       - name: Enforce non-view coverage floor
         run: ./Scripts/coverage-gate.sh 58
 
@@ -347,11 +352,3 @@ jobs:
             exit 1
           fi
           echo "OK: committed project matches project.yml."
-
-
-  # The headline coverage number is dominated by ~16,000 lines of SwiftUI view
-  # code that unit tests do not reach, so it moves for reasons unrelated to test
-  # quality — adding a settings screen lowers it. This job gates the part unit
-  # tests are responsible for instead. Floor is set a couple of points below the
-  # current figure so ordinary churn does not redden unrelated PRs, while a real
-  # regression (a deleted suite, a stubbed-out test) still fails the build.
