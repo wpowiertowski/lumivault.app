@@ -42,9 +42,14 @@ permissions:
 jobs:
   # Picks the runner for the macOS jobs, in one place. The repo variable MAC_RUNNER
   # (a JSON array of labels, e.g. ["self-hosted","xcode-27-local"]) sends them to the
-  # owner's Mac mini, but only for the repo's own runs: a fork's PR always takes the
-  # fallback, so fork code never runs on the owner's hardware (the repo is public).
-  # Unset MAC_RUNNER to send everything back to GitHub's runners.
+  # owner's Mac mini for the repo's own runs only (a push, or a PR from a branch
+  # here); a fork's PR takes GitHub's runner. This only routes workflows that keep
+  # it: a fork's PR runs the fork's copy of this file, which could ask for the
+  # self-hosted labels directly. What keeps fork code off the Mac mini is the
+  # runner side, which refuses jobs from forks, and the repo setting that holds
+  # every fork run for approval. Never approve a fork PR that touches .github/.
+  # If the Mac mini is offline, its jobs wait in the queue: unset MAC_RUNNER to
+  # send everything back to GitHub's runners.
   route:
     name: Pick the macOS runner
     runs-on: ubuntu-latest
@@ -55,7 +60,9 @@ jobs:
       - id: pick
         env:
           MAC_RUNNER: ${{ vars.MAC_RUNNER }}
-          OWN_RUN: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          # An allowlist: an event added later (pull_request_target, workflow_run...)
+          # isn't trusted until it's listed here.
+          OWN_RUN: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
         run: |
           set -euo pipefail
           mac='"macos-26"'
@@ -90,9 +97,9 @@ jobs:
             ~/.swiftpm
             ~/Library/Caches/org.swift.swiftpm
             ~/Library/Developer/Xcode/DerivedData/*/SourcePackages
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          key: ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-${{ hashFiles('Package.resolved', 'Package.swift') }}
           restore-keys: |
-            ${{ runner.os }}-swiftpm-
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-
 
       - name: Select Xcode ${{ env.XCODE_VERSION }}
         run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
@@ -157,10 +164,10 @@ jobs:
           path: |
             ~/.swiftpm
             ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-test-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          key: ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-${{ hashFiles('Package.resolved', 'Package.swift') }}
           restore-keys: |
-            ${{ runner.os }}-swiftpm-test-
-            ${{ runner.os }}-swiftpm-
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-
 
       - name: Select Xcode ${{ env.XCODE_VERSION }}
         run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
@@ -392,6 +399,15 @@ jobs:
 
       - name: Select Xcode ${{ env.XCODE_VERSION }}
         run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+
+      - name: Verify Xcode version
+        run: |
+          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
+          echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
+          if [ "$actual" != "$XCODE_VERSION" ]; then
+            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
+            exit 1
+          fi
 
       - name: Run UI tests
         run: |
