@@ -18,12 +18,18 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Pin the Xcode version so CI matches Xcode Cloud and local dev. Bump in
-# lockstep with Xcode Cloud's "Xcode Version" setting (App Store Connect →
-# Xcode Cloud → Workflow). To find which versions are available on the
-# runner, see https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md
+# Xcode is pinned per runner; the `route` job picks the runner and its Xcode.
+# - XCODE_VERSION_LOCAL: the owner's self-hosted Mac mini (macOS 27.2, one throwaway
+#   Tart VM per job, Xcode at /Applications/Xcode_27.2.app). Matches local dev; bump
+#   in lockstep with Xcode Cloud's "Xcode Version" setting (App Store Connect →
+#   Xcode Cloud → Workflow) and the VM image.
+# - XCODE_VERSION_HOSTED: GitHub's macos-26 image, the fallback for fork PRs and for
+#   any run while the MAC_RUNNER variable is unset. It tops out at Xcode 26.x; see
+#   https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md
+#   The older compiler there has caught what newer ones accept (Sendable conversions).
 env:
-  XCODE_VERSION: "26.4.1"
+  XCODE_VERSION_LOCAL: "27.2"
+  XCODE_VERSION_HOSTED: "26.4.1"
   # Pinned so the XcodeGen Drift job compares against a fixed generator — see the
   # comment on that job. Keep in lockstep with the version used locally
   # (`xcodegen --version`) and with the committed LumiVault.xcodeproj.
@@ -34,9 +40,51 @@ permissions:
   contents: read
 
 jobs:
+  # Picks the runner for the macOS jobs, in one place. The repo variable MAC_RUNNER
+  # (a JSON array of labels, e.g. ["self-hosted","xcode-27-local"]) sends them to the
+  # owner's Mac mini for the repo's own runs only (a push, or a PR from a branch
+  # here); a fork's PR takes GitHub's runner. This only routes workflows that keep
+  # it: a fork's PR runs the fork's copy of this file, which could ask for the
+  # self-hosted labels directly. What keeps fork code off the Mac mini is the
+  # runner side, which refuses jobs from forks, and the repo setting that holds
+  # every fork run for approval. Never approve a fork PR that touches .github/.
+  # If the Mac mini is offline, its jobs wait in the queue: unset MAC_RUNNER to
+  # send everything back to GitHub's runners.
+  route:
+    name: Pick the macOS runner
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.pick.outputs.mac }}
+      xcode: ${{ steps.pick.outputs.xcode }}
+    steps:
+      - id: pick
+        env:
+          MAC_RUNNER: ${{ vars.MAC_RUNNER }}
+          # An allowlist: an event added later (pull_request_target, workflow_run...)
+          # isn't trusted until it's listed here.
+          OWN_RUN: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+        run: |
+          set -euo pipefail
+          mac='"macos-26"'
+          xcode="$XCODE_VERSION_HOSTED"
+          if [ -n "$MAC_RUNNER" ] && [ "$OWN_RUN" = true ]; then
+            if printf '%s' "$MAC_RUNNER" | jq -e 'type == "array" and length > 0 and all(type == "string")' >/dev/null; then
+              mac=$(printf '%s' "$MAC_RUNNER" | jq -c .)
+              xcode="$XCODE_VERSION_LOCAL"
+            else
+              echo "::warning::MAC_RUNNER is not a JSON array of labels; using GitHub's macos-26"
+            fi
+          fi
+          echo "Runner: $mac, Xcode $xcode"
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+          echo "xcode=$xcode" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (macOS)
-    runs-on: macos-26
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    env:
+      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
     steps:
       - name: Checkout
@@ -49,9 +97,9 @@ jobs:
             ~/.swiftpm
             ~/Library/Caches/org.swift.swiftpm
             ~/Library/Developer/Xcode/DerivedData/*/SourcePackages
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          key: ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-${{ hashFiles('Package.resolved', 'Package.swift') }}
           restore-keys: |
-            ${{ runner.os }}-swiftpm-
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-
 
       - name: Select Xcode ${{ env.XCODE_VERSION }}
         run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
@@ -101,7 +149,10 @@ jobs:
 
   test:
     name: Unit Tests
-    runs-on: macos-26
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    env:
+      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
     steps:
       - name: Checkout
@@ -113,10 +164,10 @@ jobs:
           path: |
             ~/.swiftpm
             ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-test-${{ hashFiles('Package.resolved', 'Package.swift') }}
+          key: ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-${{ hashFiles('Package.resolved', 'Package.swift') }}
           restore-keys: |
-            ${{ runner.os }}-swiftpm-test-
-            ${{ runner.os }}-swiftpm-
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-test-
+            ${{ runner.os }}-xcode${{ env.XCODE_VERSION }}-swiftpm-
 
       - name: Select Xcode ${{ env.XCODE_VERSION }}
         run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
@@ -140,7 +191,10 @@ jobs:
   # same toolchain that builds the shipped app.
   xcode-test:
     name: Unit Tests (Xcode)
-    runs-on: macos-26
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    env:
+      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
     steps:
       - name: Checkout
@@ -177,7 +231,10 @@ jobs:
   # The Makefile already archives Release locally; mirror it here.
   release-archive:
     name: Release Archive
-    runs-on: macos-26
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    env:
+      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
     steps:
       - name: Checkout
@@ -289,7 +346,10 @@ jobs:
   # regression (a deleted suite, a stubbed-out test) still fails the build.
   coverage:
     name: Coverage (non-view floor)
-    runs-on: macos-26
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    env:
+      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
     steps:
       - name: Checkout
@@ -328,7 +388,10 @@ jobs:
   # while enabling automation mode" before a single assertion — see TEST-PLAN.md.
   ui-test:
     name: UI Tests
-    runs-on: macos-26
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.mac) }}
+    env:
+      XCODE_VERSION: ${{ needs.route.outputs.xcode }}
 
     steps:
       - name: Checkout
@@ -336,6 +399,15 @@ jobs:
 
       - name: Select Xcode ${{ env.XCODE_VERSION }}
         run: sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+
+      - name: Verify Xcode version
+        run: |
+          actual="$(xcodebuild -version | head -1 | awk '{print $2}')"
+          echo "xcodebuild reports: $actual (pinned: $XCODE_VERSION)"
+          if [ "$actual" != "$XCODE_VERSION" ]; then
+            echo "::error::Expected Xcode $XCODE_VERSION, got $actual"
+            exit 1
+          fi
 
       - name: Run UI tests
         run: |
