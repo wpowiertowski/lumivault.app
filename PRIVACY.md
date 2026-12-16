@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Effective date:** December 13, 2026
+**Effective date:** December 15, 2026
 **Applies to:** LumiVault for macOS (bundle identifier `app.lumivault`), including the Mac App Store release
 
 LumiVault is a local-first photo archiving app. Your photos, their metadata and your credentials stay on your own devices and in services you control yourself. This policy describes exactly what the app does and does not do with your data.
