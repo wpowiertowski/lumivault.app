@@ -72,7 +72,7 @@ struct ImportSheet: View {
     private func refreshStorage() {
         guard !isProcessing && !didComplete else { return }
         hasStorage = StorageResolver.hasArchiveStorage(
-            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.isConfigured, volumes: volumes)
+            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.load() != nil, volumes: volumes)
     }
 
     /// Not while storage is still being read (nothing is shown then, so neither the

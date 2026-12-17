@@ -40,8 +40,8 @@ enum StorageResolver {
     }
 
     /// Whether an import has an archive destination besides the library: a
-    /// connected volume, or B2 uploads turned on with credentials saved (turned
-    /// off, saved credentials upload nothing). The import sheets warn when not.
+    /// connected volume, or B2 uploads turned on with credentials saved that load
+    /// (as the import loads them; turned off, saved credentials upload nothing). The import sheets warn when not.
     static func hasArchiveStorage(b2Enabled: Bool, b2CredentialsSaved: @autoclosure () -> Bool,
                                   volumes: [VolumeRecord]) -> Bool {
         (b2Enabled && b2CredentialsSaved()) || !connectedVolumeIDs(volumes).isEmpty

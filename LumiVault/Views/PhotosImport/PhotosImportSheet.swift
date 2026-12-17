@@ -115,11 +115,12 @@ struct PhotosImportSheet: View {
     /// change, not on every render (it reads the Keychain and resolves every bookmark).
     @State private var hasStorage: Bool?
 
-    /// Only while picking albums, the one step that shows the warning.
+    /// Only while picking albums, the one step that shows the warning; read again
+    /// on coming back to it (a drive may have been ejected meanwhile).
     private func refreshStorage() {
         guard step == .pickAlbum else { return }
         hasStorage = StorageResolver.hasArchiveStorage(
-            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.isConfigured, volumes: volumes)
+            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.load() != nil, volumes: volumes)
     }
 
     /// Not while storage is still being read (nothing is shown then, so neither the
@@ -253,6 +254,7 @@ struct PhotosImportSheet: View {
             keyUnlocked = await encryptionService.isKeyAvailable
         }
         .onChange(of: b2Enabled) { refreshStorage() }
+        .onChange(of: step) { refreshStorage() }
         // A drive connected or ejected while the sheet is open.
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
             refreshStorage()
