@@ -108,20 +108,22 @@ struct PhotosImportSheet: View {
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
 
-    /// Whether any real archive destination is available: a connected volume, or
-    /// B2 uploads turned on with credentials saved (turned off, saved credentials
-    /// upload nothing). When false, the user must acknowledge the library-fallback
-    /// warning before importing. Nil until read: read when the sheet opens, when its
-    /// window comes back to the front, and when the B2 switch or the volumes change,
-    /// not on every render (it reads the Keychain and resolves every bookmark).
+    /// Whether any real archive destination is available (`StorageResolver.hasArchiveStorage`).
+    /// When false, the user must acknowledge the library-fallback warning before importing.
+    /// Nil until read: read when the sheet opens, when its window comes back to the
+    /// front, when a drive connects or ejects, and when the B2 switch or the volumes
+    /// change, not on every render (it reads the Keychain and resolves every bookmark).
     @State private var hasStorage: Bool?
 
+    /// Only while picking albums, the one step that shows the warning.
     private func refreshStorage() {
-        hasStorage = (b2Enabled && B2Credentials.isConfigured)
-            || !StorageResolver.connectedVolumeIDs(volumes).isEmpty
+        guard step == .pickAlbum else { return }
+        hasStorage = StorageResolver.hasArchiveStorage(
+            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.isConfigured, volumes: volumes)
     }
 
-    /// Not while storage is still being read: the warning would flash.
+    /// Not while storage is still being read (nothing is shown then, so neither the
+    /// picker nor the warning flashes).
     private var showingStorageWarning: Bool {
         step == .pickAlbum && hasStorage == false && !storageWarningAcknowledged
     }
@@ -151,6 +153,8 @@ struct PhotosImportSheet: View {
                         // every album — archived ones too — as new, and the import
                         // would only be refused after starting.
                         catalogPausedView
+                    } else if hasStorage == nil {
+                        Color.clear
                     } else if showingStorageWarning {
                         storageWarningView
                     } else {
@@ -189,7 +193,7 @@ struct PhotosImportSheet: View {
 
                 switch step {
                 case .pickAlbum:
-                    if !showingStorageWarning {
+                    if hasStorage != nil && !showingStorageWarning {
                         Button("Next") { goToSettings() }
                             .keyboardShortcut(.defaultAction)
                             .disabled(selectedAlbumIds.isEmpty || !catalogCountsLoaded
@@ -249,6 +253,13 @@ struct PhotosImportSheet: View {
             keyUnlocked = await encryptionService.isKeyAvailable
         }
         .onChange(of: b2Enabled) { refreshStorage() }
+        // A drive connected or ejected while the sheet is open.
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            refreshStorage()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            refreshStorage()
+        }
         .onChange(of: volumes.map(\.volumeID)) { refreshStorage() }
         // The default changed (in Settings, or synced from another Mac) while the
         // sheet is open: the switch follows it.
@@ -363,7 +374,7 @@ struct PhotosImportSheet: View {
         ContentUnavailableView {
             Label("No Archive Storage Configured", systemImage: "externaldrive.trianglebadge.exclamationmark")
         } description: {
-            Text("LumiVault archives photos to external volumes and Backblaze B2, but none are set up yet. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
+            Text("LumiVault archives photos to external volumes and Backblaze B2, but no volume is connected and B2 uploads aren't set up or turned on. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
         } actions: {
             Button("Open Settings...") {
                 dismiss()

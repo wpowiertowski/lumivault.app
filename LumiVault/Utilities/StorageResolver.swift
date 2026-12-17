@@ -39,6 +39,14 @@ enum StorageResolver {
         }
     }
 
+    /// Whether an import has an archive destination besides the library: a
+    /// connected volume, or B2 uploads turned on with credentials saved (turned
+    /// off, saved credentials upload nothing). The import sheets warn when not.
+    static func hasArchiveStorage(b2Enabled: Bool, b2CredentialsSaved: @autoclosure () -> Bool,
+                                  volumes: [VolumeRecord]) -> Bool {
+        (b2Enabled && b2CredentialsSaved()) || !connectedVolumeIDs(volumes).isEmpty
+    }
+
     /// The library as a `VolumeSnapshot`, for batch services (reconcile/heal) that build a
     /// `volumeID → VolumeSnapshot` map. Safe to call from any isolation context.
     nonisolated static func librarySnapshot() -> VolumeSnapshot {

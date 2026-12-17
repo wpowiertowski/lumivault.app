@@ -1725,14 +1725,33 @@ struct ArchiveDefaultsTests {
     }
 
     /// The volumes an import treats as connected: those whose bookmarks resolve.
+    /// One whose folder is gone (a disconnected drive) or whose bookmark is
+    /// unreadable is left out.
     @Test func connectedVolumesAreThoseThatResolve() throws {
         let h = try PipelineHarness()
         defer { h.cleanup() }
-        let gone = VolumeRecord(label: "Gone", mountPoint: "/Volumes/Gone", bookmarkData: Data([0, 1, 2]))
+        let goneURL = h.root.appendingPathComponent("gone", isDirectory: true)
+        try FileManager.default.createDirectory(at: goneURL, withIntermediateDirectories: true)
+        let gone = VolumeRecord(label: "Gone", mountPoint: goneURL.path,
+                                bookmarkData: try BookmarkResolver.createBookmark(for: goneURL))
+        try FileManager.default.removeItem(at: goneURL)
         h.context.insert(gone)
+        h.context.insert(VolumeRecord(label: "Junk", mountPoint: "/Volumes/Junk", bookmarkData: Data([0, 1, 2])))
         let volumes = try h.context.fetch(FetchDescriptor<VolumeRecord>())
-        #expect(volumes.count == 2)
+        #expect(volumes.count == 3)
         #expect(StorageResolver.connectedVolumeIDs(volumes) == [h.volumeID])
+    }
+
+    /// Saved B2 credentials count as archive storage only while B2 uploads are
+    /// on: the Photos import counted them with uploads off, and never warned.
+    @Test func archiveStorageNeedsB2OnOrAConnectedVolume() throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let connected = try h.context.fetch(FetchDescriptor<VolumeRecord>())
+        #expect(!StorageResolver.hasArchiveStorage(b2Enabled: false, b2CredentialsSaved: true, volumes: []))
+        #expect(!StorageResolver.hasArchiveStorage(b2Enabled: true, b2CredentialsSaved: false, volumes: []))
+        #expect(StorageResolver.hasArchiveStorage(b2Enabled: true, b2CredentialsSaved: true, volumes: []))
+        #expect(StorageResolver.hasArchiveStorage(b2Enabled: false, b2CredentialsSaved: false, volumes: connected))
     }
 
     /// Whether an album's photos are encrypted: what an import that isn't

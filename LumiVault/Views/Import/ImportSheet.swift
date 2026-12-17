@@ -68,11 +68,15 @@ struct ImportSheet: View {
     /// Keychain and resolves every volume's bookmark.
     @State private var hasStorage: Bool?
 
+    /// Only before an import: once one runs, the warning isn't shown again.
     private func refreshStorage() {
-        hasStorage = b2Credentials != nil || !StorageResolver.connectedVolumeIDs(volumes).isEmpty
+        guard !isProcessing && !didComplete else { return }
+        hasStorage = StorageResolver.hasArchiveStorage(
+            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.isConfigured, volumes: volumes)
     }
 
-    /// Not while storage is still being read: the warning would flash.
+    /// Not while storage is still being read (nothing is shown then, so neither the
+    /// drop zone nor the warning flashes).
     private var showingStorageWarning: Bool {
         hasStorage == false && !storageWarningAcknowledged
     }
@@ -82,7 +86,9 @@ struct ImportSheet: View {
             Text("Import Photos")
                 .font(Constants.Design.monoTitle3)
 
-            if showingStorageWarning {
+            if hasStorage == nil {
+                Spacer()
+            } else if showingStorageWarning {
                 ContentUnavailableView {
                     Label("No Archive Storage Configured", systemImage: "externaldrive.trianglebadge.exclamationmark")
                 } description: {
@@ -137,7 +143,7 @@ struct ImportSheet: View {
 
                 Spacer()
 
-                if !showingStorageWarning && !isProcessing && !didComplete {
+                if hasStorage != nil && !showingStorageWarning && !isProcessing && !didComplete {
                     Button("Choose Files...") { chooseFiles() }
                         .accessibilityIdentifier("import.chooseFiles")
 
@@ -176,6 +182,13 @@ struct ImportSheet: View {
             await refreshAlbumAndKeyState()
         }
         .onChange(of: b2Enabled) { refreshStorage() }
+        // A drive connected or ejected while the sheet is open.
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            refreshStorage()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            refreshStorage()
+        }
         .onChange(of: volumes.map(\.volumeID)) { refreshStorage() }
         // Any window coming to the front may be the user back from unlocking the key
         // or connecting a drive: re-read both. The album isn't re-read here.
