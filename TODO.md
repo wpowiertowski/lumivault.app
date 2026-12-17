@@ -1,49 +1,57 @@
 # TODO — Consolidated Action Items
 
-Collected from ARCHITECTURE-macOS.md, TEST-PLAN.md, and FIXME.md.
+Open work only; finished items are removed (git history keeps them). Collected from ARCHITECTURE-macOS.md, TEST-PLAN.md, and the limitations recorded in PRs.
 
 ---
 
-## Non-Goals / Deferred (v1)
+## Future Development
 
-Items explicitly scoped out of v1 but worth tracking for future development.
+### Priority
+
+- [ ] **Encrypt files over 2 GB.** CryptoKit's AES-GCM is one-shot in memory, so files over `Constants.Media.encryptionSizeLimit` (2 GB, in practice large videos) are archived unencrypted, with a warning. PRIVACY.md and the 1.2.1 release notes both say so. Streaming encryption (sealing the file in chunks) would lift the cap. It needs a new on-disk format that older catalogs and copies must still read, so treat it as a catalog-format change.
+
+### Deferred from v1
 
 Source: ARCHITECTURE-macOS.md Section 11
 
 - [ ] iOS / iPadOS companion app (catalog viewable via iCloud, no native app yet)
-- [x] Video file support — shipped; see ARCHITECTURE-macOS.md §5.10 and `VIDEO-SUPPORT-PLAN.md`. Still deferred within video support: transcoding, streaming encryption (lifting the 2 GB cap), video near-duplicate detection, Live Photo paired video.
+- [ ] Video: transcoding
+- [ ] Video: near-duplicate detection
+- [ ] Video: Live Photo paired video (Live Photos import as their still today)
+
+### Ideas (offered, not yet requested)
+
+- [ ] Default an import's album date from a date in the album's name.
+- [ ] Say "already in B2" in the import summary for photos adopted rather than uploaded.
+- [ ] Show a photos · videos count in the sidebar.
 
 ---
 
-## Features
+## Known Limitations
 
-### Bulk Album Import & Auto-Sync
+Documented in PRs, not yet scheduled.
 
-- [x] **Bulk album import** — allow selecting and importing multiple Photos albums in a single operation instead of one at a time. Queue albums and run them sequentially through the export pipeline with a combined progress/completion summary.
-- [x] **Automated album sync** — detect when a previously imported album has changed in Apple Photos (new images added, images removed, edits applied) and offer to re-sync. Could use `PHChange` observation or a periodic poll comparing Photos asset count/modification dates against the catalog. Should support both manual "check for updates" and optional background monitoring.
-
-### Near-Duplicate Handling
-
-- [x] **Actionable near-duplicate UI** — the current NearDuplicatesView detects and displays near-duplicate pairs but offers no actions. Add per-pair resolution actions: keep both, delete one (choose which), merge (replace one with the other). Deletion should flow through DeletionService to clean up volumes and B2.
-- [x] **Near-duplicate resolution during import** — currently near-duplicates are only reported in the completion screen after the fact. Allow pausing the pipeline to prompt the user when a near-duplicate is detected, or provide a post-import review step where flagged pairs can be resolved before finalizing.
-- [x] **Near-duplicate threshold tuning** — expose the Hamming distance threshold (currently hardcoded at <5) as a user-configurable setting in Export Defaults. Lower values = stricter matching, higher values = more aggressive flagging.
+- [ ] **Deletion records last one session.** After a relaunch the loaded catalog has no deletion markers, so a merge with an older iCloud copy can bring back photos this Mac deleted while iCloud was unreachable. (#65)
+- [ ] **A partly re-imported deleted album.** Re-importing clears the album's deletion record, so a Mac that never saw the delete keeps the photos that weren't re-imported. (#66)
+- [ ] **A same-name duplicate left out of an album keeps showing as new in Photos**, since that asset never joins the album. Making the library monitor remember the exclusion needs a SwiftData schema change. (#67)
+- [ ] **A re-sync with no connected volume and B2 off saves to `~/Pictures/LumiVault` without warning.** The drag-in and Photos import sheets ask first; the re-sync sheet doesn't.
+- [ ] **The help search index is stale.** `LumiVault.helpindex` wasn't rebuilt after the drag-and-drop and encryption help pages changed, because today's `hiutil` writes a newer format than the committed index. Rebuild it and check search in Help Viewer before committing.
+- [ ] **Smaller:**
+  - The album picker's indicators can be stale for a few seconds after toggling Include videos. (#73)
+  - B2 relinking matches files by name and size, not content. (#66)
+  - A re-sync that removes all of an encrypted album's own photos decides the additions' encryption from the shared photos left behind (the trade-off kept in #79).
 
 ---
 
 ## Automated Test Coverage Gaps
 
-Items that would improve test coverage but require architectural changes.
-
 Source: TEST-PLAN.md "Remaining Automated Test TODOs"
 
-- [x] **B2Service network methods** (upload, download, list, delete) — covered by B2ServiceNetworkTests via URLProtocol stub (authorize, getUploadURL, uploadFile, list pagination, fileExists, delete).
-- [x] **AsyncChannel / AsyncSemaphore** — covered by AsyncPrimitivesTests (backpressure, finish, cancel-unblocks-producer, multi-producer race, cancelAll semantics).
-- [x] **SyncService push/pull/merge** — covered by SyncServiceTests against a temp directory via the test-only init that bypasses NSFileCoordinator.
-- [ ] **PipelinedImportCoordinator end-to-end** — primitives and phase-skipping wiring are now covered (AsyncPrimitivesTests, PipelinePhaseRoutingTests, PipelineItemTests, EnsureFileMirroredTests). What remains — sentinel task, per-stage cancellation, `copyError` vs `error` isolation, `defer`-finish on abnormal exit — needs protocol-based injection of the six services the coordinator constructs. Medium effort.
-- [ ] **SyncCoordinator orchestration** — hydration and legacy catalog migration are now covered (HydrationTests, CatalogMigrationTests) via static, context-injected entry points. The rest (iCloud monitoring, settings debounce, `pushAfterLocalChange`) still orchestrates 3 services + UserDefaults + SwiftData and needs dependency injection. Medium effort.
-- [ ] **ThumbnailService cache logic** — the on-disk contract is covered (ThumbnailCacheTests: Application Support root, sha-sharded layout, miss reads nil, removal). The NSCache layer and regeneration-from-a-mounted-volume still need real image rendering; CIContext renders all-white at small sizes in headless CI. Low value vs manual QA.
-- [ ] **Hydration complexity guard (O(N) vs O(N²))** — blocked, not merely unwritten. A ratio assertion was implemented and removed after CI measured 4x the catalog costing 8.5x the time *with* the batch-load fix in place; SwiftData's per-insert cost grows with store size, so no threshold separates the fixed shape from the quadratic one. Counting `FetchDescriptor` executions would be the right guard, but `ModelContext` offers no seam to intercept.
-- [ ] **PerceptualHash visual distinctness** — CIContext.render produces all-white pixels in headless test environments at 9x8 resolution. CI environment limitation.
+- [ ] **SyncCoordinator: iCloud monitoring, the settings-push delay, `pushAfterLocalChange`.** Hydration, migration, catalog sessions, pause and recovery are covered (`SyncCoordinatorTests`, 95 tests). These three still orchestrate several services, UserDefaults and SwiftData, and need injection points.
+- [ ] **PipelinedImportCoordinator: per-stage cancellation and finishing on an unexpected exit.** End-to-end imports, re-syncs, cancellation that keeps what was archived, copy-error isolation and duplicates are covered (`PipelineOrchestrationTests`). Only these two edges remain.
+- [ ] **ThumbnailService: regeneration from a mounted volume.** The on-disk layout, the decode and the in-memory cache are covered (`ThumbnailCacheTests`). Regeneration still needs a volume with real images.
+- [ ] **PerceptualHash: visually different images give different hashes.** Blocked when CI ran headless (CIContext rendered all-white at 9x8). CI now runs on the self-hosted Mac mini with a logged-in desktop session, so retry there. Write the test if it renders; drop the item if not.
+- [ ] **Hydration complexity guard (O(N) vs O(N²))** — blocked, not merely unwritten. A ratio assertion was implemented and removed after CI measured 4x the catalog costing 8.5x the time *with* the batch-load fix in place; SwiftData's per-insert cost grows with store size, so no threshold separates the fixed shape from the quadratic one. Counting `FetchDescriptor` executions would be the right guard, but `ModelContext` offers no way to intercept them.
 
 ---
 
@@ -61,9 +69,3 @@ Source: TEST-PLAN.md "Manual Test Cases NOT Automated"
 - TC-18 (Reconciliation) — requires pre-staged volume discrepancies
 - TC-23 (Edge Cases) — require external failure conditions (full disk, network drop)
 - TC-24 (Tip Jar) — StoreKit sandbox interaction unreliable in UI tests
-
----
-
-## Code Quality
-
-Nothing pending.
