@@ -23,7 +23,7 @@ xcodebuild -project LumiVault.xcodeproj -scheme LumiVault -configuration Debug b
 The `.xcodeproj` is generated from `project.yml` by `xcodegen generate` and **committed
 to the repo** — Xcode Cloud builds from the committed project and has no XcodeGen step,
 so it has to be there. Regenerate and commit it after any structural change
-(added/removed/moved files or `project.yml` edits); CI's **XcodeGen Drift** job
+(added/removed/moved files or `project.yml` edits); CI's **XcodeGen Drift** check (in the SwiftPM job)
 regenerates and fails the build if the commit is stale.
 
 ## Architecture
@@ -81,7 +81,7 @@ exercises the same isolation the shipped app is built with. CI also asserts that
 the build settings, because the setting is silently ignored by this toolchain.
 
 New test files require `xcodegen generate` + committing the regenerated project —
-the drift job fails otherwise. Adding tests to existing files avoids that step.
+the drift check fails otherwise. Adding tests to existing files avoids that step.
 
 ## Approach Guidelines
 
@@ -124,5 +124,5 @@ When asked to create a release:
 
 - **catalog.json changes require extra care** — the catalog is synced via iCloud and re-read across app versions, so any schema change must be backwards-compatible (older catalogs must still decode).
 - **Entitlements must match between Debug and Release** — both `.entitlements` files should stay in sync unless there's a specific reason to diverge.
-- **Regenerate and commit .xcodeproj after structural changes** — if you add/remove/move Swift files or change `project.yml`, run `xcodegen generate`, verify the build, and commit the result. Xcode Cloud builds from the committed project; CI's drift job fails if it is stale.
+- **Regenerate and commit .xcodeproj after structural changes** — if you add/remove/move Swift files or change `project.yml`, run `xcodegen generate`, verify the build, and commit the result. Xcode Cloud builds from the committed project; CI's drift check fails if it is stale.
 - **Privacy descriptions in Info.plist** — any new framework requiring user permission (e.g., Contacts, Location) needs a usage description added *before* the code ships.
