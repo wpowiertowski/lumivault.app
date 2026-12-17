@@ -1,9 +1,10 @@
 name: CI
 
 on:
+  # Every PR, whatever its base: in a stack (gh stack), each PR above the bottom
+  # one targets the branch below it, and filtering on main left those with no CI
+  # until they reached the bottom. Forks still take GitHub's runner (`route`).
   pull_request:
-    branches:
-      - main
     paths-ignore:
       - '**/*.md'
   push:
