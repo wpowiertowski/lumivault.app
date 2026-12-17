@@ -32,7 +32,7 @@ env:
   XCODE_VERSION_LOCAL: "27.2"
   XCODE_VERSION_HOSTED: "26.4.1"
   # Pinned so the XcodeGen drift check compares against a fixed generator — see the
-  # comment on that job. Keep in lockstep with the version used locally
+  # comment on its install step, in the SwiftPM job. Keep in lockstep with the version used locally
   # (`xcodegen --version`) and with the committed LumiVault.xcodeproj.
   XCODEGEN_VERSION: "2.49.1"
   XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
@@ -195,9 +195,11 @@ jobs:
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
-      # The rest only once XcodeGen is installed: without it, regenerating changes
-      # nothing and the last step would report no drift.
+      # The rest only once the pinned XcodeGen is installed: without it,
+      # regenerating changes nothing and the last step would report no drift; with
+      # another version, the drift it reports is the version's.
       - name: Verify XcodeGen version
+        id: verify-xcodegen
         if: ${{ !cancelled() && steps.install-xcodegen.outcome == 'success' }}
         run: |
           actual="$(xcodegen --version | awk '{print $NF}')"
@@ -209,7 +211,7 @@ jobs:
 
       - name: Regenerate project from project.yml
         id: regenerate
-        if: ${{ !cancelled() && steps.install-xcodegen.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.verify-xcodegen.outcome == 'success' }}
         run: xcodegen generate
 
       # `git status --porcelain`, not `git diff`: regenerating can *add* files
