@@ -42,6 +42,7 @@ struct PhotosImportSheet: View {
     /// (the key is unlocked in the Settings window). Nil until read.
     @State private var keyUnlocked: Bool?
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
+    @AppStorage("b2Enabled") private var b2Enabled = false
 
     /// Whether the existing album a single-album import adds to holds encrypted
     /// photos (nil for a new or empty album): an import that isn't encrypted asks
@@ -59,6 +60,12 @@ struct PhotosImportSheet: View {
     private func albumEncryption(of pending: PendingAlbumImport) -> Bool? {
         AlbumRecord.existing(name: pending.albumName, year: pending.year, month: pending.month,
                              day: pending.day, in: modelContext)?.photosEncryption
+    }
+
+    private func refreshPendingEncryptions() {
+        pendingEncryptions = pendingImports.reduce(into: [:]) { result, pending in
+            if let encryption = albumEncryption(of: pending) { result[pending.id] = encryption }
+        }
     }
 
     /// Whether this import is encrypted: the switch, or encryption on by default
@@ -88,6 +95,10 @@ struct PhotosImportSheet: View {
     /// Start, asking first when this import isn't encrypted but adds to albums
     /// whose photos are.
     private func requestStart() {
+        // Read now: the reads that follow an edit may not have run yet, and an
+        // encrypted album would then be refused after the wait, with nobody asked.
+        singleAlbumEncryption = lookUpSingleAlbumEncryption()
+        refreshPendingEncryptions()
         if !newAlbumsEncrypt(keyUnlocked: keyUnlocked), encryptedTargetCount > 0 {
             askingEncryption = true
         } else {
@@ -97,20 +108,22 @@ struct PhotosImportSheet: View {
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
 
-    /// Whether any real archive destination (connected volume or B2) is available.
-    /// When false, the user must acknowledge the library-fallback warning before importing.
-    private var hasStorage: Bool {
-        if B2Credentials.isConfigured { return true }
-        return volumes.contains { volume in
-            (try? BookmarkResolver.resolveAndAccess(volume.bookmarkData)).map {
-                $0.stopAccessingSecurityScopedResource()
-                return true
-            } ?? false
-        }
+    /// Whether any real archive destination is available: a connected volume, or
+    /// B2 uploads turned on with credentials saved (turned off, saved credentials
+    /// upload nothing). When false, the user must acknowledge the library-fallback
+    /// warning before importing. Nil until read: read when the sheet opens, when its
+    /// window comes back to the front, and when the B2 switch or the volumes change,
+    /// not on every render (it reads the Keychain and resolves every bookmark).
+    @State private var hasStorage: Bool?
+
+    private func refreshStorage() {
+        hasStorage = (b2Enabled && B2Credentials.isConfigured)
+            || !StorageResolver.connectedVolumeIDs(volumes).isEmpty
     }
 
+    /// Not while storage is still being read: the warning would flash.
     private var showingStorageWarning: Bool {
-        step == .pickAlbum && !hasStorage && !storageWarningAcknowledged
+        step == .pickAlbum && hasStorage == false && !storageWarningAcknowledged
     }
 
     private var visibleSteps: [ImportStep] {
@@ -231,7 +244,12 @@ struct PhotosImportSheet: View {
                  + " Encrypt the new photos in \(isMultiAlbum ? "those albums" : "it") too (the key must be "
                  + "unlocked), or add them unencrypted?")
         }
-        .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        .task {
+            refreshStorage()
+            keyUnlocked = await encryptionService.isKeyAvailable
+        }
+        .onChange(of: b2Enabled) { refreshStorage() }
+        .onChange(of: volumes.map(\.volumeID)) { refreshStorage() }
         // The default changed (in Settings, or synced from another Mac) while the
         // sheet is open: the switch follows it.
         .onChange(of: encryptionEnabled) { _, enabled in
@@ -249,11 +267,11 @@ struct PhotosImportSheet: View {
             singleAlbumEncryption = lookUpSingleAlbumEncryption()
         }
         .task(id: pendingImports.map { [$0.id, $0.albumName, $0.year, $0.month, $0.day] }) {
-            pendingEncryptions = pendingImports.reduce(into: [:]) { result, pending in
-                if let encryption = albumEncryption(of: pending) { result[pending.id] = encryption }
-            }
+            refreshPendingEncryptions()
         }
+        // Back from Settings (unlocking the key, connecting a drive): re-read both.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            refreshStorage()
             Task { keyUnlocked = await encryptionService.isKeyAvailable }
         }
         .task(id: syncCoordinator.isCatalogPaused) {

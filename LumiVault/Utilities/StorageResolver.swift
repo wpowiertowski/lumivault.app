@@ -28,6 +28,17 @@ enum StorageResolver {
         return (url, true)
     }
 
+    /// The volumes connected now: those whose bookmarks resolve. It resolves every
+    /// bookmark, so views read it when they open or regain focus, and when an
+    /// import starts, not on every render.
+    static func connectedVolumeIDs(_ volumes: [VolumeRecord]) -> [String] {
+        volumes.compactMap { volume in
+            guard let url = try? BookmarkResolver.resolveAndAccess(volume.bookmarkData) else { return nil }
+            url.stopAccessingSecurityScopedResource()
+            return volume.volumeID
+        }
+    }
+
     /// The library as a `VolumeSnapshot`, for batch services (reconcile/heal) that build a
     /// `volumeID → VolumeSnapshot` map. Safe to call from any isolation context.
     nonisolated static func librarySnapshot() -> VolumeSnapshot {

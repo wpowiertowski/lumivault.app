@@ -44,6 +44,13 @@ struct AlbumResyncSheet: View {
         encryptionEnabled && ImportSettings.encryptsByDefault
     }
 
+    /// Without the photos this resync removes, when it removes them.
+    private func refreshAlbumEncryption() {
+        if album.isLive {
+            albumEncrypted = album.photosEncryption(excluding: includeRemovals ? delta.removed : [])
+        }
+    }
+
     private var encryptionDecision: ImportSettings.EncryptionDecision {
         ImportSettings.encryptionDecision(importEncrypts: encryptsByDefault, albumEncrypted: albumEncrypted)
     }
@@ -142,9 +149,7 @@ struct AlbumResyncSheet: View {
             Task { keyUnlocked = await encryptionService.isKeyAvailable }
         }
         .task(id: includeRemovals) {
-            if album.isLive {
-                albumEncrypted = album.photosEncryption(excluding: includeRemovals ? delta.removed : [])
-            }
+            refreshAlbumEncryption()
             keyUnlocked = await encryptionService.isKeyAvailable
         }
     }
@@ -243,6 +248,9 @@ struct AlbumResyncSheet: View {
                     .keyboardShortcut(.defaultAction)
             } else if !isResyncing && !delta.albumMissing && (hasAdditions || hasRemovals) {
                 Button("Apply") {
+                    // Read now: the first read may not have run yet, and an encrypted
+                    // album would then be refused after the wait, with nobody asked.
+                    refreshAlbumEncryption()
                     if includeAdditions && hasAdditions && encryptionDecision == .ask {
                         askingEncryption = true
                     } else {
@@ -323,9 +331,8 @@ struct AlbumResyncSheet: View {
         // there, the files would be orphaned in the bucket. Encryption is decided
         // below, after the catalog wait.
         settings.applyArchiveDefaults(b2Enabled: b2Enabled, b2Credentials: b2Credentials)
-        settings.detectNearDuplicates = UserDefaults.standard.object(forKey: "importDetectNearDuplicates") as? Bool ?? true
-        settings.nearDuplicateThreshold = UserDefaults.standard.object(forKey: "importNearDuplicateThreshold") as? Int ?? Constants.Dedup.nearDuplicateThreshold
-        settings.generatePAR2 = UserDefaults.standard.object(forKey: "importGeneratePAR2") as? Bool ?? true
+        // Format, size, PAR2 and near-duplicates as a Photos import of the album would.
+        settings.applyImportDefaults()
 
         // The library is always a removal target (so deleted files don't linger), but it is NOT
         // added to settings.targetVolumeIDs above — runImportPipeline puts additions there itself
