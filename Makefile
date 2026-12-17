@@ -3,7 +3,7 @@
 # LumiVault.xcodeproj is generated from project.yml but *committed* — Xcode Cloud
 # builds from the committed project and has no XcodeGen step. Run this after
 # adding/removing/moving files or editing project.yml, then commit the result;
-# CI's XcodeGen Drift job fails if the commit is stale.
+# CI's XcodeGen Drift check fails if the commit is stale.
 generate:
 	xcodegen generate
 
