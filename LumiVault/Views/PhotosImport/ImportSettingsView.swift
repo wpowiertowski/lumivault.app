@@ -16,13 +16,7 @@ struct ImportSettingsView: View {
     @AppStorage("b2Enabled") private var b2Enabled = false
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
 
-    @AppStorage("importFormat") private var defaultFormat = ImageFormat.original.rawValue
-    @AppStorage("importJpegQuality") private var defaultJpegQuality = 0.85
-    @AppStorage("importMaxDimension") private var defaultMaxDimension = 0
-    @AppStorage("importGeneratePAR2") private var defaultGeneratePAR2 = true
     @AppStorage(ImportSettings.includeVideosDefaultsKey) private var defaultIncludeVideos = true
-    @AppStorage("importDetectNearDuplicates") private var defaultDetectNearDuplicates = true
-    @AppStorage("importNearDuplicateThreshold") private var defaultNearDuplicateThreshold = Constants.Dedup.nearDuplicateThreshold
 
     /// Encryption on by default (Settings > Encryption).
     private var encryptionConfigured: Bool {
@@ -206,13 +200,8 @@ struct ImportSettingsView: View {
 
     private func applyDefaults() {
         // Apply saved import defaults
-        settings.imageFormat = ImageFormat(rawValue: defaultFormat) ?? .original
-        settings.jpegQuality = defaultJpegQuality
-        settings.maxDimension = defaultMaxDimension == 0 ? .original : .capped(defaultMaxDimension)
-        settings.generatePAR2 = defaultGeneratePAR2
+        settings.applyImportDefaults()
         settings.includeVideos = defaultIncludeVideos
-        settings.detectNearDuplicates = defaultDetectNearDuplicates
-        settings.nearDuplicateThreshold = defaultNearDuplicateThreshold
 
         // Pre-select all configured volumes
         if settings.targetVolumeIDs.isEmpty && !volumes.isEmpty {

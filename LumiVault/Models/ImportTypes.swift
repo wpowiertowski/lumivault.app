@@ -50,6 +50,22 @@ struct ImportSettings: Sendable {
     var jpegQuality: Double = 0.85
     var maxDimension: MaxDimension = .original
 
+    /// The user's Import Defaults (Settings > Import Defaults) for format, quality,
+    /// size, PAR2 and near-duplicates: what the Photos import's form starts from,
+    /// and what an album re-sync, which has no form, uses. Not `includeVideos`: a
+    /// re-sync adds what the album holds, or skipped videos would be offered again
+    /// on every check.
+    mutating func applyImportDefaults(from defaults: UserDefaults = .standard) {
+        imageFormat = defaults.string(forKey: "importFormat").flatMap(ImageFormat.init(rawValue:)) ?? .original
+        jpegQuality = defaults.object(forKey: "importJpegQuality") as? Double ?? 0.85
+        let maxPx = defaults.integer(forKey: "importMaxDimension")
+        maxDimension = maxPx > 0 ? .capped(maxPx) : .original
+        generatePAR2 = defaults.object(forKey: "importGeneratePAR2") as? Bool ?? true
+        detectNearDuplicates = defaults.object(forKey: "importDetectNearDuplicates") as? Bool ?? true
+        nearDuplicateThreshold = defaults.object(forKey: "importNearDuplicateThreshold") as? Int
+            ?? Constants.Dedup.nearDuplicateThreshold
+    }
+
     /// For imports with no settings form (files you drag in, photos an album
     /// re-sync adds): upload only while B2 uploads are turned on, as the Photos
     /// import's form does, not whenever credentials are saved. Their encryption

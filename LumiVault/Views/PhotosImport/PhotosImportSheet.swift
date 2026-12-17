@@ -42,6 +42,7 @@ struct PhotosImportSheet: View {
     /// (the key is unlocked in the Settings window). Nil until read.
     @State private var keyUnlocked: Bool?
     @AppStorage("encryptionEnabled") private var encryptionEnabled = false
+    @AppStorage("b2Enabled") private var b2Enabled = false
 
     /// Whether the existing album a single-album import adds to holds encrypted
     /// photos (nil for a new or empty album): an import that isn't encrypted asks
@@ -59,6 +60,12 @@ struct PhotosImportSheet: View {
     private func albumEncryption(of pending: PendingAlbumImport) -> Bool? {
         AlbumRecord.existing(name: pending.albumName, year: pending.year, month: pending.month,
                              day: pending.day, in: modelContext)?.photosEncryption
+    }
+
+    private func refreshPendingEncryptions() {
+        pendingEncryptions = pendingImports.reduce(into: [:]) { result, pending in
+            if let encryption = albumEncryption(of: pending) { result[pending.id] = encryption }
+        }
     }
 
     /// Whether this import is encrypted: the switch, or encryption on by default
@@ -88,6 +95,10 @@ struct PhotosImportSheet: View {
     /// Start, asking first when this import isn't encrypted but adds to albums
     /// whose photos are.
     private func requestStart() {
+        // Read now: the reads that follow an edit may not have run yet, and an
+        // encrypted album would then be refused after the wait, with nobody asked.
+        singleAlbumEncryption = lookUpSingleAlbumEncryption()
+        refreshPendingEncryptions()
         if !newAlbumsEncrypt(keyUnlocked: keyUnlocked), encryptedTargetCount > 0 {
             askingEncryption = true
         } else {
@@ -97,20 +108,25 @@ struct PhotosImportSheet: View {
 
     private var isMultiAlbum: Bool { selectedAlbumIds.count > 1 }
 
-    /// Whether any real archive destination (connected volume or B2) is available.
+    /// Whether any real archive destination is available (`StorageResolver.hasArchiveStorage`).
     /// When false, the user must acknowledge the library-fallback warning before importing.
-    private var hasStorage: Bool {
-        if B2Credentials.isConfigured { return true }
-        return volumes.contains { volume in
-            (try? BookmarkResolver.resolveAndAccess(volume.bookmarkData)).map {
-                $0.stopAccessingSecurityScopedResource()
-                return true
-            } ?? false
-        }
+    /// Nil until read: read when the sheet opens, when its window comes back to the
+    /// front, when a drive connects or ejects, and when the B2 switch or the volumes
+    /// change, not on every render (it reads the Keychain and resolves every bookmark).
+    @State private var hasStorage: Bool?
+
+    /// Only while picking albums, the one step that shows the warning; read again
+    /// on coming back to it (a drive may have been ejected meanwhile).
+    private func refreshStorage() {
+        guard step == .pickAlbum else { return }
+        hasStorage = StorageResolver.hasArchiveStorage(
+            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.load() != nil, volumes: volumes)
     }
 
+    /// Not while storage is still being read (nothing is shown then, so neither the
+    /// picker nor the warning flashes).
     private var showingStorageWarning: Bool {
-        step == .pickAlbum && !hasStorage && !storageWarningAcknowledged
+        step == .pickAlbum && hasStorage == false && !storageWarningAcknowledged
     }
 
     private var visibleSteps: [ImportStep] {
@@ -138,6 +154,8 @@ struct PhotosImportSheet: View {
                         // every album — archived ones too — as new, and the import
                         // would only be refused after starting.
                         catalogPausedView
+                    } else if hasStorage == nil {
+                        Color.clear
                     } else if showingStorageWarning {
                         storageWarningView
                     } else {
@@ -176,7 +194,7 @@ struct PhotosImportSheet: View {
 
                 switch step {
                 case .pickAlbum:
-                    if !showingStorageWarning {
+                    if hasStorage != nil && !showingStorageWarning {
                         Button("Next") { goToSettings() }
                             .keyboardShortcut(.defaultAction)
                             .disabled(selectedAlbumIds.isEmpty || !catalogCountsLoaded
@@ -231,7 +249,20 @@ struct PhotosImportSheet: View {
                  + " Encrypt the new photos in \(isMultiAlbum ? "those albums" : "it") too (the key must be "
                  + "unlocked), or add them unencrypted?")
         }
-        .task { keyUnlocked = await encryptionService.isKeyAvailable }
+        .task {
+            refreshStorage()
+            keyUnlocked = await encryptionService.isKeyAvailable
+        }
+        .onChange(of: b2Enabled) { refreshStorage() }
+        .onChange(of: step) { refreshStorage() }
+        // A drive connected or ejected while the sheet is open.
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            refreshStorage()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            refreshStorage()
+        }
+        .onChange(of: volumes.map(\.volumeID)) { refreshStorage() }
         // The default changed (in Settings, or synced from another Mac) while the
         // sheet is open: the switch follows it.
         .onChange(of: encryptionEnabled) { _, enabled in
@@ -249,11 +280,11 @@ struct PhotosImportSheet: View {
             singleAlbumEncryption = lookUpSingleAlbumEncryption()
         }
         .task(id: pendingImports.map { [$0.id, $0.albumName, $0.year, $0.month, $0.day] }) {
-            pendingEncryptions = pendingImports.reduce(into: [:]) { result, pending in
-                if let encryption = albumEncryption(of: pending) { result[pending.id] = encryption }
-            }
+            refreshPendingEncryptions()
         }
+        // Back from Settings (unlocking the key, connecting a drive): re-read both.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            refreshStorage()
             Task { keyUnlocked = await encryptionService.isKeyAvailable }
         }
         .task(id: syncCoordinator.isCatalogPaused) {
@@ -345,7 +376,7 @@ struct PhotosImportSheet: View {
         ContentUnavailableView {
             Label("No Archive Storage Configured", systemImage: "externaldrive.trianglebadge.exclamationmark")
         } description: {
-            Text("LumiVault archives photos to external volumes and Backblaze B2, but none are set up yet. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
+            Text("LumiVault archives photos to external volumes and Backblaze B2, but no volume is connected and B2 uploads aren't set up or turned on. Add them in Settings first — or continue without them, and your photos will be stored in the library at ~/Pictures/LumiVault until you add archive storage.")
         } actions: {
             Button("Open Settings...") {
                 dismiss()

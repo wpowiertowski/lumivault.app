@@ -1688,6 +1688,72 @@ struct ArchiveDefaultsTests {
         #expect(!applied(b2Enabled: true, creds: nil).uploadToB2)
     }
 
+    /// Import Defaults: what an album re-sync uses (it has no form), and what the
+    /// Photos import's form starts from. A re-sync used to keep originals whatever
+    /// the defaults said.
+    @Test func importDefaultsApply() throws {
+        let suite = "ImportDefaultsTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var unset = ImportSettings(albumName: "A", year: "2026", month: "12", day: "17")
+        unset.applyImportDefaults(from: defaults)
+        #expect(unset.imageFormat == .original)
+        #expect(unset.jpegQuality == 0.85)
+        #expect(unset.maxDimension == .original)
+        #expect(unset.generatePAR2)
+        #expect(unset.detectNearDuplicates)
+        #expect(unset.nearDuplicateThreshold == Constants.Dedup.nearDuplicateThreshold)
+
+        defaults.set(ImageFormat.jpeg.rawValue, forKey: "importFormat")
+        defaults.set(0.6, forKey: "importJpegQuality")
+        defaults.set(2048, forKey: "importMaxDimension")
+        defaults.set(false, forKey: "importGeneratePAR2")
+        defaults.set(false, forKey: "importDetectNearDuplicates")
+        defaults.set(7, forKey: "importNearDuplicateThreshold")
+        var set = ImportSettings(albumName: "A", year: "2026", month: "12", day: "17")
+        set.includeVideos = false
+        set.applyImportDefaults(from: defaults)
+        #expect(set.imageFormat == .jpeg)
+        #expect(set.jpegQuality == 0.6)
+        #expect(set.maxDimension == .capped(2048))
+        #expect(!set.generatePAR2)
+        #expect(!set.detectNearDuplicates)
+        #expect(set.nearDuplicateThreshold == 7)
+        // Left to the caller: a re-sync adds whatever the album holds.
+        #expect(!set.includeVideos)
+    }
+
+    /// The volumes an import treats as connected: those whose bookmarks resolve.
+    /// One whose folder is gone (a disconnected drive) or whose bookmark is
+    /// unreadable is left out.
+    @Test func connectedVolumesAreThoseThatResolve() throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let goneURL = h.root.appendingPathComponent("gone", isDirectory: true)
+        try FileManager.default.createDirectory(at: goneURL, withIntermediateDirectories: true)
+        let gone = VolumeRecord(label: "Gone", mountPoint: goneURL.path,
+                                bookmarkData: try BookmarkResolver.createBookmark(for: goneURL))
+        try FileManager.default.removeItem(at: goneURL)
+        h.context.insert(gone)
+        h.context.insert(VolumeRecord(label: "Junk", mountPoint: "/Volumes/Junk", bookmarkData: Data([0, 1, 2])))
+        let volumes = try h.context.fetch(FetchDescriptor<VolumeRecord>())
+        #expect(volumes.count == 3)
+        #expect(StorageResolver.connectedVolumeIDs(volumes) == [h.volumeID])
+    }
+
+    /// Saved B2 credentials count as archive storage only while B2 uploads are
+    /// on: the Photos import counted them with uploads off, and never warned.
+    @Test func archiveStorageNeedsB2OnOrAConnectedVolume() throws {
+        let h = try PipelineHarness()
+        defer { h.cleanup() }
+        let connected = try h.context.fetch(FetchDescriptor<VolumeRecord>())
+        #expect(!StorageResolver.hasArchiveStorage(b2Enabled: false, b2CredentialsSaved: true, volumes: []))
+        #expect(!StorageResolver.hasArchiveStorage(b2Enabled: true, b2CredentialsSaved: false, volumes: []))
+        #expect(StorageResolver.hasArchiveStorage(b2Enabled: true, b2CredentialsSaved: true, volumes: []))
+        #expect(StorageResolver.hasArchiveStorage(b2Enabled: false, b2CredentialsSaved: false, volumes: connected))
+    }
+
     /// Whether an album's photos are encrypted: what an import that isn't
     /// encrypted asks about before adding to it.
     @Test func anAlbumsPhotosEncryption() async throws {

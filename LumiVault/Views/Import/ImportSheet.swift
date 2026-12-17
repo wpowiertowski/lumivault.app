@@ -47,8 +47,12 @@ struct ImportSheet: View {
     /// album's photos.
     @State private var albumEncryption: Bool?
 
-    private func refreshAlbumAndKeyState() async {
+    private func refreshAlbumEncryption() {
         albumEncryption = album.isLive ? album.photosEncryption : nil
+    }
+
+    private func refreshAlbumAndKeyState() async {
+        refreshAlbumEncryption()
         keyUnlocked = await encryptionService.isKeyAvailable
     }
 
@@ -56,23 +60,25 @@ struct ImportSheet: View {
         ImportSettings.encryptionDecision(importEncrypts: encryptsByDefault, albumEncrypted: albumEncryption)
     }
 
-    private var connectedVolumes: [VolumeRecord] {
-        volumes.filter { volume in
-            (try? BookmarkResolver.resolveAndAccess(volume.bookmarkData)).map {
-                $0.stopAccessingSecurityScopedResource()
-                return true
-            } ?? false
-        }
-    }
-
     @State private var storageWarningAcknowledged = false
 
-    private var hasStorage: Bool {
-        b2Credentials != nil || !connectedVolumes.isEmpty
+    /// Whether B2 uploads or a connected volume can take the files (nil until read).
+    /// Read when the sheet opens, when its window comes back to the front, and when
+    /// the B2 switch or the volumes change, not on every render: it reads the
+    /// Keychain and resolves every volume's bookmark.
+    @State private var hasStorage: Bool?
+
+    /// Only before an import: once one runs, the warning isn't shown again.
+    private func refreshStorage() {
+        guard !isProcessing && !didComplete else { return }
+        hasStorage = StorageResolver.hasArchiveStorage(
+            b2Enabled: b2Enabled, b2CredentialsSaved: B2Credentials.load() != nil, volumes: volumes)
     }
 
+    /// Not while storage is still being read (nothing is shown then, so neither the
+    /// drop zone nor the warning flashes).
     private var showingStorageWarning: Bool {
-        !hasStorage && !storageWarningAcknowledged
+        hasStorage == false && !storageWarningAcknowledged
     }
 
     var body: some View {
@@ -80,7 +86,9 @@ struct ImportSheet: View {
             Text("Import Photos")
                 .font(Constants.Design.monoTitle3)
 
-            if showingStorageWarning {
+            if hasStorage == nil {
+                Spacer()
+            } else if showingStorageWarning {
                 ContentUnavailableView {
                     Label("No Archive Storage Configured", systemImage: "externaldrive.trianglebadge.exclamationmark")
                 } description: {
@@ -135,11 +143,14 @@ struct ImportSheet: View {
 
                 Spacer()
 
-                if !showingStorageWarning && !isProcessing && !didComplete {
+                if hasStorage != nil && !showingStorageWarning && !isProcessing && !didComplete {
                     Button("Choose Files...") { chooseFiles() }
                         .accessibilityIdentifier("import.chooseFiles")
 
                     Button("Import \(selectedURLs.count) Files") {
+                        // Read now: the sheet's first read may not have run yet, and
+                        // an encrypted album would then be added to without asking.
+                        refreshAlbumEncryption()
                         switch encryptionDecision {
                         case .ask: askingEncryption = true
                         case .encrypt, .plaintext: startImport(answer: nil)
@@ -166,10 +177,23 @@ struct ImportSheet: View {
             Text("Encryption is off by default, but this album's photos are encrypted. Encrypt the new files too "
                  + "(the key must be unlocked), or add them unencrypted?")
         }
-        .task { await refreshAlbumAndKeyState() }
+        .task {
+            refreshStorage()
+            await refreshAlbumAndKeyState()
+        }
+        .onChange(of: b2Enabled) { refreshStorage() }
+        // A drive connected or ejected while the sheet is open.
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            refreshStorage()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            refreshStorage()
+        }
+        .onChange(of: volumes.map(\.volumeID)) { refreshStorage() }
         // Any window coming to the front may be the user back from unlocking the key
-        // in Settings: re-read it (cheap). The album isn't re-read here.
+        // or connecting a drive: re-read both. The album isn't re-read here.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            refreshStorage()
             Task {
                 keyUnlocked = await encryptionService.isKeyAvailable
                 // Unlocked: a locked-key refusal no longer applies.
@@ -325,7 +349,7 @@ struct ImportSheet: View {
         isProcessing = true
 
         let creds = b2Credentials
-        let volumeIDs = connectedVolumes.map { $0.volumeID }
+        let volumeIDs = StorageResolver.connectedVolumeIDs(volumes)
         var importSettings = ImportSettings(
             albumName: album.name,
             year: album.year,
