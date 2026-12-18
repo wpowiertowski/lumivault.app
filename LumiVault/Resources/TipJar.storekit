@@ -15,8 +15,8 @@
           "locale" : "en_US"
         }
       ],
-      "productID" : "app.lumivault.tip.small",
-      "referenceName" : "Small Tip",
+      "productID" : "app.lumivault.tips.small",
+      "referenceName" : "Small Tip (Consumable)",
       "type" : "Consumable"
     },
     {
@@ -30,8 +30,8 @@
           "locale" : "en_US"
         }
       ],
-      "productID" : "app.lumivault.tip.medium",
-      "referenceName" : "Medium Tip",
+      "productID" : "app.lumivault.tips.medium",
+      "referenceName" : "Medium Tip (Consumable)",
       "type" : "Consumable"
     },
     {
@@ -45,8 +45,8 @@
           "locale" : "en_US"
         }
       ],
-      "productID" : "app.lumivault.tip.large",
-      "referenceName" : "Large Tip",
+      "productID" : "app.lumivault.tips.large",
+      "referenceName" : "Large Tip (Consumable)",
       "type" : "Consumable"
     },
     {
@@ -60,8 +60,8 @@
           "locale" : "en_US"
         }
       ],
-      "productID" : "app.lumivault.tip.generous",
-      "referenceName" : "Generous Tip",
+      "productID" : "app.lumivault.tips.generous",
+      "referenceName" : "Generous Tip (Consumable)",
       "type" : "Consumable"
     }
   ],

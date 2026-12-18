@@ -1,18 +1,54 @@
 import SwiftUI
 import StoreKit
 
-struct SupportSettingsView: View {
-    @State private var products: [Product] = []
-    @State private var isLoading = true
-    @State private var purchaseError: String?
-    @State private var thankYou = false
+/// The tip jar's in-app purchases: consumable, so the same tip can be given again.
+///
+/// The first products (`app.lumivault.tip.*`, sold up to 1.2.1) were set up in App
+/// Store Connect as non-consumable: one of each per Apple Account, ever, and a second
+/// tap of the same tip completed without a charge but still said thank you. A
+/// product's type can't be changed and its ID can't be reused, so these are new
+/// products; the old ones are taken off sale once a build selling these is out.
+enum TipJar {
+    static let productIDs = [
+        "app.lumivault.tips.small",
+        "app.lumivault.tips.medium",
+        "app.lumivault.tips.large",
+        "app.lumivault.tips.generous"
+    ]
 
-    private static let productIDs = [
+    /// The non-consumable products 1.2.1 and earlier sold.
+    static let legacyProductIDs: Set<String> = [
         "app.lumivault.tip.small",
         "app.lumivault.tip.medium",
         "app.lumivault.tip.large",
         "app.lumivault.tip.generous"
     ]
+
+    static func isTip(_ productID: String) -> Bool {
+        productIDs.contains(productID) || legacyProductIDs.contains(productID)
+    }
+
+    /// Finishes tips that complete outside the purchase sheet: one approved later
+    /// (Ask to Buy, or a purchase pending when the sheet returned), or one whose
+    /// app quit before finishing it. Started at launch, when the App Store also
+    /// delivers here any transaction left unfinished. An unfinished consumable is
+    /// delivered again on every launch. Unverified transactions are left alone.
+    static func listenForTransactions() -> Task<Void, Never> {
+        Task {
+            for await result in Transaction.updates {
+                if case .verified(let transaction) = result, isTip(transaction.productID) {
+                    await transaction.finish()
+                }
+            }
+        }
+    }
+}
+
+struct SupportSettingsView: View {
+    @State private var products: [Product] = []
+    @State private var isLoading = true
+    @State private var purchaseError: String?
+    @State private var thankYou = false
 
     var body: some View {
         ScrollView {
@@ -95,7 +131,7 @@ struct SupportSettingsView: View {
     private func loadProducts() async {
         isLoading = true
         do {
-            products = try await Product.products(for: Self.productIDs)
+            products = try await Product.products(for: TipJar.productIDs)
         } catch {
             purchaseError = "Could not load products: \(error.localizedDescription)"
         }
@@ -118,6 +154,7 @@ struct SupportSettingsView: View {
             case .userCancelled:
                 break
             case .pending:
+                // Finished at approval by `TipJar.listenForTransactions`.
                 purchaseError = "Purchase is pending approval."
             @unknown default:
                 break
@@ -137,20 +174,20 @@ private struct TipRow: View {
 
     private var icon: String {
         switch product.id {
-        case "app.lumivault.tip.small": "cup.and.saucer"
-        case "app.lumivault.tip.medium": "mug"
-        case "app.lumivault.tip.large": "takeoutbag.and.cup.and.straw"
-        case "app.lumivault.tip.generous": "star.circle"
+        case "app.lumivault.tips.small": "cup.and.saucer"
+        case "app.lumivault.tips.medium": "mug"
+        case "app.lumivault.tips.large": "takeoutbag.and.cup.and.straw"
+        case "app.lumivault.tips.generous": "star.circle"
         default: "heart"
         }
     }
 
     private var subtitle: String {
         switch product.id {
-        case "app.lumivault.tip.small": "A small token of appreciation"
-        case "app.lumivault.tip.medium": "Fuel for late-night coding sessions"
-        case "app.lumivault.tip.large": "Keeps the backups flowing"
-        case "app.lumivault.tip.generous": "Above and beyond — thank you!"
+        case "app.lumivault.tips.small": "A small token of appreciation"
+        case "app.lumivault.tips.medium": "Fuel for late-night coding sessions"
+        case "app.lumivault.tips.large": "Keeps the backups flowing"
+        case "app.lumivault.tips.generous": "Above and beyond — thank you!"
         default: "Thank you for your support"
         }
     }
