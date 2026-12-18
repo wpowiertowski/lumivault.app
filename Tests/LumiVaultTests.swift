@@ -5386,3 +5386,19 @@ struct EncryptedVerificationTests {
         #expect(!again.discrepancies.contains { $0.kind == .b2Undecryptable })
     }
 }
+
+/// The tip jar sells new consumable products: the first ones were set up in App Store
+/// Connect as non-consumable, and a product's type can't change nor its ID be reused.
+@Suite @MainActor
+struct TipJarTests {
+    @Test func sellsNewProductsAndFinishesOldOnes() {
+        #expect(TipJar.productIDs.count == 4)
+        #expect(Set(TipJar.productIDs).count == 4)
+        #expect(Set(TipJar.productIDs).isDisjoint(with: TipJar.legacyProductIDs))
+        // The launch listener finishes both: an old tip restored or approved late
+        // is still a tip.
+        for id in TipJar.productIDs { #expect(TipJar.isTip(id)) }
+        for id in TipJar.legacyProductIDs { #expect(TipJar.isTip(id)) }
+        #expect(!TipJar.isTip("app.lumivault.pro"))
+    }
+}

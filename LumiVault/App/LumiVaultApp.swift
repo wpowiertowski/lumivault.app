@@ -3,9 +3,13 @@ import SwiftData
 import AppKit
 
 final class AppActivationDelegate: NSObject, NSApplicationDelegate {
+    /// For the life of the app: finishes tips completed outside the purchase sheet.
+    private var tipTransactions: Task<Void, Never>?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        tipTransactions = TipJar.listenForTransactions()
     }
 }
 
