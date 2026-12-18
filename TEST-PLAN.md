@@ -648,7 +648,7 @@ Xcode 26 introduces **XCUIAutomation recording** (WWDC25 Session 344) which auto
 | 24.3 | Complete purchase (sandbox) | Thank-you confirmation shown |
 | 24.4 | Cancel purchase | No error, returns to tip jar |
 | 24.5 | Buy the same tip again (sandbox) | Purchase sheet charges again; thank-you shown (tips are consumable) |
-| 24.6 | With Ask to Buy on, buy a tip, approve it, relaunch | "Purchase is pending approval." shown; after approval it isn't delivered again on relaunch (finished by the launch listener) |
+| 24.6 | Run from Xcode with the StoreKit configuration; with Ask to Buy on (Transaction Manager), buy a tip, approve it, relaunch | "Purchase is pending approval." shown; after approval Xcode's Transaction Manager shows the transaction as finished |
 
 ---
 
